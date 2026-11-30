@@ -34,9 +34,9 @@ answer: >-
 ---
 ---
 
-These pages are for Sui validators joining the Hashi committee. They cover prerequisites, configuration, genesis, ongoing operations, and governance.
+To join the Hashi committee, you run a Hashi node alongside your active Sui validator and complete 6 onboarding steps, from provisioning a Bitcoin node and a Sui full node to registering onchain and monitoring the node. The pages in this section cover prerequisites, configuration, genesis, ongoing operations, and governance.
 
-Hashi is a Sui-native **asset orchestration protocol** that secures and manages native BTC for use on Sui through threshold cryptography. [Committee](../committee.mdx) members run the `hashi` service alongside their Sui validator to participate in MPC threshold Schnorr signing for Bitcoin custody. The committee collectively manages a Bitcoin master key, and no single validator ever holds the full key. The work your node performs is the [deposit](../deposit.mdx) and [withdrawal](../withdraw.mdx) flows, plus [reconfiguration](../reconfiguration.mdx) at every epoch boundary.
+Hashi is a Sui-native **asset orchestration protocol** that secures and manages native BTC for use on Sui through threshold cryptography. [Committee](../committee.mdx) members run the `hashi` service alongside their Sui validator to participate in multi-party computation (MPC) threshold Schnorr signing for Bitcoin custody. In this scheme, the committee collectively manages a Bitcoin master key, and no single validator ever holds the full key. The work your node performs is the [deposit](../deposit.mdx) and [withdrawal](../withdraw.mdx) flows, plus [reconfiguration](../reconfiguration.mdx) at every epoch boundary.
 
 The pages cover both Hashi deployments, Testnet and Mainnet. The [Networks](../reference/networks.mdx) table gives each network's status and parameters. Network-specific examples come in **Mainnet** and **Testnet** tabs: pick your network in any one of them and the rest of the section follows. Everywhere else, use the column for your **target network**.
 
