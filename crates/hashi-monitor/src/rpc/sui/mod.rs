@@ -596,6 +596,7 @@ pub mod tests {
     use sui_rpc::proto::sui::rpc::v2::GetObjectResponse;
     use sui_rpc::proto::sui::rpc::v2::GetServiceInfoResponse;
     use sui_rpc::proto::sui::rpc::v2::GetTransactionResponse;
+    use sui_rpc::proto::sui::rpc::v2::LedgerPosition;
     use sui_rpc::proto::sui::rpc::v2::ListTransactionsResponse;
     use sui_rpc::proto::sui::rpc::v2::QueryEnd;
     use sui_rpc::proto::sui::rpc::v2::Watermark;
@@ -876,6 +877,8 @@ pub mod tests {
 
     /// `PrunedLedger`'s checkpoints, plus a `ListTransactions` that records each
     /// requested range and answers it with no transactions, up to its bound.
+    /// The final frame resumes at the start of `end_checkpoint`, the exclusive
+    /// bound, as sui 1.84 and later report it in `cursor_position`.
     #[derive(Clone)]
     struct ScanningLedger {
         checkpoints: PrunedLedger,
@@ -914,6 +917,11 @@ pub mod tests {
             let mut watermark = Watermark::default();
             watermark.cursor = Some(b"bound".to_vec().into());
             watermark.checkpoint = Some(end - 1);
+            watermark.cursor_position = Some(
+                LedgerPosition::default()
+                    .with_checkpoint(end)
+                    .with_transaction_index(0),
+            );
             let mut query_end = QueryEnd::default();
             query_end.reason = Some(QueryEndReason::CheckpointBound as i32);
             let mut frame = ListTransactionsResponse::default();
