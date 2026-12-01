@@ -3,7 +3,7 @@
 
 //! Pause Hashi when a reported finding autopauses. The pause starts at once,
 //! on a separate task, and only one runs at a time. A pause of an already
-//! paused Hashi does nothing.
+//! paused Hashi does nothing. A pause that panics counts as failed.
 
 use super::Auditor;
 use crate::findings::MonitorFinding;
@@ -33,7 +33,9 @@ impl Auditor {
         let metrics = self.metrics.clone();
         let finding = finding.to_string();
         self.pause_task = Some(tokio::spawn(async move {
-            let result = match initiate_pause(&cfg).await {
+            // Its own task, so that a panic is a failed pause, not a lost one.
+            let pause = tokio::spawn(async move { initiate_pause(&cfg).await });
+            let result = match pause.await.unwrap_or_else(|panic| Err(panic.into())) {
                 Ok(false) => return,
                 Ok(true) => {
                     tracing::error!(finding, "autopause paused Hashi");
