@@ -43,6 +43,7 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    hashi::init_crypto_provider();
     hashi_types::telemetry::TelemetryConfig::new()
         .with_target(false)
         .with_env()
