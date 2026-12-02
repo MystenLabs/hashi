@@ -171,9 +171,12 @@ With autopause enabled, the monitor pauses the bridge on a security violation:
 Whoever controls the peers of the monitor's node can withhold blocks from it,
 so an honest deposit looks missing there. So the monitor looks each approved
 deposit up once on both its node and `btc.reference_api_url`, until one shows
-an output that pays the approval. Before the mint, either showing it spent is
-`Spent`; after the mint, a withdrawal may spend it. Neither showing the
-payment within 3 minutes of the monitor reading the approval is `Unverified`.
+an output that pays the approval. Until 2 minutes before the mint, either
+showing it spent is `Spent`. A later spend does not count: the 2 minutes cover
+lookup time and clock skew, and after the mint a withdrawal may spend it. So
+once the node shows the payment and the mint is 2 minutes away or less, the
+monitor skips `btc.reference_api_url`. Neither showing the payment within 3
+minutes of the monitor reading the approval is `Unverified`.
 One stalled source can then neither pause the bridge nor hide a fake deposit.
 `NotFound`, from the node alone, does not autopause.
 

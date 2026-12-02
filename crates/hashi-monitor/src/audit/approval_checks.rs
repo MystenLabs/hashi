@@ -16,7 +16,9 @@
 //! 1. On ingest, keep each approval, with a deadline `APPROVAL_DEADLINE`
 //!    after the monitor read it.
 //! 2. At each Bitcoin tick, even when the node fails its sync check, look the
-//!    kept approvals up on both sources. A source that fails answers nothing.
+//!    kept approvals up on the node, then on the reference source unless the
+//!    node already settled them (see `reference_outpoints`). A source that
+//!    fails answers nothing.
 //! 3. While the approval is fresh, either source showing the outpoint spent,
 //!    also in the mempool, is `DepositUnbacked` (`Spent`). Withholding blocks
 //!    cannot fake a spend. An approval is fresh until `DELAY_END_MARGIN`
@@ -64,6 +66,30 @@ fn is_fresh(event: &SuiDepositApprovedEvent, now: UnixSeconds, delay: u64) -> bo
     now.saturating_add(DELAY_END_MARGIN) < event.timestamp_secs.saturating_add(delay)
 }
 
+/// Whether an output of `amount` sats to `script_pubkey` pays `event`.
+fn pays(event: &SuiDepositApprovedEvent, amount: u64, script_pubkey: &ScriptBuf) -> bool {
+    amount == event.amount && *script_pubkey == event.script_pubkey
+}
+
+/// Whether `node` shows the outpoint of `event` spent, and whether it shows
+/// an output there that pays `event`.
+fn node_answer(
+    node: &HashMap<OutPoint, OutpointState>,
+    event: &SuiDepositApprovedEvent,
+) -> (bool, bool) {
+    match node.get(&OutPoint::from(event.deposit_id)) {
+        Some(OutpointState::Spent { output }) => (
+            true,
+            pays(event, output.value.to_sat(), &output.script_pubkey),
+        ),
+        Some(OutpointState::Unspent { output, .. }) => (
+            false,
+            pays(event, output.value.to_sat(), &output.script_pubkey),
+        ),
+        Some(OutpointState::Missing) | None => (false, false),
+    }
+}
+
 impl Auditor {
     /// Keep each request's first approval and deadline, even if another request names the same output.
     pub(super) fn note_approval(&mut self, event: &SuiDepositApprovedEvent, now: UnixSeconds) {
@@ -85,27 +111,16 @@ impl Auditor {
         let mut findings = Vec::new();
         self.unsettled_approvals.retain(|_, (event, deadline)| {
             let outpoint = OutPoint::from(event.deposit_id);
-            let pays = |amount: u64, script_pubkey: &ScriptBuf| {
-                amount == event.amount && *script_pubkey == event.script_pubkey
-            };
-            let (node_spent, node_paid) = match node.get(&outpoint) {
-                Some(OutpointState::Spent { output }) => {
-                    (true, pays(output.value.to_sat(), &output.script_pubkey))
-                }
-                Some(OutpointState::Unspent { output, .. }) => {
-                    (false, pays(output.value.to_sat(), &output.script_pubkey))
-                }
-                Some(OutpointState::Missing) | None => (false, false),
-            };
+            let (node_spent, node_paid) = node_answer(node, event);
             let (reference_spent, reference_paid) = match reference.get(&outpoint) {
                 Some(ReferenceOutput::Spent {
                     amount,
                     script_pubkey,
-                }) => (true, pays(*amount, script_pubkey)),
+                }) => (true, pays(event, *amount, script_pubkey)),
                 Some(ReferenceOutput::Unspent {
                     amount,
                     script_pubkey,
-                }) => (false, pays(*amount, script_pubkey)),
+                }) => (false, pays(event, *amount, script_pubkey)),
                 Some(ReferenceOutput::Missing) | None => (false, false),
             };
             let unbacked = |reason| MonitorFinding::DepositUnbacked {
@@ -126,6 +141,26 @@ impl Auditor {
             true
         });
         findings
+    }
+
+    /// Returns the outpoints we need to ask the reference source about. We
+    /// skip an approval if the node already shows it paid and it is no longer
+    /// fresh.
+    fn reference_outpoints(
+        &self,
+        node: &HashMap<OutPoint, OutpointState>,
+        now: UnixSeconds,
+    ) -> Vec<OutPoint> {
+        let delay = self.rpc_pollers.deposit_delay_secs;
+        let mut outpoints: Vec<_> = self
+            .unsettled_approvals
+            .values()
+            .filter(|(event, _)| is_fresh(event, now, delay) || !node_answer(node, event).1)
+            .map(|(event, _)| OutPoint::from(event.deposit_id))
+            .collect();
+        outpoints.sort_unstable();
+        outpoints.dedup();
+        outpoints
     }
 
     /// Look up the kept approvals on the node at `tip_height`, if it passed
@@ -159,7 +194,7 @@ impl Auditor {
         let reference = self
             .rpc_pollers
             .reference_btc
-            .lookup_outputs(&outpoints)
+            .lookup_outputs(&self.reference_outpoints(&node, now_timestamp_secs()))
             .unwrap_or_else(|error| {
                 tracing::warn!(?error, "reference lookup of deposit approvals failed");
                 HashMap::new()
@@ -355,5 +390,83 @@ mod tests {
             assert_eq!(findings, expected, "{case}");
             assert_eq!(auditor.unsettled_approvals.is_empty(), !kept, "{case}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_reference_source_checks_approvals_the_node_does_not_settle() {
+        let mut auditor = auditor_with_pool().await;
+        let approval = |fill: u8, timestamp_secs, script_pubkey| SuiDepositApprovedEvent {
+            request_id: sui_sdk_types::Address::new([fill; 32]),
+            deposit_id: crate::domain::DepositId::new(crate::test_utils::txid(fill), 0),
+            script_pubkey,
+            ..approval_of(&deposit_request(), timestamp_secs)
+        };
+        let paying = deposit_request().script_pubkey;
+        let other = crate::test_utils::p2wpkh(0x55);
+        // With a 600 s delay, an approval at 1_000 is fresh at 1_000, and
+        // one at 0 is not.
+        let fresh_paid = approval(1, 1_000, paying.clone());
+        let stale_paid = approval(2, 0, paying.clone());
+        let stale_missing = approval(3, 0, paying.clone());
+        let stale_unpaid = approval(4, 0, other);
+        // Another approval names the outpoint of `stale_unpaid`, and the
+        // node shows that it pays this one.
+        let stale_paid_shared = SuiDepositApprovedEvent {
+            request_id: sui_sdk_types::Address::new([5; 32]),
+            ..approval(4, 0, paying.clone())
+        };
+        // A withdrawal spent it after the mint.
+        let stale_spent = approval(6, 0, paying.clone());
+        let approvals = [
+            &fresh_paid,
+            &stale_paid,
+            &stale_missing,
+            &stale_unpaid,
+            &stale_paid_shared,
+            &stale_spent,
+        ];
+        for event in approvals {
+            auditor.note_approval(event, 1_000);
+        }
+        let outpoint = |event: &SuiDepositApprovedEvent| OutPoint::from(event.deposit_id);
+        let output = TxOut {
+            value: Amount::from_sat(fresh_paid.amount),
+            script_pubkey: paying,
+        };
+        let paid = OutpointState::Unspent {
+            block_time: 900,
+            output: output.clone(),
+        };
+        let node = HashMap::from([
+            (outpoint(&fresh_paid), paid.clone()),
+            (outpoint(&stale_paid), paid.clone()),
+            (outpoint(&stale_missing), OutpointState::Missing),
+            (outpoint(&stale_unpaid), paid),
+            (outpoint(&stale_spent), OutpointState::Spent { output }),
+        ]);
+
+        let sorted = |mut outpoints: Vec<OutPoint>| {
+            outpoints.sort_unstable();
+            outpoints
+        };
+        assert_eq!(
+            auditor.reference_outpoints(&node, 1_000),
+            sorted(vec![
+                outpoint(&fresh_paid),
+                outpoint(&stale_missing),
+                outpoint(&stale_unpaid),
+            ])
+        );
+        // Without node answers, every outpoint goes to the reference source.
+        assert_eq!(
+            auditor.reference_outpoints(&HashMap::new(), 1_000),
+            sorted(vec![
+                outpoint(&fresh_paid),
+                outpoint(&stale_paid),
+                outpoint(&stale_missing),
+                outpoint(&stale_unpaid),
+                outpoint(&stale_spent),
+            ])
+        );
     }
 }
