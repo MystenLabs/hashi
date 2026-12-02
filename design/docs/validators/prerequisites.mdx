@@ -31,7 +31,7 @@ questions:
   - How do I build the Hashi binary?
   - How do I configure Bitcoin Core for Hashi?
 answer: >-
-  A Hashi node needs 3 CPU cores, 2GB of memory, 10GB of persistent storage, and a 1 Gbps link, plus two external services you provide: an archival Bitcoin Core v29 or newer node with txindex, blockfilterindex, and peerblockfilters, and a Sui fullnode serving the gRPC v2 API with indexing enabled. Build the binary with the deterministic Docker build and check its sha256 against the release.
+  A Hashi node needs 3 CPU cores, 2GB of memory, 10GB of persistent storage, and a 1 Gbps link, plus two external services you provide: an archival Bitcoin Core v29 or newer node with txindex, blockfilterindex, and peerblockfilters, and a Sui 1.84 or newer fullnode serving the gRPC v2 API with indexing enabled. Build the binary with the deterministic Docker build and check its sha256 against the release.
 ---
 
 ## Resources
@@ -65,7 +65,7 @@ A Hashi node depends on two external services that you provide:
   - `blockfilterindex=1` + `peerblockfilters=1` (BIP-157/158 compact block filter serving for the embedded light client)
   - `server=1` plus RPC auth
   - transaction relay left on (no `blocksonly=1`, which disables `estimatesmartfee`); without a fee estimate the node won't build or sign withdrawals
-- **Sui fullnode serving the gRPC v2 API** (`sui.rpc.v2` services, including the `SubscribeCheckpoints` stream). On Mainnet, self-host it; on Testnet the public fullnode also works out of the box. See [Sui RPC](#sui-rpc).
+- **Sui 1.84 or newer fullnode serving the gRPC v2 API** (`sui.rpc.v2` services, including the `SubscribeCheckpoints` and `SubscribeTransactions` streams and `ListTransactions`). On Mainnet, self-host it; on Testnet the public fullnode also works out of the box. See [Sui RPC](#sui-rpc).
 
 > On **Mainnet**, Mysten asks validators to self-host the Sui fullnode rather than use the public one, and strongly encourages them to self-host the Bitcoin node rather than rely on a third-party RPC provider. Run what you host on separate infrastructure from the Hashi node, not colocated on the same host, so a fault or compromise in one does not cascade to the others. In the configurations shown here the links from the Hashi node to both are unencrypted (plaintext gRPC and HTTP basic auth), so keep them on a private network.
 
@@ -103,7 +103,7 @@ See the [Hashi Node Backups](../node-backup.mdx) guide for the full key-generati
 
 ## Sui RPC
 
-Hashi connects to Sui over the **gRPC v2 API (gRPC over HTTP/2)**, **not** JSON-RPC. The fullnode must expose the `sui.rpc.v2` services, including the **streaming `SubscriptionService`** (`subscribe_checkpoints`) the node uses to follow the chain. A fullnode that serves only JSON-RPC does not work.
+Hashi connects to Sui over the **gRPC v2 API (gRPC over HTTP/2)**, **not** JSON-RPC. The fullnode must run Sui 1.84 or newer and expose the `sui.rpc.v2` services, including the **streaming `SubscriptionService`** (`SubscribeCheckpoints` and `SubscribeTransactions`) and `ListTransactions`, which the node uses to follow the chain, to replay what it missed while disconnected, and to wait for its own transactions to be checkpointed. A fullnode that serves only JSON-RPC does not work. An older fullnode does not report the `cursor_position` that Hashi's Sui client requires, so waiting for a submitted transaction fails with a `DataLoss` error about a missing `cursor_position`.
 
 <Tabs groupId="network" queryString>
 <TabItem value="mainnet" label="Mainnet" default>
@@ -138,7 +138,7 @@ rpc:
 
 Hashi reads onchain state through index-backed calls (`ListDynamicFields`, `ListOwnedObjects`, `GetBalance`, `ListPackageVersions`). A fullnode without the index answers them with `NotFound`, which Hashi can report as a missing package or object (see [Configuration and CLI errors](troubleshooting.mdx#configuration-and-cli-errors)).
 
-Point `sui-rpc` at a fullnode serving `sui.rpc.v2` plus the `SubscribeCheckpoints` stream. The node verifies the endpoint's reported chain ID matches `sui-chain-id` at startup and refuses to start on mismatch.
+Point `sui-rpc` at a Sui 1.84 or newer fullnode serving `sui.rpc.v2`, including the `SubscribeCheckpoints` and `SubscribeTransactions` streams and `ListTransactions`. The node verifies the endpoint's reported chain ID matches `sui-chain-id` at startup and refuses to start on mismatch.
 
 Set `sui-chain-id` and `sui-rpc` to match your target network, as shown in the [Networks](../reference/networks.mdx) table.
 
