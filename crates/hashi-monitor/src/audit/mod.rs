@@ -146,8 +146,9 @@ pub struct Auditor {
     utxo_pool: UtxoPool,
     /// Spends waiting for the Sui cursor, by outpoint.
     suspect_spends: HashMap<OutPoint, SuspectSpend>,
-    /// Deposit approvals awaiting verification, by Sui request ID, with their deadline.
-    unsettled_approvals: HashMap<Address, (SuiDepositApprovedEvent, UnixSeconds)>,
+    /// Deposit approvals awaiting verification, by Sui request ID, with their
+    /// deadline once their first check has set it.
+    unsettled_approvals: HashMap<Address, (SuiDepositApprovedEvent, Option<UnixSeconds>)>,
     rpc_pollers: RpcPollers,
     metrics: Arc<MonitorMetrics>,
     /// Where the snapshot is kept between runs.
@@ -318,7 +319,7 @@ impl Auditor {
     /// the request came first. While its machine is open, the machine keeps
     /// the approval. Once it closed, the pool has its answer.
     fn ingest_deposit_approved(&mut self, event: SuiDepositApprovedEvent) -> Vec<MonitorFinding> {
-        self.note_approval(&event, now_timestamp_secs());
+        self.note_approval(&event);
         self.last_deposit_approval = self.last_deposit_approval.max(Some(event.timestamp_secs));
         match self.pending_deposits.get_mut(&event.request_id) {
             Some(sm) => sm.add_sui_approval(event, &self.cfg.timing),

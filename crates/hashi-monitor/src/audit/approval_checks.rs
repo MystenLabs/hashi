@@ -13,8 +13,7 @@
 //!   (see `rpc::esplora`) has other peers.
 //!
 //! How it works:
-//! 1. On ingest, keep each approval, with a deadline `APPROVAL_DEADLINE`
-//!    after the monitor read it.
+//! 1. On ingest, keep each approval.
 //! 2. At each Bitcoin tick, even when the node fails its sync check, look the
 //!    kept approvals up on the node, then on the reference source unless the
 //!    node already settled them (see `reference_outpoints`). A source that
@@ -26,7 +25,8 @@
 //! 4. Otherwise, either source showing an output that pays the approval,
 //!    spent or not, settles it.
 //! 5. Neither source showing that by the deadline is `DepositUnbacked`
-//!    (`Unverified`).
+//!    (`Unverified`). The deadline is `APPROVAL_DEADLINE` after the first
+//!    check of the approval finished.
 //!
 //! Each approval is settled once, then dropped.
 //!
@@ -56,9 +56,10 @@ use std::collections::HashMap;
 /// It covers lookup time and clock skew between the monitor and Sui.
 const DELAY_END_MARGIN: u64 = 2 * 60;
 
-/// How long after the monitor reads an approval a source must show its
-/// payment, in seconds. It leaves most of Move's ten-minute delay for the
-/// pause.
+/// How long after the first check of an approval a source must show its
+/// payment, in seconds. Starting when the first check finishes gives each
+/// approval at least 2 checks, even after a long catch-up. It leaves most of
+/// Move's ten-minute delay for the pause.
 const APPROVAL_DEADLINE: u64 = 3 * 60;
 
 /// Whether the delay of `event` ends more than `DELAY_END_MARGIN` after `now`.
@@ -91,16 +92,16 @@ fn node_answer(
 }
 
 impl Auditor {
-    /// Keep each request's first approval and deadline, even if another request names the same output.
-    pub(super) fn note_approval(&mut self, event: &SuiDepositApprovedEvent, now: UnixSeconds) {
+    /// Keep each request's first approval, even if another request names the same output.
+    pub(super) fn note_approval(&mut self, event: &SuiDepositApprovedEvent) {
         self.unsettled_approvals
             .entry(event.request_id)
-            .or_insert_with(|| (event.clone(), now.saturating_add(APPROVAL_DEADLINE)));
+            .or_insert_with(|| (event.clone(), None));
     }
 
     /// Judge each kept approval on the answers, at `finished`, when the
     /// lookups returned. Keep only the approvals that neither source settled,
-    /// until their deadline.
+    /// until their deadline. The first check of an approval sets its deadline.
     fn judge_approvals(
         &mut self,
         node: &HashMap<OutPoint, OutpointState>,
@@ -134,9 +135,13 @@ impl Auditor {
             if node_paid || reference_paid {
                 return false;
             }
-            if finished >= *deadline {
-                findings.push(unbacked(DepositUnbackedReason::Unverified));
-                return false;
+            match *deadline {
+                None => *deadline = Some(finished.saturating_add(APPROVAL_DEADLINE)),
+                Some(deadline) if finished >= deadline => {
+                    findings.push(unbacked(DepositUnbackedReason::Unverified));
+                    return false;
+                }
+                Some(_) => {}
             }
             true
         });
@@ -214,15 +219,24 @@ mod tests {
     use bitcoin::TxOut;
 
     #[tokio::test]
-    async fn every_approval_is_kept_until_its_deadline() {
+    async fn the_deadline_starts_at_the_first_check() {
         let mut auditor = auditor_with_pool().await;
-        let now = now_timestamp_secs();
-        // Read long after its mint.
-        let late = approval_of(&deposit_request(), now - 3_600);
-        auditor.ingest(MonitorEvent::DepositApproved(late.clone()));
+        let approval = approval_of(&deposit_request(), 1_000);
+        auditor.ingest(MonitorEvent::DepositApproved(approval.clone()));
+        let judge = |auditor: &mut Auditor, finished| {
+            auditor.judge_approvals(&HashMap::new(), &HashMap::new(), finished)
+        };
+        // As after a long catch-up, the first check comes long after the
+        // monitor read the approval, and neither source answers.
+        let first = 10_000;
+        assert!(judge(&mut auditor, first).is_empty());
+        assert!(judge(&mut auditor, first + APPROVAL_DEADLINE - 1).is_empty());
         assert_eq!(
-            auditor.unsettled_approvals[&late.request_id].1,
-            now + APPROVAL_DEADLINE
+            judge(&mut auditor, first + APPROVAL_DEADLINE),
+            [MonitorFinding::DepositUnbacked {
+                sui: approval,
+                reason: DepositUnbackedReason::Unverified,
+            }]
         );
     }
 
@@ -235,8 +249,8 @@ mod tests {
             script_pubkey: crate::test_utils::p2wpkh(0x55),
             ..paid.clone()
         };
-        auditor.note_approval(&paid, 1_000);
-        auditor.note_approval(&other, 1_001);
+        auditor.note_approval(&paid);
+        auditor.note_approval(&other);
         let reference = HashMap::from([(
             OutPoint::from(paid.deposit_id),
             ReferenceOutput::Unspent {
@@ -244,14 +258,15 @@ mod tests {
                 script_pubkey: paid.script_pubkey,
             },
         )]);
-        let deadline = 1_001 + APPROVAL_DEADLINE;
+        let deadline = 1_000 + APPROVAL_DEADLINE;
         let node = HashMap::new();
+        assert!(auditor.judge_approvals(&node, &reference, 1_000).is_empty());
+        assert!(!auditor.unsettled_approvals.contains_key(&paid.request_id));
         assert!(
             auditor
                 .judge_approvals(&node, &reference, deadline - 1)
                 .is_empty()
         );
-        assert!(!auditor.unsettled_approvals.contains_key(&paid.request_id));
         let findings = auditor.judge_approvals(&node, &reference, deadline);
         assert_eq!(
             findings,
@@ -294,12 +309,12 @@ mod tests {
             }
         };
         let amount = approval.amount;
-        // Read at 1_000, so the deadline is 1_180. Fresh until 1_480.
+        // First checked at 1_000, so the deadline is 1_180. Fresh until 1_480.
         let deadline = 1_000 + APPROVAL_DEADLINE;
-        // Read at 5_000, after the mint, so the deadline is 5_180.
+        // First checked at 5_000, after the mint, so the deadline is 5_180.
         let late = 5_000;
         let cases = [
-            // (read at, node, reference, judged at, finding, kept)
+            // (first check at, node, reference, judged at, finding, kept)
             (
                 1_000,
                 Some(node_spent.clone()),
@@ -368,10 +383,17 @@ mod tests {
                 false,
             ),
         ];
-        for (read_at, node, reference, finished, reason, kept) in cases {
-            let case = format!("read at {read_at}: {node:?} {reference:?} at {finished}");
+        for (first_check, node, reference, finished, reason, kept) in cases {
+            let case =
+                format!("first check at {first_check}: {node:?} {reference:?} at {finished}");
             let mut auditor = auditor_with_pool().await;
-            auditor.note_approval(&approval, read_at);
+            auditor.note_approval(&approval);
+            // A first check that finds nothing sets the deadline.
+            assert!(
+                auditor
+                    .judge_approvals(&HashMap::new(), &HashMap::new(), first_check)
+                    .is_empty()
+            );
             let outpoint = OutPoint::from(approval.deposit_id);
             let node = node
                 .map(|s| HashMap::from([(outpoint, s)]))
@@ -426,7 +448,7 @@ mod tests {
             &stale_spent,
         ];
         for event in approvals {
-            auditor.note_approval(event, 1_000);
+            auditor.note_approval(event);
         }
         let outpoint = |event: &SuiDepositApprovedEvent| OutPoint::from(event.deposit_id);
         let output = TxOut {
