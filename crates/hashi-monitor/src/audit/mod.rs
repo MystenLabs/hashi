@@ -187,6 +187,7 @@ impl Auditor {
                     withdrawals = snapshot.state.withdrawals.len(),
                     deposits = snapshot.state.deposits.len(),
                     suspect_spends = snapshot.state.suspect_spends.len(),
+                    unsettled_approvals = snapshot.state.unsettled_approvals.len(),
                     utxos_held = snapshot.pool.len(),
                     "loaded the snapshot; resuming where it stopped"
                 );
@@ -259,8 +260,8 @@ impl Auditor {
         Ok(auditor)
     }
 
-    /// The pollers' positions, the open machines and the suspect spends, for
-    /// the snapshot.
+    /// The pollers' positions, the open machines, the suspect spends and the
+    /// unsettled approvals, for the snapshot.
     fn state(&self) -> AuditState {
         AuditState {
             sui_next_checkpoint: self.rpc_pollers.sui_poller.next_item_to_poll(),
@@ -270,10 +271,17 @@ impl Auditor {
             suspect_spends: self.suspect_spends.clone().into_iter().collect(),
             hbtc_supply_above_pool_since: self.hbtc_supply_above_pool_since,
             last_deposit_approval: self.last_deposit_approval,
+            unsettled_approvals: self
+                .unsettled_approvals
+                .values()
+                .map(|(event, _)| event.clone())
+                .collect(),
         }
     }
 
-    /// Hold the machines and the suspect spends a snapshot saved.
+    /// Hold the machines, the suspect spends and the approvals a snapshot
+    /// saved. Each approval's deadline starts again at its next first check,
+    /// so time the monitor was down cannot make it `Unverified`.
     fn restore(&mut self, state: AuditState) {
         for sm in state.withdrawals {
             self.pending_withdrawals.insert(sm.wid(), sm);
@@ -284,6 +292,10 @@ impl Auditor {
         self.suspect_spends.extend(state.suspect_spends);
         self.hbtc_supply_above_pool_since = state.hbtc_supply_above_pool_since;
         self.last_deposit_approval = state.last_deposit_approval;
+        for event in state.unsettled_approvals {
+            self.unsettled_approvals
+                .insert(event.request_id, (event, None));
+        }
     }
 
     fn ingest(&mut self, event: MonitorEvent) -> Vec<MonitorFinding> {

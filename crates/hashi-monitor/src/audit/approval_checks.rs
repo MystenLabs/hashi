@@ -37,8 +37,8 @@
 //! - No honest transaction spends a deposit outpoint before its delay ends:
 //!   it joins Move's active pool at `confirm_deposit`. After that, a
 //!   withdrawal may spend it.
-//! - The snapshot does not keep the approvals. After a restart, the catch-up
-//!   reads the recent ones again and checks them once more.
+//! - The snapshot keeps the approvals but not their deadlines. After a
+//!   restart, each deadline starts again at the approval's first check.
 
 use super::Auditor;
 use crate::domain::SuiDepositApprovedEvent;
@@ -233,6 +233,31 @@ mod tests {
         assert!(judge(&mut auditor, first + APPROVAL_DEADLINE - 1).is_empty());
         assert_eq!(
             judge(&mut auditor, first + APPROVAL_DEADLINE),
+            [MonitorFinding::DepositUnbacked {
+                sui: approval,
+                reason: DepositUnbackedReason::Unverified,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restart_keeps_the_approvals_and_restarts_their_deadlines() {
+        let mut auditor = auditor_with_pool().await;
+        let approval = approval_of(&deposit_request(), 1_000);
+        auditor.ingest(MonitorEvent::DepositApproved(approval.clone()));
+        let judge = |auditor: &mut Auditor, finished| {
+            auditor.judge_approvals(&HashMap::new(), &HashMap::new(), finished)
+        };
+        assert!(judge(&mut auditor, 10_000).is_empty());
+
+        let mut resumed = auditor_with_pool().await;
+        resumed.restore(auditor.state());
+        // Down past the old deadline: the first check after the restart
+        // starts a new one.
+        let first = 10_000 + APPROVAL_DEADLINE;
+        assert!(judge(&mut resumed, first).is_empty());
+        assert_eq!(
+            judge(&mut resumed, first + APPROVAL_DEADLINE),
             [MonitorFinding::DepositUnbacked {
                 sui: approval,
                 reason: DepositUnbackedReason::Unverified,

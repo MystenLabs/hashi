@@ -11,7 +11,8 @@
 //! 1. About once an hour, the auditor saves a `Snapshot`: the deployment
 //!    it audits, its `AuditState`, and the UTXO pool. The audit state is the
 //!    position of each poller, every open state machine, the suspect spends
-//!    of the last pool check. All of it is taken at one instant.
+//!    of the last pool check, and the deposit approvals still unsettled. All
+//!    of it is taken at one instant.
 //! 2. A restart loads the machines and resumes each poller at its saved
 //!    position. It reads no event twice and skips none, so no flow is cut
 //!    in two.
@@ -38,6 +39,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::config::Config;
+use crate::domain::SuiDepositApprovedEvent;
 use crate::domain::utxo_pool::SuspectSpend;
 use crate::domain::utxo_pool::UtxoPool;
 use crate::domain::utxo_pool::UtxoWire;
@@ -78,6 +80,11 @@ pub struct AuditState {
     pub hbtc_supply_above_pool_since: Option<UnixSeconds>,
     /// Move's time of the latest Sui `DepositApproved`.
     pub last_deposit_approval: Option<UnixSeconds>,
+    /// The deposit approvals that no source has settled yet. Their deadlines
+    /// are not kept, so each starts again at the first check after a restart.
+    /// A snapshot saved before approvals were kept has none.
+    #[serde(default)]
+    pub unsettled_approvals: Vec<SuiDepositApprovedEvent>,
 }
 
 impl Snapshot {
@@ -167,6 +174,7 @@ impl SnapshotStore {
             withdrawals = state.withdrawals.len(),
             deposits = state.deposits.len(),
             suspect_spends = state.suspect_spends.len(),
+            unsettled_approvals = state.unsettled_approvals.len(),
             utxos = pool.len(),
             "saving the snapshot"
         );
@@ -209,6 +217,7 @@ mod tests {
     use crate::domain::DepositId;
     use crate::domain::WithdrawalEventType;
     use crate::rpc::sui::tests::hashi_approval;
+    use crate::test_utils::approval_of;
     use crate::test_utils::deposit_request;
     use crate::test_utils::txid;
     use crate::test_utils::unapproved;
@@ -216,7 +225,8 @@ mod tests {
     use bitcoin::ScriptBuf;
     use hashi_types::guardian::s3::S3HourDirectory;
 
-    /// A state with one open withdrawal, one open deposit and a suspect spend.
+    /// A state with one open withdrawal, one open deposit, a suspect spend and
+    /// an unsettled approval.
     fn state() -> AuditState {
         let approval = hashi_approval();
         let mut withdrawal = WithdrawalStateMachine::new(approval.clone(), &Timing::for_tests());
@@ -247,6 +257,7 @@ mod tests {
             )],
             hbtc_supply_above_pool_since: Some(1_700_000_600),
             last_deposit_approval: Some(1_700_000_500),
+            unsettled_approvals: vec![approval_of(&deposit_request(), 1_700_000_500)],
         }
     }
 
@@ -283,6 +294,25 @@ mod tests {
         save(&store, &snapshot).await;
 
         assert_eq!(store.load().await.unwrap(), Some(snapshot));
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_saved_before_approvals_were_kept_loads_with_none() {
+        let store = SnapshotStore::in_memory();
+        let snapshot = Snapshot::new(&Config::for_tests(), state(), pool_with_a_utxo());
+        save(&store, &snapshot).await;
+        let key = Path::from(SNAPSHOT_KEY);
+        let bytes = store.store.get(&key).await.unwrap().bytes().await.unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        json.as_object_mut()
+            .unwrap()
+            .remove("unsettled_approvals")
+            .unwrap();
+        put(&store, &key, serde_json::to_vec(&json).unwrap()).await;
+
+        let loaded = store.load().await.unwrap().unwrap();
+        assert!(loaded.state.unsettled_approvals.is_empty());
+        assert_eq!(loaded.state.deposits, snapshot.state.deposits);
     }
 
     #[tokio::test]
