@@ -80,6 +80,9 @@ impl EsploraClient {
         &self,
         outpoints: &[OutPoint],
     ) -> anyhow::Result<HashMap<OutPoint, ReferenceOutput>> {
+        if outpoints.is_empty() {
+            return Ok(HashMap::new());
+        }
         let tip_height = self
             .get("/blocks/tip/height")?
             .context("esplora has no tip height")?
