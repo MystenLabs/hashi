@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-FALLBACK_VERSION="testnet-v1.82.2"
+# Must be sui 1.84 or later: sui-rpc 0.5.0's ledger streams and
+# execute_transaction_and_wait_for_checkpoint fail with DataLoss against an
+# older node, because it does not set Watermark.cursor_position.
+FALLBACK_VERSION="testnet-v1.85.2"
 S3_BASE_URL="https://sui-releases.s3-accelerate.amazonaws.com"
 
 echo "Detecting latest Sui testnet version with a published binary..."

@@ -7344,8 +7344,9 @@ checksum = "734676eb262c623cec13c3155096e08d1f8f29adce39ba17948b18dad1e54142"
 
 [[package]]
 name = "sui-crypto"
-version = "0.4.0"
-source = "git+https://github.com/MystenLabs/sui-rust-sdk.git?rev=f9b4465d8e95358b4a0bef225e611797de9b30e7#f9b4465d8e95358b4a0bef225e611797de9b30e7"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a56fc7c0215abee94490aa5a9b740ac015cca38b0fc20a466d5c0cd1ff9e10eb"
 dependencies = [
  "base64ct",
  "bech32 0.11.1",
@@ -7396,15 +7397,18 @@ dependencies = [
 
 [[package]]
 name = "sui-rpc"
-version = "0.4.0"
-source = "git+https://github.com/MystenLabs/sui-rust-sdk.git?rev=f9b4465d8e95358b4a0bef225e611797de9b30e7#f9b4465d8e95358b4a0bef225e611797de9b30e7"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65e81c77d9de20ca3956bfd1b0fb59c9008009f66ae433ce1eda99aabac601ac"
 dependencies = [
  "base64 0.22.1",
  "bcs",
  "bytes",
  "futures",
+ "h2 0.4.15",
  "http 1.4.0",
  "http-body 1.0.1",
+ "http-body-util",
  "hyper 1.10.1",
  "prost",
  "prost-types",
@@ -7420,8 +7424,9 @@ dependencies = [
 
 [[package]]
 name = "sui-sdk-types"
-version = "0.4.0"
-source = "git+https://github.com/MystenLabs/sui-rust-sdk.git?rev=f9b4465d8e95358b4a0bef225e611797de9b30e7#f9b4465d8e95358b4a0bef225e611797de9b30e7"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62f4e999a04f5b34d13951a93287bddd61396a1a8c149fb126ab591a05504007"
 dependencies = [
  "base64ct",
  "bcs",
@@ -7441,8 +7446,9 @@ dependencies = [
 
 [[package]]
 name = "sui-transaction-builder"
-version = "0.4.0"
-source = "git+https://github.com/MystenLabs/sui-rust-sdk.git?rev=f9b4465d8e95358b4a0bef225e611797de9b30e7#f9b4465d8e95358b4a0bef225e611797de9b30e7"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8cb547677abcc2283af7baccf73663f85b90123d658658ea9fa7b7d8ead14047"
 dependencies = [
  "async-trait",
  "bcs",

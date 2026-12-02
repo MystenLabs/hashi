@@ -366,8 +366,9 @@ impl SubmitCertError {
             Some(TxFailure::NotSubmitted(_)) | None => Self::NotSubmitted(e),
             Some(TxFailure::Rejected { status, .. }) => Self::Rejected(status.clone()),
             Some(TxFailure::Submit(inner)) => match **inner {
-                // Both a failed subscribe (nothing sent) and a failed execute call (possibly
-                // already forwarded to validators) arrive as `RpcError`, indistinguishable here.
+                // Both a failed pre-submit lookup (nothing sent) and a failed execute call
+                // (possibly already forwarded to validators) arrive as `RpcError`,
+                // indistinguishable here.
                 ExecuteAndWaitError::RpcError(_) => Self::SubmitFailed(e),
                 ExecuteAndWaitError::MissingTransaction
                 | ExecuteAndWaitError::ProtoConversionError(_) => Self::NotSubmitted(e),
@@ -3447,20 +3448,56 @@ mod tests {
 
     #[tokio::test]
     async fn finalize_rejects_failed_effects_that_execute_returns() {
-        use sui_rpc::proto::sui::rpc::v2::Checkpoint;
+        use bytes::Bytes;
         use sui_rpc::proto::sui::rpc::v2::ExecutedTransaction;
+        use sui_rpc::proto::sui::rpc::v2::GetServiceInfoRequest;
+        use sui_rpc::proto::sui::rpc::v2::GetServiceInfoResponse;
+        use sui_rpc::proto::sui::rpc::v2::GetTransactionRequest;
+        use sui_rpc::proto::sui::rpc::v2::GetTransactionResponse;
+        use sui_rpc::proto::sui::rpc::v2::LedgerPosition;
+        use sui_rpc::proto::sui::rpc::v2::ListTransactionsRequest;
+        use sui_rpc::proto::sui::rpc::v2::ListTransactionsResponse;
+        use sui_rpc::proto::sui::rpc::v2::QueryEnd;
+        use sui_rpc::proto::sui::rpc::v2::QueryEndReason;
         use sui_rpc::proto::sui::rpc::v2::SimulateTransactionRequest;
         use sui_rpc::proto::sui::rpc::v2::SimulateTransactionResponse;
-        use sui_rpc::proto::sui::rpc::v2::SubscribeCheckpointsRequest;
-        use sui_rpc::proto::sui::rpc::v2::SubscribeCheckpointsResponse;
         use sui_rpc::proto::sui::rpc::v2::TransactionEffects;
-        use sui_rpc::proto::sui::rpc::v2::subscription_service_server::SubscriptionService;
-        use sui_rpc::proto::sui::rpc::v2::subscription_service_server::SubscriptionServiceServer;
+        use sui_rpc::proto::sui::rpc::v2::Watermark;
+        use sui_rpc::proto::sui::rpc::v2::ledger_service_server::LedgerService;
+        use sui_rpc::proto::sui::rpc::v2::ledger_service_server::LedgerServiceServer;
         use sui_rpc::proto::sui::rpc::v2::transaction_execution_service_server::TransactionExecutionService;
         use sui_rpc::proto::sui::rpc::v2::transaction_execution_service_server::TransactionExecutionServiceServer;
 
-        /// A fullnode that simulates every transaction as `transaction`, then
-        /// executes and checkpoints it with `status`.
+        /// The fullnode's latest checkpoint, which holds `transaction` at
+        /// index 0 and nothing else.
+        const TIP: u64 = 1;
+
+        /// The watermark at the boundary just before the transaction at
+        /// `(checkpoint, transaction_index)`, with the `cursor_position` that
+        /// sui 1.84 and later report. `TIP` holds only the one transaction, so
+        /// both boundaries this mock reports, just past that transaction and
+        /// at the start of the next checkpoint, cover `TIP`.
+        fn watermark(checkpoint: u64, transaction_index: u64) -> Watermark {
+            let mut watermark = Watermark::default();
+            watermark.cursor = Some(Bytes::from(format!("{checkpoint}:{transaction_index}")));
+            watermark.checkpoint = Some(TIP);
+            watermark.cursor_position = Some(
+                LedgerPosition::default()
+                    .with_checkpoint(checkpoint)
+                    .with_transaction_index(transaction_index),
+            );
+            watermark
+        }
+
+        /// A fullnode at checkpoint `TIP` that simulates every transaction as
+        /// `transaction`, executes it with `status`, and lists it as the
+        /// first transaction of `TIP`.
+        ///
+        /// `execute_transaction_and_wait_for_checkpoint` reads the height,
+        /// looks the transaction up, and then lists the sender's transactions
+        /// from that height while it executes. It finds the transaction in
+        /// that first scan and stops, so the mock serves no later scan and no
+        /// subscription.
         #[derive(Clone)]
         struct Fullnode {
             transaction: Transaction,
@@ -3473,6 +3510,68 @@ mod tests {
                     .with_digest(self.transaction.digest().to_string())
                     .with_transaction(self.transaction.clone())
                     .with_effects(TransactionEffects::default().with_status(status))
+            }
+
+            fn checkpointed(&self) -> ExecutedTransaction {
+                ExecutedTransaction::default()
+                    .with_digest(self.transaction.digest().to_string())
+                    .with_checkpoint(TIP)
+                    .with_transaction_index(0)
+                    .with_timestamp(prost_types::Timestamp::default())
+            }
+        }
+
+        #[tonic::async_trait]
+        impl LedgerService for Fullnode {
+            async fn get_service_info(
+                &self,
+                _request: tonic::Request<GetServiceInfoRequest>,
+            ) -> Result<tonic::Response<GetServiceInfoResponse>, tonic::Status> {
+                let mut response = GetServiceInfoResponse::default();
+                response.checkpoint_height = Some(TIP);
+                Ok(tonic::Response::new(response))
+            }
+
+            /// Nothing is in a checkpoint before it is submitted, so the
+            /// lookup never finds the transaction and execution always runs.
+            async fn get_transaction(
+                &self,
+                _request: tonic::Request<GetTransactionRequest>,
+            ) -> Result<tonic::Response<GetTransactionResponse>, tonic::Status> {
+                Err(tonic::Status::not_found("transaction not found"))
+            }
+
+            /// Answers the stream's first scan, of checkpoint `TIP`, with the
+            /// transaction and the end of the scan. Any other scan means the
+            /// SDK no longer finds the transaction there, which this mock
+            /// does not model.
+            async fn list_transactions(
+                &self,
+                request: tonic::Request<ListTransactionsRequest>,
+            ) -> Result<
+                tonic::Response<tonic::codegen::BoxStream<ListTransactionsResponse>>,
+                tonic::Status,
+            > {
+                let request = request.into_inner();
+                if (request.start_checkpoint, request.end_checkpoint) != (Some(TIP), Some(TIP + 1))
+                {
+                    return Err(tonic::Status::unimplemented(format!(
+                        "the mock lists only checkpoint {TIP}, not {request:?}"
+                    )));
+                }
+
+                let mut found = ListTransactionsResponse::default();
+                found.transaction = Some(self.checkpointed());
+                found.watermark = Some(watermark(TIP, 1));
+                let mut query_end = QueryEnd::default();
+                query_end.reason = Some(QueryEndReason::CheckpointBound as i32);
+                let mut end = ListTransactionsResponse::default();
+                end.watermark = Some(watermark(TIP + 1, 0));
+                end.end = Some(query_end);
+                Ok(tonic::Response::new(Box::pin(futures::stream::iter([
+                    Ok(found),
+                    Ok(end),
+                ]))))
             }
         }
 
@@ -3496,29 +3595,6 @@ mod tests {
                     ExecuteTransactionResponse::default()
                         .with_transaction(self.executed(self.status.clone())),
                 ))
-            }
-        }
-
-        #[tonic::async_trait]
-        impl SubscriptionService for Fullnode {
-            async fn subscribe_checkpoints(
-                &self,
-                _request: tonic::Request<SubscribeCheckpointsRequest>,
-            ) -> Result<
-                tonic::Response<tonic::codegen::BoxStream<SubscribeCheckpointsResponse>>,
-                tonic::Status,
-            > {
-                let checkpoint = Checkpoint::default()
-                    .with_sequence_number(1)
-                    .with_transactions(vec![
-                        ExecutedTransaction::default()
-                            .with_digest(self.transaction.digest().to_string()),
-                    ]);
-                let frame = SubscribeCheckpointsResponse::default()
-                    .with_cursor(1)
-                    .with_checkpoint(checkpoint);
-                let frames = futures::stream::iter([Ok(frame)]);
-                Ok(tonic::Response::new(Box::pin(frames)))
             }
         }
 
@@ -3547,7 +3623,7 @@ mod tests {
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(TransactionExecutionServiceServer::new(fullnode.clone()))
-                .add_service(SubscriptionServiceServer::new(fullnode))
+                .add_service(LedgerServiceServer::new(fullnode))
                 .serve_with_incoming(incoming),
         );
         let mut client = Client::new(format!("http://{addr}").as_str()).unwrap();
