@@ -11,6 +11,7 @@ use hpke::kdf::HkdfSha384;
 use hpke::kem::X25519HkdfSha256;
 use rand_core::CryptoRng;
 use rand_core::RngCore;
+use rand_core_compat::Rng06;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -32,7 +33,7 @@ pub struct Ciphertext {
 
 impl GuardianEncKeyPair {
     pub fn random<R: CryptoRng + RngCore>(rng: &mut R) -> Self {
-        let (sk, pk) = X25519HkdfSha256::gen_keypair(rng);
+        let (sk, pk) = X25519HkdfSha256::gen_keypair_with_rng(&mut Rng06(rng));
         Self { sk, pk }
     }
 
@@ -53,13 +54,13 @@ pub fn encrypt<R: CryptoRng + RngCore>(
     rng: &mut R,
 ) -> GuardianResult<Ciphertext> {
     let (encapsulated_key, aes_ciphertext) =
-        hpke::single_shot_seal::<AesGcm256, HkdfSha384, X25519HkdfSha256, _>(
+        hpke::single_shot_seal_with_rng::<AesGcm256, HkdfSha384, X25519HkdfSha256>(
             &hpke::OpModeS::Base,
             pk,
             &[],
             bytes,
             aad.unwrap_or(&[0; 32]),
-            rng,
+            &mut Rng06(rng),
         )
         .map_err(|e| InvalidInputs(format!("Encryption failed: {}", e)))?;
     Ok(Ciphertext {
@@ -105,5 +106,46 @@ mod tests {
             decrypt(&ciphertext, keypair.secret_key(), wrong_aad)
                 .is_err_and(|x| matches!(x, InvalidInputs(_)))
         );
+    }
+
+    /// Keys and ciphertext produced by hpke 0.12 from fixed `StdRng` seeds; the
+    /// current implementation must reproduce and open them byte for byte.
+    #[test]
+    fn test_hpke_0_12_fixture_compatibility() {
+        use rand::SeedableRng;
+        use rand::rngs::StdRng;
+
+        const PUBLIC_KEY: &str = "4df3efdef77b9e29bfa478311e56cfd120c2967d56307d7d33e6e47bce60fb21";
+        const ENCAPSULATED_KEY: &str =
+            "3662aa015098d40499fefa3bfd5e878369139dca7ae52ee82bd9f52f82122b65";
+        const AES_CIPHERTEXT: &str = "f28203afcf7682c18dcde14d56bc4034ce1584edc1d61d797604171a1ebfc669dad362f7928c8754e391a54fc8d0c7d9";
+        let plaintext = b"hashi guardian hpke 0.12 fixture";
+        let aad = Some(&[0x42; 32]);
+
+        let keypair = GuardianEncKeyPair::random(&mut StdRng::from_seed([1; 32]));
+        assert_eq!(hex::encode(keypair.public_key().to_bytes()), PUBLIC_KEY);
+        assert_eq!(
+            EncPubKey::from_bytes(&hex::decode(PUBLIC_KEY).unwrap()).unwrap(),
+            *keypair.public_key()
+        );
+
+        let fixture = Ciphertext {
+            encapsulated_key: hex::decode(ENCAPSULATED_KEY).unwrap(),
+            aes_ciphertext: hex::decode(AES_CIPHERTEXT).unwrap(),
+        };
+        let ciphertext = encrypt(
+            plaintext,
+            keypair.public_key(),
+            aad,
+            &mut StdRng::from_seed([2; 32]),
+        )
+        .unwrap();
+        assert_eq!(ciphertext, fixture);
+
+        assert_eq!(
+            decrypt(&fixture, keypair.secret_key(), aad).unwrap(),
+            plaintext
+        );
+        assert!(decrypt(&fixture, keypair.secret_key(), None).is_err());
     }
 }

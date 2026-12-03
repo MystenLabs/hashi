@@ -710,24 +710,25 @@ impl Config {
         ))
     }
 
+    /// Loads `tls_private_key` as a PKCS#8 PEM or DER file path, or as inline
+    /// PKCS#8 PEM.
     pub fn tls_private_key(&self) -> Result<ed25519_dalek::SigningKey, anyhow::Error> {
         use ed25519_dalek::pkcs8::DecodePrivateKey;
+        use ed25519_dalek::pkcs8::spki::der::zeroize::Zeroizing;
 
         let raw = self
             .tls_private_key
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("no tls_private_key configured"))?;
 
-        if let Ok(private_key) = ed25519_dalek::SigningKey::read_pkcs8_pem_file(raw) {
-            Ok(private_key)
-        } else if let Ok(private_key) = ed25519_dalek::SigningKey::read_pkcs8_der_file(raw) {
-            Ok(private_key)
-        } else if let Ok(private_key) = ed25519_dalek::SigningKey::from_pkcs8_pem(raw) {
-            Ok(private_key)
-        } else {
-            // maybe some other format?
-            Err(anyhow::anyhow!("unable to load tls_private_key"))
-        }
+        let private_key = match std::fs::read(raw).map(Zeroizing::new) {
+            Ok(file) => std::str::from_utf8(&file)
+                .ok()
+                .and_then(|pem| ed25519_dalek::SigningKey::from_pkcs8_pem(pem).ok())
+                .or_else(|| ed25519_dalek::SigningKey::from_pkcs8_der(&file).ok()),
+            Err(_) => ed25519_dalek::SigningKey::from_pkcs8_pem(raw).ok(),
+        };
+        private_key.ok_or_else(|| anyhow::anyhow!("unable to load tls_private_key"))
     }
 
     pub fn tls_public_key(&self) -> Result<ed25519_dalek::VerifyingKey, anyhow::Error> {
@@ -986,7 +987,8 @@ impl Config {
             metrics_push: None,
         };
 
-        let tls_private_key = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
+        let tls_private_key =
+            ed25519_dalek::SigningKey::from_bytes(&rand::Rng::r#gen(&mut rand::rngs::OsRng));
 
         config.tls_private_key = Some(
             tls_private_key
@@ -1340,6 +1342,75 @@ mod tests {
         let tls_key = config.tls_private_key.as_ref().unwrap();
         assert!(tls_key.starts_with("-----BEGIN PRIVATE KEY-----"));
         assert!(tls_key.ends_with("-----END PRIVATE KEY-----\n"));
+    }
+
+    /// Validator TLS keys written before the ed25519-dalek 3 upgrade must
+    /// still load from every accepted form and produce the proof of
+    /// possession that `tls_key_registration_tests.move` verifies on chain.
+    #[test]
+    fn tls_private_key_loads_legacy_pkcs8_and_signs_move_pop_fixture() {
+        // ed25519-dalek 2.2 `to_pkcs8_pem` output (PKCS#8 v2) for seed [0x42; 32].
+        const DALEK_V2_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+            MFECAQEwBQYDK2VwBCIEIEJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJC\n\
+            gSEAIVL40Zt5HSRFMkLhXy6rbLfP+ntqXtMAl5YOBpiB2xI=\n\
+            -----END PRIVATE KEY-----\n";
+        // `openssl pkey` output (PKCS#8 v1) for the same seed.
+        const OPENSSL_V1_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+            MC4CAQAwBQYDK2VwBCIEIEJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJC\n\
+            -----END PRIVATE KEY-----\n";
+        const DALEK_V2_DER: &str = "3051020101300506032b657004220420\
+            4242424242424242424242424242424242424242424242424242424242424242\
+            8121002152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12";
+
+        let dir = tempfile::tempdir().unwrap();
+        let pem_path = dir.path().join("tls.pem");
+        let der_path = dir.path().join("tls.der");
+        std::fs::write(&pem_path, DALEK_V2_PEM).unwrap();
+        std::fs::write(&der_path, hex::decode(DALEK_V2_DER).unwrap()).unwrap();
+
+        let hashi_id = Address::new([0xAB; 32]);
+        let validator = Address::new([0xCD; 32]);
+        let mut config = Config::new_for_testing();
+        for source in [
+            pem_path.to_str().unwrap(),
+            der_path.to_str().unwrap(),
+            DALEK_V2_PEM,
+            OPENSSL_V1_PEM,
+        ] {
+            config.tls_private_key = Some(source.to_owned());
+            let key = config.tls_private_key().unwrap();
+            assert_eq!(key.to_bytes(), [0x42; 32]);
+
+            let public_key = config.tls_public_key().unwrap().to_bytes();
+            assert_eq!(
+                hex::encode(public_key),
+                "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
+            );
+            let preimage = hashi_types::committee::tls_proof_of_possession_preimage(
+                hashi_id, validator, public_key,
+            );
+            assert_eq!(
+                hex::encode(ed25519_dalek::Signer::sign(&key, &preimage).to_bytes()),
+                "440c4f5d01b811edf09afc277eebbcfff5f6c732887dd8ea4acf3aa54119a3db\
+                 c24255993e8074390b3c43aa256ab5c47750322ec1f07696a6f1339454a7cc0d"
+            );
+        }
+
+        // Keys written after the upgrade keep the legacy on-disk encoding.
+        use ed25519_dalek::pkcs8::EncodePrivateKey;
+        let key = config.tls_private_key().unwrap();
+        assert_eq!(
+            *key.to_pkcs8_pem(ed25519_dalek::pkcs8::spki::der::pem::LineEnding::LF)
+                .unwrap(),
+            DALEK_V2_PEM
+        );
+        assert_eq!(
+            hex::encode(key.to_pkcs8_der().unwrap().as_bytes()),
+            DALEK_V2_DER
+        );
+
+        config.tls_private_key = Some(dir.path().join("missing").to_str().unwrap().to_owned());
+        assert!(config.tls_private_key().is_err());
     }
 
     #[test]

@@ -1700,7 +1700,7 @@ mod tests {
         let mut updated_config = v1_config.clone();
         use ed25519_dalek::pkcs8::EncodePrivateKey as _;
         updated_config.tls_private_key = Some(
-            ed25519_dalek::SigningKey::generate(&mut rand::thread_rng())
+            ed25519_dalek::SigningKey::from_bytes(&rand::random())
                 .to_pkcs8_pem(ed25519_dalek::pkcs8::spki::der::pem::LineEnding::LF)
                 .unwrap()
                 .to_string(),
