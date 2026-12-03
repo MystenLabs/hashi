@@ -1689,17 +1689,24 @@ pub(crate) mod tests {
         let db = Database::open(tmpdir.path()).unwrap();
 
         let (round_state, _, _) = avid_round_fixture();
-        for batch_index in 0..256 {
+        let value = bcs::to_bytes(&round_state).unwrap();
+        for batch_index in 0..256u32 {
             for dealer in 0..16u8 {
-                db.store_avid_round_state(
-                    1,
-                    batch_index,
-                    &Address::new([dealer; 32]),
-                    &round_state,
-                )
-                .unwrap();
+                let key = [
+                    1u64.to_be_bytes().as_slice(),
+                    batch_index.to_be_bytes().as_slice(),
+                    [dealer; 32].as_slice(),
+                ]
+                .concat();
+                db.avid_round_states.insert(key, value.clone()).unwrap();
             }
         }
+        assert!(
+            db.get_avid_round_state(1, 0, &Address::new([0u8; 32]))
+                .unwrap()
+                .is_some(),
+            "direct inserts must use the store's key layout",
+        );
         db.avid_round_states.rotate_memtable_and_wait().unwrap();
         let occupied = bytes_on_disk(&db.avid_round_states);
         assert!(occupied > 0, "epoch 1 should be on disk before pruning");
@@ -1831,12 +1838,10 @@ pub(crate) mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
 
-        assert!(matches!(
-            db.store_avid_round_state(1, 0, &dealer, &round_state),
-            Err(fjall::Error::Poisoned)
-        ));
-
+        let refused = db.store_avid_round_state(1, 0, &dealer, &round_state);
         std::mem::forget(db);
+
+        assert!(matches!(refused, Err(fjall::Error::Poisoned)));
     }
 
     #[test]
