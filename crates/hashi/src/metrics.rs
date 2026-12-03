@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
+use prometheus::Counter;
 use prometheus::CounterVec;
 use prometheus::Histogram;
 use prometheus::HistogramVec;
@@ -15,6 +16,7 @@ use prometheus::IntGauge;
 use prometheus::IntGaugeVec;
 use prometheus::Registry;
 use prometheus::register_counter_vec_with_registry;
+use prometheus::register_counter_with_registry;
 use prometheus::register_histogram_vec_with_registry;
 use prometheus::register_histogram_with_registry;
 use prometheus::register_int_counter_vec_with_registry;
@@ -287,6 +289,8 @@ pub struct Metrics {
     db_major_compaction_failures_total: IntCounterVec,
     db_keyspace_disk_bytes: IntGaugeVec,
     db_poisoned: IntGauge,
+    db_syncs_total: IntCounter,
+    db_sync_seconds_total: Counter,
     pub mpc_prepare_signing_duration_seconds: HistogramVec,
     pub mpc_total_duration_seconds: HistogramVec,
     pub mpc_dealer_crypto_duration_seconds: HistogramVec,
@@ -1688,6 +1692,20 @@ impl Metrics {
                 registry,
             )
             .unwrap(),
+            db_syncs_total: register_int_counter_with_registry!(
+                "hashi_db_syncs_total",
+                "Syncs to disk made when storing AVID rows, failed ones included; sampled with the \
+                 other database metrics",
+                registry,
+            )
+            .unwrap(),
+            db_sync_seconds_total: register_counter_with_registry!(
+                "hashi_db_sync_seconds_total",
+                "Seconds spent in syncs to disk made when storing AVID rows; sampled with the other \
+                 database metrics",
+                registry,
+            )
+            .unwrap(),
             mpc_prepare_signing_duration_seconds: register_histogram_vec_with_registry!(
                 "hashi_mpc_prepare_signing_duration_seconds",
                 "Duration of prepare_signing",
@@ -2039,6 +2057,11 @@ impl Metrics {
                 .set(i64::try_from(bytes).unwrap_or(i64::MAX));
         }
         self.db_poisoned.set(i64::from(db.is_poisoned()));
+        let (syncs, sync_time) = db.sync_tallies();
+        self.db_syncs_total
+            .inc_by(syncs.saturating_sub(self.db_syncs_total.get()));
+        self.db_sync_seconds_total
+            .inc_by((sync_time.as_secs_f64() - self.db_sync_seconds_total.get()).max(0.0));
     }
 
     pub fn set_utxo_pool_ages(&self, average_age_blocks: i64, oldest_age_blocks: i64) {

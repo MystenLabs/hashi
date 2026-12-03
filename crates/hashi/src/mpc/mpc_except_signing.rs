@@ -2358,13 +2358,12 @@ impl MpcManager {
         &mut self,
         batch_index: u32,
         dealer: Address,
-        held: HeldAvidEchoes,
+        held: Arc<HeldAvidEchoes>,
     ) -> MpcResult<()> {
         self.public_messages_store
             .store_avid_held_echoes(self.mpc_config.epoch, batch_index, &dealer, &held)
             .map_err(|e| MpcError::StorageError(e.to_string()))?;
-        self.avid_held_echoes
-            .insert((batch_index, dealer), Arc::new(held));
+        self.avid_held_echoes.insert((batch_index, dealer), held);
         self.cap_avid_dealer_state(dealer, batch_index);
         Ok(())
     }
@@ -3100,19 +3099,19 @@ impl MpcManager {
                     confirm_cert.clone(),
                 )?;
                 let vote_hash = hash_avid_vote(&avid_vote);
-                if let Some(held) = self.try_get_avid_held_echoes(batch_index, &sender)?
-                    && hash_avid_vote(&held.0) != vote_hash
+                let stored = self.try_get_avid_held_echoes(batch_index, &sender)?;
+                if stored
+                    .as_ref()
+                    .is_some_and(|held| hash_avid_vote(&held.0) != vote_hash)
                 {
                     return Err(MpcError::InvalidMessage {
                         sender,
                         reason: "Dealer sent a different dispersal".to_string(),
                     });
                 }
-                self.persist_and_cache_avid_held_echoes(
-                    batch_index,
-                    sender,
-                    (avid_vote.clone(), echoes, confirm_cert.clone()),
-                )?;
+                let held =
+                    stored.unwrap_or_else(|| Arc::new((avid_vote, echoes, confirm_cert.clone())));
+                self.persist_and_cache_avid_held_echoes(batch_index, sender, held)?;
                 Ok(vote)
             }
             AvidNonceMessageKind::Echo { .. } => Err(MpcError::InvalidMessage {

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use fastcrypto::groups::ristretto255::RistrettoScalar;
 use fastcrypto::serde_helpers::ToFromByteArray;
@@ -86,6 +88,9 @@ pub struct Database {
     // key: `MAINTENANCE_COMPACTION_KEY`
     // value: big endian u64 unix seconds of the last major compaction
     maintenance: Keyspace,
+
+    syncs: AtomicU64,
+    sync_nanos: AtomicU64,
 }
 
 const ENCRYPTION_KEYS_CF_NAME: &str = "encryption_keys";
@@ -213,6 +218,8 @@ impl Database {
             avid_dealer_builders,
             avid_held_echoes,
             maintenance,
+            syncs: AtomicU64::new(0),
+            sync_nanos: AtomicU64::new(0),
         })
     }
 
@@ -254,10 +261,40 @@ impl Database {
     /// fjall only reports poisoning by refusing a write; `persist` checks the
     /// flag before touching the journal, so this is free once poisoned.
     pub fn is_poisoned(&self) -> bool {
-        matches!(
-            self.db.persist(fjall::PersistMode::Buffer),
-            Err(fjall::Error::Poisoned)
+        matches!(self.refuse_if_poisoned(), Err(fjall::Error::Poisoned))
+    }
+
+    fn refuse_if_poisoned(&self) -> Result<()> {
+        self.db.persist(fjall::PersistMode::Buffer)
+    }
+
+    fn sync(&self) -> Result<()> {
+        let started = std::time::Instant::now();
+        let synced = self.db.persist(fjall::PersistMode::SyncAll);
+        self.syncs.fetch_add(1, Ordering::Relaxed);
+        self.sync_nanos.fetch_add(
+            u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        synced
+    }
+
+    pub fn sync_tallies(&self) -> (u64, std::time::Duration) {
+        (
+            self.syncs.load(Ordering::Relaxed),
+            std::time::Duration::from_nanos(self.sync_nanos.load(Ordering::Relaxed)),
         )
+    }
+
+    fn put_synced(&self, keyspace: &Keyspace, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
+        if keyspace
+            .get(&key)?
+            .is_some_and(|held| held[..] == value[..])
+        {
+            return self.refuse_if_poisoned();
+        }
+        keyspace.insert(key, value)?;
+        self.sync()
     }
 
     /// Rewrite every keyspace into a single run, dropping what
@@ -461,7 +498,7 @@ impl Database {
         ]
         .concat();
         let value = bcs::to_bytes(state).unwrap();
-        self.avid_round_states.insert(key, value)
+        self.put_synced(&self.avid_round_states, key, value)
     }
 
     pub fn get_avid_round_state(
@@ -506,7 +543,7 @@ impl Database {
         ]
         .concat();
         let value = bcs::to_bytes(held).unwrap();
-        self.avid_held_echoes.insert(key, value)
+        self.put_synced(&self.avid_held_echoes, key, value)
     }
 
     pub fn get_avid_held_echoes(
@@ -536,7 +573,7 @@ impl Database {
         ]
         .concat();
         let value = bcs::to_bytes(builder).unwrap();
-        self.avid_dealer_builders.insert(key, value)
+        self.put_synced(&self.avid_dealer_builders, key, value)
     }
 
     pub fn get_avid_dealer_builder(
@@ -926,23 +963,33 @@ pub(crate) mod tests {
         avid_round_fixture().0
     }
 
+    fn held_echoes_fixture(
+        vote: batch_avss_avid::AvidVote,
+        signers_bitmap: &[u8],
+    ) -> crate::mpc::types::HeldAvidEchoes {
+        use fastcrypto::traits::ToFromBytes;
+        let message = crate::mpc::types::AvssVoteMessagesHash {
+            dealer_address: Address::new([0u8; 32]),
+            messages_hash: crate::mpc::types::MessagesHash::from([7u8; 32]),
+            batch_index: 0,
+        };
+        let signature = hashi_types::committee::BLS12381AggregateSignature::default();
+        let cert = hashi_types::committee::SignedMessage::new(
+            1,
+            message,
+            signature.as_bytes(),
+            signers_bitmap,
+        )
+        .unwrap();
+        (vote, Vec::new(), cert)
+    }
+
     #[test]
     fn test_avid_held_echoes_store_round_trips() {
         let tmpdir = tempfile::Builder::new().tempdir().unwrap();
         let db = Database::open(tmpdir.path()).unwrap();
         let dealer = Address::new([3u8; 32]);
-        let cert = {
-            use fastcrypto::traits::ToFromBytes;
-            let message = crate::mpc::types::AvssVoteMessagesHash {
-                dealer_address: Address::new([0u8; 32]),
-                messages_hash: crate::mpc::types::MessagesHash::from([7u8; 32]),
-                batch_index: 0,
-            };
-            let signature = hashi_types::committee::BLS12381AggregateSignature::default();
-            hashi_types::committee::SignedMessage::new(1, message, signature.as_bytes(), &[1u8])
-                .unwrap()
-        };
-        let held: crate::mpc::types::HeldAvidEchoes = (avid_round_fixture().2, Vec::new(), cert);
+        let held = held_echoes_fixture(avid_round_fixture().2, &[1u8]);
 
         assert!(db.get_avid_held_echoes(1, 0, &dealer).unwrap().is_none());
         db.store_avid_held_echoes(1, 0, &dealer, &held).unwrap();
@@ -1360,6 +1407,7 @@ pub(crate) mod tests {
 
         assert!(db.get_avid_dealer_builder(1, 0).unwrap().is_none());
         db.store_avid_dealer_builder(1, 0, &builder).unwrap();
+        assert_eq!(db.sync_tallies().0, 1);
         let got = db.get_avid_dealer_builder(1, 0).unwrap().unwrap();
         assert_eq!(
             bcs::to_bytes(&got).unwrap(),
@@ -1761,6 +1809,62 @@ pub(crate) mod tests {
 
         // Dropping the database blocks forever once a worker has crashed.
         std::mem::forget(db);
+    }
+
+    #[test]
+    fn test_unchanged_avid_row_is_refused_once_poisoned() {
+        let tmpdir = tempfile::Builder::new().tempdir().unwrap();
+        let db = Database::open(tmpdir.path()).unwrap();
+        let (round_state, _, _) = avid_round_fixture();
+        let dealer = Address::new([1u8; 32]);
+        db.store_avid_round_state(1, 0, &dealer, &round_state)
+            .unwrap();
+
+        std::fs::remove_dir_all(db.avid_round_states.path().join("tables")).unwrap();
+        assert!(db.avid_round_states.rotate_memtable().unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !db.is_poisoned() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the failed flush never poisoned the database"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        assert!(matches!(
+            db.store_avid_round_state(1, 0, &dealer, &round_state),
+            Err(fjall::Error::Poisoned)
+        ));
+
+        std::mem::forget(db);
+    }
+
+    #[test]
+    fn test_avid_stores_sync_new_and_changed_rows_only() {
+        let tmpdir = tempfile::Builder::new().tempdir().unwrap();
+        let db = Database::open(tmpdir.path()).unwrap();
+        let dealer = Address::new([3u8; 32]);
+        let syncs = || db.sync_tallies().0;
+
+        let (round_state, _, avid_vote) = avid_round_fixture();
+        db.store_avid_round_state(1, 0, &dealer, &round_state)
+            .unwrap();
+        assert_eq!(syncs(), 1);
+        db.store_avid_round_state(1, 0, &dealer, &round_state)
+            .unwrap();
+        assert_eq!(syncs(), 1);
+        db.store_avid_round_state(1, 0, &dealer, &create_test_avid_round_state())
+            .unwrap();
+        assert_eq!(syncs(), 2);
+
+        let held = held_echoes_fixture(avid_vote.clone(), &[1u8]);
+        db.store_avid_held_echoes(1, 0, &dealer, &held).unwrap();
+        assert_eq!(syncs(), 3);
+        db.store_avid_held_echoes(1, 0, &dealer, &held).unwrap();
+        assert_eq!(syncs(), 3);
+        let padded = held_echoes_fixture(avid_vote, &[1u8, 0u8]);
+        db.store_avid_held_echoes(1, 0, &dealer, &padded).unwrap();
+        assert_eq!(syncs(), 4);
     }
 
     #[test]
