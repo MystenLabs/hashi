@@ -206,6 +206,9 @@ impl Database {
         let maintenance = db.keyspace(MAINTENANCE_CF_NAME, KeyspaceCreateOptions::default)?;
         reject_legacy_epoch_keyed_format(&encryption_keys, ENCRYPTION_KEYS_CF_NAME)?;
         reject_legacy_epoch_keyed_format(&signing_keys, SIGNING_KEYS_CF_NAME)?;
+        db.persist(fjall::PersistMode::SyncAll).map_err(|e| {
+            anyhow::Error::new(e).context(format!("failed to sync database at {}", path.display()))
+        })?;
         Ok(Self {
             db,
             encryption_keys,
