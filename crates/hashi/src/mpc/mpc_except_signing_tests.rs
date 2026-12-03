@@ -1796,6 +1796,7 @@ struct InMemoryPublicMessagesStore {
     avid_held_echoes_stored: std::sync::Mutex<HashMap<(u32, Address), HeldAvidEchoes>>,
     avid_dealer_builder_stored: std::sync::Mutex<HashMap<u32, batch_avss_avid::AvssMessageBuilder>>,
     avid_round_state_reads: AtomicUsize,
+    avid_held_echoes_writes: AtomicUsize,
     fail_avid_round_state_reads: bool,
     fail_avid_held_echoes_reads: bool,
     fail_avid_round_state_writes: bool,
@@ -1810,6 +1811,7 @@ impl InMemoryPublicMessagesStore {
             avid_held_echoes_stored: std::sync::Mutex::new(HashMap::new()),
             avid_dealer_builder_stored: std::sync::Mutex::new(HashMap::new()),
             avid_round_state_reads: AtomicUsize::new(0),
+            avid_held_echoes_writes: AtomicUsize::new(0),
             fail_avid_round_state_reads: false,
             fail_avid_held_echoes_reads: false,
             fail_avid_round_state_writes: false,
@@ -1931,6 +1933,7 @@ impl PublicMessagesStore for InMemoryPublicMessagesStore {
         dealer: &Address,
         held: &HeldAvidEchoes,
     ) -> anyhow::Result<()> {
+        self.avid_held_echoes_writes.fetch_add(1, Ordering::Relaxed);
         self.avid_held_echoes_stored
             .lock()
             .unwrap()
@@ -14109,6 +14112,83 @@ fn test_handle_avid_dispersal_returns_vote_and_holds_echoes() {
         again.signature, response.signature,
         "identical re-send re-derives the identical Vote sig"
     );
+}
+
+#[test]
+fn test_handle_avid_dispersal_resend_with_a_padded_confirm_cert_keeps_the_first_held_row() {
+    let setup = TestSetup::new(10);
+    let batch_index = 0u32;
+    let fx = avid_pessimistic_fixture(&setup, 0, batch_index, &[0, 1, 2, 3, 4, 5, 6]);
+    let dispersals = fx
+        .dealer
+        .create_avid_nonce_dispersal_messages(&fx.builder, fx.confirm_cert.clone(), batch_index)
+        .unwrap();
+    let store = Arc::new(InMemoryPublicMessagesStore::new());
+    let mut receiver = setup.create_manager_with_store(1, store.clone());
+    receiver
+        .handle_send_messages_request(
+            fx.dealer_addr,
+            &SendMessagesRequest {
+                messages: fx.optimistic[1].1.clone(),
+            },
+        )
+        .unwrap();
+    let first = receiver
+        .handle_send_messages_request(
+            fx.dealer_addr,
+            &SendMessagesRequest {
+                messages: dispersals[1].1.clone(),
+            },
+        )
+        .unwrap();
+    let held_row = || {
+        let held = store.avid_held_echoes_stored.lock().unwrap();
+        bcs::to_bytes(&held[&(batch_index, fx.dealer_addr)]).unwrap()
+    };
+    let first_row = held_row();
+    let writes = || store.avid_held_echoes_writes.load(Ordering::Relaxed);
+    assert_eq!(writes(), 1);
+
+    let Messages::NonceGenerationAvid(AvidNonceMessage {
+        kind:
+            AvidNonceMessageKind::Dispersal {
+                dispersal,
+                confirm_cert,
+                optimistic_message,
+            },
+        ..
+    }) = dispersals[1].1.clone()
+    else {
+        panic!("expected an AVID dispersal message");
+    };
+    let padded_bitmap = [confirm_cert.signers_bitmap_bytes(), &[0u8]].concat();
+    assert_eq!(padded_bitmap.len(), 10usize.div_ceil(8));
+    let padded_cert = SignedMessage::new(
+        confirm_cert.epoch(),
+        confirm_cert.message().clone(),
+        confirm_cert.signature_bytes(),
+        &padded_bitmap,
+    )
+    .unwrap();
+    let resent = receiver
+        .handle_send_messages_request(
+            fx.dealer_addr,
+            &SendMessagesRequest {
+                messages: Messages::NonceGenerationAvid(AvidNonceMessage {
+                    batch_index,
+                    kind: AvidNonceMessageKind::Dispersal {
+                        dispersal,
+                        confirm_cert: padded_cert,
+                        optimistic_message,
+                    },
+                }),
+            },
+        )
+        .unwrap();
+
+    assert_eq!(resent.signature, first.signature);
+    assert_eq!(held_row(), first_row);
+    assert_eq!(writes(), 2);
 }
 
 #[test]
