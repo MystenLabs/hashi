@@ -639,7 +639,8 @@ fn task_definition(revision: u32) -> String {
 }
 
 /// Has the key provisioners provision `slot`'s guardian with the serving guardian's key, and the configuration a render
-/// gives it: its own build, the other slot's and the stack's `prev-builds`. A different allowlist has another hash.
+/// gives it: its own build, the other slot's and the stack's `prev-builds`, and the stack's limiter. A different
+/// allowlist or limiter has another hash.
 pub fn provision(state: &Rc<RefCell<State>>, slot: Slot) {
     let mut s = state.borrow_mut();
     let mut builds = vec![s.build(slot)];
@@ -662,22 +663,33 @@ pub fn provision(state: &Rc<RefCell<State>>, slot: Slot) {
             builds.push(build);
         }
     }
+    let sats = |key: &str| s.config[key].parse::<u64>().unwrap();
+    let limiter = json!({
+        "refill_rate": sats("refill-rate-sats-per-sec"),
+        "max_bucket_capacity": sats("max-bucket-capacity-sats"),
+    });
+    let mut record = init_record("", &builds);
+    record["mode"]["Withdraw"]["limiter_config"] = limiter.clone();
     let serving = &s.hosts[&s.deployed[&s.outputs_active.to_string()]].session;
     let serving_record = &s.init_records[&serving.key[..16]];
-    let hash = if init_record("", &builds)["deployment"] == serving_record["deployment"] {
+    let hash = if record["deployment"] == serving_record["deployment"]
+        && limiter == serving_record["mode"]["Withdraw"]["limiter_config"]
+    {
         serving.config_hash.clone().unwrap()
     } else {
         let mut hasher = std::hash::DefaultHasher::new();
         std::hash::Hash::hash(&builds, &mut hasher);
+        std::hash::Hash::hash(&limiter.to_string(), &mut hasher);
         format!("{:016x}", std::hash::Hasher::finish(&hasher)).repeat(4)
     };
+    record["mode"]["Withdraw"]["config_hash"] = hash.clone().into();
     let id = s.deployed[&slot.to_string()].clone();
     let host = s.hosts.get_mut(&id).unwrap();
     host.session.btc = Some(BTC.to_owned());
-    host.session.config_hash = Some(hash.clone());
+    host.session.config_hash = Some(hash);
     host.session.lifecycle = "withdraw/PROVISIONER_INITIALIZED".to_owned();
     let session = host.session.key[..16].to_owned();
-    s.init_records.insert(session, init_record(&hash, &builds));
+    s.init_records.insert(session, record);
 }
 
 /// A withdraw session's operator-init record, allowlisting `builds` with the first as its own.

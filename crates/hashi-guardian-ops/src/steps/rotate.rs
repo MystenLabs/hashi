@@ -401,7 +401,7 @@ pub fn switchover(ctx: &Ctx, slot_arg: Slot) -> Result<()> {
             // The hash covers the PCR allowlist too, which a rotation onto another build extends.
             let standby_init = OperatorInit::read(ctx, &bucket, &reached.signing_key)?;
             if standby_config != Some(standby_init.config_hash.as_str())
-                || !standby_init.keeps(&serving_init)
+                || !standby_init.keeps(&serving_init, LimiterChange::read(ctx)?.as_ref())
             {
                 bail!(
                     "slot {slot}'s guardian has config hash {}, but the serving guardian has {}; their limiter or deployment block differ, and switching over would change them",
@@ -762,10 +762,7 @@ impl OperatorInit {
                     .collect::<Vec<_>>(),
             },
         });
-        let limiter = json!({
-            "refill_rate": settings.refill_rate,
-            "max_bucket_capacity": settings.max_bucket_capacity,
-        });
+        let limiter = limiter_value(settings.refill_rate, settings.max_bucket_capacity);
         if self.deployment != deployment || self.limiter != limiter {
             bail!(
                 "slot {slot}'s configurations give limiter {limiter} and deployment {deployment}, but its guardian was initialized with limiter {} and deployment {}; activating it would fail once the old guardian has stopped: render the settings it was initialized with",
@@ -776,9 +773,9 @@ impl OperatorInit {
         Ok(())
     }
 
-    /// Whether this session keeps `serving`'s limiter and deployment, its PCR allowlist only adding builds to
-    /// `serving`'s.
-    fn keeps(&self, serving: &Self) -> bool {
+    /// Whether this session keeps `serving`'s limiter, or makes `change` to it, and `serving`'s deployment, its PCR
+    /// allowlist only adding builds to `serving`'s.
+    fn keeps(&self, serving: &Self, change: Option<&LimiterChange>) -> bool {
         let split = |deployment: &Value| -> Option<(Value, Vec<Value>)> {
             let mut rest = deployment.as_object()?.clone();
             let allowlist = rest.remove("pcr_allowlist")?;
@@ -791,7 +788,8 @@ impl OperatorInit {
         else {
             return false;
         };
-        self.limiter == serving.limiter
+        (self.limiter == serving.limiter
+            || change.is_some_and(|change| change.makes(&serving.limiter, &self.limiter)))
             && rest == serving_rest
             && serving_builds.iter().all(|build| builds.contains(build))
     }
@@ -804,6 +802,74 @@ impl OperatorInit {
             .map(build_of)
             .collect()
     }
+}
+
+/// The limiter change `GUARDIAN_LIMITER_CHANGE` names, as `<refill>/<capacity>..<refill>/<capacity>` in sats per
+/// second and sats: the serving guardian's policy, then the one a rotation moves to. Without it, a rotation keeps the
+/// serving guardian's limiter.
+struct LimiterChange {
+    from: Value,
+    to: Value,
+}
+
+impl LimiterChange {
+    fn read(ctx: &Ctx) -> Result<Option<Self>> {
+        let Some(text) = ctx.env.get("GUARDIAN_LIMITER_CHANGE") else {
+            return Ok(None);
+        };
+        let policy = |text: &str| -> Option<(u64, u64)> {
+            let (refill, capacity) = text.split_once('/')?;
+            Some((refill.parse().ok()?, capacity.parse().ok()?))
+        };
+        let Some(((from_refill, from_capacity), (to_refill, to_capacity))) = text
+            .split_once("..")
+            .and_then(|(from, to)| Some((policy(from)?, policy(to)?)))
+        else {
+            bail!(
+                "GUARDIAN_LIMITER_CHANGE is {text}, not <refill>/<capacity>..<refill>/<capacity>"
+            );
+        };
+        // A lower capacity can strand a committed batch for good (hashi-guardian-init's README lowers it with the
+        // bridge paused), so these steps only raise the limiter.
+        if to_refill < from_refill || to_capacity < from_capacity {
+            bail!(
+                "GUARDIAN_LIMITER_CHANGE lowers the limiter from {from_refill}/{from_capacity} to {to_refill}/{to_capacity}; a rotation only raises it"
+            );
+        }
+        Ok(Some(Self {
+            from: limiter_value(from_refill, from_capacity),
+            to: limiter_value(to_refill, to_capacity),
+        }))
+    }
+
+    /// Stops unless the serving guardian's limiter is this change's old policy, and `ours` its new one.
+    fn require(&self, serving: &Value, ours: &Value, slot: Slot) -> Result<()> {
+        if *serving != self.from {
+            bail!(
+                "the serving guardian's limiter is {serving}, but GUARDIAN_LIMITER_CHANGE changes it from {}",
+                self.from
+            );
+        }
+        if *ours != self.to {
+            bail!(
+                "slot {slot}'s configurations give limiter {ours}, but GUARDIAN_LIMITER_CHANGE changes it to {}",
+                self.to
+            );
+        }
+        Ok(())
+    }
+
+    fn makes(&self, serving: &Value, ours: &Value) -> bool {
+        *serving == self.from && *ours == self.to
+    }
+}
+
+/// A limiter policy as an operator-init record logs it.
+fn limiter_value(refill_rate: u64, max_bucket_capacity: u64) -> Value {
+    json!({
+        "refill_rate": refill_rate,
+        "max_bucket_capacity": max_bucket_capacity,
+    })
 }
 
 fn build_of(value: &Value) -> Option<Build> {
@@ -848,9 +914,10 @@ fn session_builds(ctx: &Ctx, bucket: &Bucket) -> Result<Vec<(String, Build)>> {
     Ok(builds)
 }
 
-/// Stops unless a standby's settings keep the serving guardian's limiter and deployment, and allowlist every build that
-/// ran a session in the log and every one the serving guardian allowlists. Guardians and key provisioners verify the
-/// records of every recent session, and switchover refuses less, but only once the standby is provisioned.
+/// Stops unless a standby's settings keep the serving guardian's limiter, or make the change `GUARDIAN_LIMITER_CHANGE`
+/// names, and its deployment, and allowlist every build that ran a session in the log and every one the serving
+/// guardian allowlists. Guardians and key provisioners verify the records of every recent session, and switchover
+/// refuses less, but only once the standby is provisioned.
 pub(crate) fn require_keeps_serving(
     ctx: &Ctx,
     stack: &Stack,
@@ -863,17 +930,29 @@ pub(crate) fn require_keeps_serving(
         .filter(|key| is_hex(key, 64))
         .ok_or_else(|| anyhow!("the proxy's /info names no serving guardian's signing key"))?;
     let serving = OperatorInit::read(ctx, &bucket, &serving_key)?;
-    for (name, theirs, ours) in [
-        (
-            "refill-rate-sats-per-sec",
-            serving.limiter.get("refill_rate"),
-            Value::from(settings.refill_rate),
-        ),
-        (
-            "max-bucket-capacity-sats",
-            serving.limiter.get("max_bucket_capacity"),
-            Value::from(settings.max_bucket_capacity),
-        ),
+    let limiter = match LimiterChange::read(ctx)? {
+        Some(change) => {
+            change.require(
+                &serving.limiter,
+                &limiter_value(settings.refill_rate, settings.max_bucket_capacity),
+                view.slot,
+            )?;
+            None
+        }
+        None => Some([
+            (
+                "refill-rate-sats-per-sec",
+                serving.limiter.get("refill_rate"),
+                Value::from(settings.refill_rate),
+            ),
+            (
+                "max-bucket-capacity-sats",
+                serving.limiter.get("max_bucket_capacity"),
+                Value::from(settings.max_bucket_capacity),
+            ),
+        ]),
+    };
+    for (name, theirs, ours) in limiter.into_iter().flatten().chain([
         (
             "the log bucket",
             serving.deployment.pointer("/bucket_info/name"),
@@ -894,7 +973,7 @@ pub(crate) fn require_keeps_serving(
             serving.deployment.get("bitcoin_network"),
             Value::from(logged_network(settings)),
         ),
-    ] {
+    ]) {
         if theirs != Some(&ours) {
             bail!(
                 "slot {}'s configurations give {name} as {ours}, but the serving guardian's give {}; a switchover keeps the serving guardian's limiter and deployment block: set it back",
@@ -1573,6 +1652,79 @@ mod tests {
             record["deployment"]["pcr_allowlist"]["prev_builds"] = Value::Array(Vec::new())
         });
         refused();
+    }
+
+    fn name_limiter_change(run: &mut Run, change: Option<&str>) {
+        run.env.retain(|(key, _)| key != "GUARDIAN_LIMITER_CHANGE");
+        run.env
+            .extend(change.map(|change| ("GUARDIAN_LIMITER_CHANGE".to_owned(), change.to_owned())));
+    }
+
+    #[test]
+    fn raises_the_limiter_only_as_reviewed() {
+        let mut run = Run::new();
+        run.set("refill-rate-sats-per-sec", "23148");
+        run.set("max-bucket-capacity-sats", "2000000000");
+        assert_eq!(
+            error(run.step(&["yes"], |ctx| arm(ctx, Slot::B))),
+            "slot b's configurations give refill-rate-sats-per-sec as 23148, but the serving guardian's give 11574; a switchover keeps the serving guardian's limiter and deployment block: set it back"
+        );
+        let serving = limiter_value(11574, 1_000_000_000);
+        let raised = limiter_value(23148, 2_000_000_000);
+        for (change, refusal) in [
+            (
+                "11574..23148",
+                "GUARDIAN_LIMITER_CHANGE is 11574..23148, not <refill>/<capacity>..<refill>/<capacity>"
+                    .to_owned(),
+            ),
+            (
+                "11574/1000000000..23148/500000000",
+                "GUARDIAN_LIMITER_CHANGE lowers the limiter from 11574/1000000000 to 23148/500000000; a rotation only raises it"
+                    .to_owned(),
+            ),
+            (
+                "1/1000000000..23148/2000000000",
+                format!(
+                    "the serving guardian's limiter is {serving}, but GUARDIAN_LIMITER_CHANGE changes it from {}",
+                    limiter_value(1, 1_000_000_000)
+                ),
+            ),
+            (
+                "11574/1000000000..23148/3000000000",
+                format!(
+                    "slot b's configurations give limiter {raised}, but GUARDIAN_LIMITER_CHANGE changes it to {}",
+                    limiter_value(23148, 3_000_000_000)
+                ),
+            ),
+        ] {
+            name_limiter_change(&mut run, Some(change));
+            assert_eq!(
+                error(run.step(&["yes"], |ctx| arm(ctx, Slot::B))),
+                refusal
+            );
+        }
+        assert!(!run.state.borrow().deployed.contains_key("b"));
+
+        name_limiter_change(&mut run, Some("11574/1000000000..23148/2000000000"));
+        run.armed_and_provisioned();
+        run.set("active-slot", "b");
+        // Switchover checks the provisioned session's own record against the same change.
+        name_limiter_change(&mut run, None);
+        assert!(
+            error(run.step(&["yes"], |ctx| switchover(ctx, Slot::B)))
+                .contains("their limiter or deployment block differ")
+        );
+        assert_eq!(run.state.borrow().outputs_active, Slot::A);
+        name_limiter_change(&mut run, Some("11574/1000000000..23148/2000000000"));
+        let old = run.instance("a");
+        ok(run.step(&["yes", "yes", &old], |ctx| switchover(ctx, Slot::B)));
+        let state = run.state.borrow();
+        let session = &state.hosts[&run.instance("b")].session;
+        assert_eq!(session.lifecycle, "withdraw/ACTIVATED");
+        assert_eq!(
+            state.init_records[&session.key[..16]]["mode"]["Withdraw"]["limiter_config"],
+            raised
+        );
     }
 
     #[test]
