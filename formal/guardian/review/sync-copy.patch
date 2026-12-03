@@ -53,9 +53,9 @@ Review each line. `WithdrawalSpec.lean` gives the reasons why the copy has the s
 -use tracing::info;
  
  const MAX_CLOCK_SKEW_SECS: u64 = 5 * 60;
-@@ -24,10 +22,9 @@
+@@ -23,10 +21,9 @@
+ /// Sign one withdrawal. `guardian_now` is the Guardian clock in seconds.
  /// The caller reads the clock, so that the Lean proof can take the clock value as an input.
- /// The parameter name is not `enclave`, because that name collides with a Lean namespace.
 -pub async fn standard_withdrawal(
 +pub fn standard_withdrawal(
      guardian: &mut Enclave,
@@ -65,31 +65,31 @@ Review each line. `WithdrawalSpec.lean` gives the reasons why the copy has the s
 -    info!("/standard_withdrawal - Received request.");
  
      let network = guardian.config.bitcoin_network()?;
-@@ -36,5 +33,4 @@
+@@ -35,5 +32,4 @@
      let wid = *signed_request.message().wid();
      // Add the wid to the RPC span, so each later log line carries it.
 -    tracing::Span::current().record("wid", tracing::field::display(wid));
      // 0) Validation
      guardian.require_fully_initialized()?;
-@@ -43,5 +39,4 @@
+@@ -42,5 +38,4 @@
      let committee = guardian.state.get_committee()?;
  
 -    debug!("Verifying request certificate.");
      verify_hashi_cert(
          guardian.config.hashi_object_id()?,
-@@ -49,5 +44,4 @@
+@@ -48,5 +43,4 @@
          &signed_request,
      )?;
 -    debug!("Request certificate verified.");
  
      let (request_sign, request) = signed_request.into_parts();
-@@ -57,5 +51,4 @@
+@@ -56,5 +50,4 @@
      validate_request_timestamp(request.timestamp_secs(), guardian_now)?;
  
 -    debug!("Checking rate limits.");
      // Gross outflow (= inputs - change = external_out + miner_fee).
      // Miner fee leaves the pool too, so it must consume the limit;
-@@ -67,8 +60,6 @@
+@@ -66,8 +59,6 @@
              .state
              .consume_from_limiter(seq, request.timestamp_secs(), consumed_amount_sats)?;
 -    debug!("Rate limit check passed.");
@@ -98,7 +98,7 @@ Review each line. `WithdrawalSpec.lean` gives the reasons why the copy has the s
 -    debug!("Generating BTC signatures.");
      let (txid, signatures) = guardian
          .config
-@@ -78,8 +69,6 @@
+@@ -77,8 +68,6 @@
          enclave_signatures: signatures,
      };
 -    debug!("BTC signatures generated.");
@@ -107,7 +107,7 @@ Review each line. `WithdrawalSpec.lean` gives the reasons why the copy has the s
 -    debug!("Withdrawal signed. Logging to S3.");
      let msg = WithdrawalLogMessage {
          txid,
-@@ -91,13 +80,5 @@
+@@ -90,13 +79,5 @@
      guardian
          .log_withdraw(msg)
 -        .await

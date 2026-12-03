@@ -403,7 +403,9 @@ impl TxUTXOs {
     /// the rate-limiter (miner fee leaves the pool too; change flows back).
     pub fn gross_outflow_amount(&self) -> Amount {
         // Plain loops: Aeneas has no model for the iterator `sum`.
-        // Checked additions: a sum that wraps makes the outflow too small.
+        // `TxUTXOs::new` checks these sums in `assert_positive_fees`.
+        // Thus the `expect` calls cannot fail.
+        // They are here so that the Lean proof does not depend on that check.
         let mut inputs: u64 = 0;
         for input in self.inputs.iter() {
             inputs = inputs

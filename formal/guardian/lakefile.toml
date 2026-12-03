@@ -7,14 +7,25 @@ git = "https://github.com/AeneasVerif/aeneas"
 rev = "nightly-2026.11.19-8f4466d"
 subDir = "backends/lean"
 
-# The statements. A person reviews this folder.
+# The statement and the theorem. A person reviews this folder.
 [[lean_lib]]
 name = "Review"
 srcDir = "review"
-roots = ["WithdrawalSpec"]
+roots = ["WithdrawalSpec", "WithdrawalTheorem"]
 
 # The generated code and the proofs. Lean checks this folder.
 [[lean_lib]]
 name = "NoReview"
 srcDir = "no-review"
-roots = ["HashiGuardian", "LimiterProof", "LimiterSanity", "RequestProof", "WithdrawalProof"]
+roots = [
+  "Generated.TypesExternal",
+  "Generated.Types",
+  "Generated.FunsExternal",
+  "Generated.Funs",
+  "Basics",
+  "LimiterProof",
+  "LimiterSanity",
+  "RequestProof",
+  "HandlerProof",
+  "WithdrawalProof",
+]

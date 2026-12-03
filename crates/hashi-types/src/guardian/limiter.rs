@@ -117,11 +117,7 @@ impl RateLimiter {
 
         self.state.last_updated_at = timestamp;
         self.state.num_tokens_available = capacity - amount_sats;
-        self.state.next_seq = self
-            .state
-            .next_seq
-            .checked_add(1)
-            .expect("next_seq must not overflow");
+        self.state.next_seq += 1;
         Ok(())
     }
 }

@@ -22,7 +22,6 @@ const MAX_REQUEST_AGE_SECS: u64 = 30 * 60;
 
 /// Sign one withdrawal. `guardian_now` is the Guardian clock in seconds.
 /// The caller reads the clock, so that the Lean proof can take the clock value as an input.
-/// The parameter name is not `enclave`, because that name collides with a Lean namespace.
 pub async fn standard_withdrawal(
     guardian: &mut Enclave,
     signed_request: SignedStandardWithdrawalRequestWire,
@@ -108,10 +107,7 @@ fn validate_request_timestamp(
 ) -> GuardianResult<()> {
     // Ensure that a compromised hashi committee cannot set an arbitrary time
     // in the future, which in turn allows bypassing the limiter completely.
-    let latest_timestamp_secs = guardian_now
-        .checked_add(MAX_CLOCK_SKEW_SECS)
-        .expect("guardian clock must not overflow");
-    if request_timestamp_secs > latest_timestamp_secs {
+    if request_timestamp_secs > guardian_now.saturating_add(MAX_CLOCK_SKEW_SECS) {
         return Err(InvalidInputs(format!(
             "request timestamp {} is too far in the future (guardian clock: {})",
             request_timestamp_secs, guardian_now

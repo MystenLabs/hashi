@@ -1,53 +1,27 @@
 -- Copyright (c) Mysten Labs, Inc.
 -- SPDX-License-Identifier: Apache-2.0
 /-
-Facts about `RateLimiter::consume` that the withdrawal proof uses.
+Facts about the rate limiter, `RateLimiter::consume`.
 Lean checks this file. It needs no human review.
 
-How it works:
+Why it exists:
+The handler debits the limiter for each accepted call. The outflow bound comes from the
+token-bucket rules of the limiter. This file has those rules as Lean facts.
+
+What it holds:
+- `capacity_at_le` gives two upper bounds for the tokens that `capacity_at` returns.
 - `consume_step` gives the two ways in which one `consume` call can end.
 - `RunInv` is the invariant of a run of calls, for one clock window. `runInv_accept` shows
   that an accepted call in the window keeps it and adds its amount. `runInv_skip` shows that
   each other accepted call keeps it. `runInv_bound` gets the outflow bound from it.
 -/
-import HashiGuardian
+import Generated.Funs
+import Basics
 open Aeneas Aeneas.Std Result
 open hashi_guardian hashi_types guardian.limiter
 
-theorem bind_eq_ok {α β} {m : Result α} {f : α → Result β} {v : β} :
-    Std.bind m f = ok v ↔ ∃ a, m = ok a ∧ f a = ok v := by
-  constructor
-  · intro h
-    induction m using Result.cases with
-    | ret a => exact ⟨a, rfl, by simpa using h⟩
-    | vis i k => have := congrArg Result.match h; simp at this
-    | div => have := congrArg Result.match h; simp at this
-  · rintro ⟨a, rfl, h⟩
-    simpa using h
-
-theorem sub_eq_ok {x y z : U64} (h : x - y = ok z) : z.val + y.val = x.val := by
-  have := UScalar.sub_equiv x y
-  rw [h] at this
-  simp at this
-  omega
-
-theorem toNat_ofNat_u64 (n : ℕ) (h : n ≤ U64.max) :
-    (BitVec.ofNat UScalarTy.U64.numBits n).toNat = n := by
-  simp only [BitVec.toNat_ofNat, UScalarTy.U64_numBits_eq]
-  exact Nat.mod_eq_of_lt (by simp [U64.max_eq] at h; omega)
-
-theorem sat_add_val (x y : U64) :
-    (core.num.U64.saturating_add x y).val = min U64.max (x.val + y.val) := by
-  simp only [core.num.U64.saturating_add, UScalar.saturating_add, UScalar.val,
-    UScalar.max_UScalarTy_U64_eq]
-  exact toNat_ofNat_u64 _ (Nat.min_le_left _ _)
-
-theorem sat_sub_val (x y : U64) : (core.num.U64.saturating_sub x y).val = x.val - y.val := by
-  have hx : x.val ≤ U64.max := by scalar_tac
-  simp only [core.num.U64.saturating_sub, UScalar.saturating_sub, UScalar.val]
-  rw [toNat_ofNat_u64 _ (by simp only [UScalar.val] at hx; omega)]
-  omega
-
+/-- The tokens at time `t` are at most the bucket capacity.
+They are also at most the old tokens plus the refill since `last_updated_at`. -/
 theorem capacity_at_le {s : LimiterState} {c : LimiterConfig} {t cap : U64}
     (h : LimiterState.capacity_at s c t = ok cap) :
     cap.val ≤ c.max_bucket_capacity.val ∧
@@ -103,7 +77,6 @@ theorem consume_step {l l' : RateLimiter} {seq ts amt : U64}
         obtain ⟨rfl, rfl⟩ := h
         exact Or.inl ⟨⟨_, rfl⟩, rfl⟩
       · obtain ⟨i, hi, h⟩ := bind_eq_ok.mp h
-        simp only [lift, bind_ok] at h
         obtain ⟨i1, hi1, h⟩ := bind_eq_ok.mp h
         have hs := sub_eq_ok hi
         simp at h hts

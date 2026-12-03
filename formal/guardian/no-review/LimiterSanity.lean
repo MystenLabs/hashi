@@ -3,6 +3,7 @@
 /-
 Sanity check for the limiter facts. It shows that an accepted `consume` call exists.
 Thus the hypothesis of `runInv_accept` is not empty. Lean checks this file.
+The `#print axioms` line at the end gives the axiom report of the example. CI reads it.
 -/
 import LimiterProof
 open Aeneas Aeneas.Std Result
@@ -29,10 +30,8 @@ theorem accepted_call : WP.spec (RateLimiter.consume fullBucket 0#u64 1000#u64 5
       < 50#u64) := by scalar_tac
   simp only [h3, h4, h5, ↓reduceIte]
   simp only [Bool.false_eq_true, ↓reduceIte]
-  obtain ⟨next, hnext⟩ : ∃ next, U64.checked_add 0#u64 1#u64 = some next := by
-    have hs := U64.checked_add_bv_spec 0#u64 1#u64
-    split at hs
-    · exact ⟨_, by assumption⟩
-    · scalar_tac
-  simp only [hnext, core.option.Option.expect, Result.ofOption, bind_ok]
   step as ⟨i, hi⟩
+  step as ⟨i1, hi1⟩
+
+set_option pp.fullNames true in
+#print axioms accepted_call

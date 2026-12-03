@@ -3,22 +3,36 @@ name: Guardian Lean Proof
 # Checks the Lean proof in `formal/guardian` against the current Rust code.
 #
 # Why it exists:
-# The proof is about a Lean translation of the Rust withdrawal handler. A Rust
-# change can make the translation or the proof fail. This job shows that early.
+# The proof is about a Lean translation of the Rust withdrawal handler. The
+# translation is in git, in `formal/guardian/no-review/Generated/`. A Rust change
+# can make the translation out of date, or make the proof fail. This job shows
+# that early.
 #
 # How it works:
 # 1. Download the Aeneas release. It has `charon`, `charon-driver`, and `aeneas`.
 # 2. Install the Rust toolchain that the release needs, and the Lean toolchain.
 # 3. Run `review/extract.sh`. It applies `sync-copy.patch` to a copy of the
-#    workspace and translates the copy to `no-review/HashiGuardian.lean`.
-# 4. Build the Lean project. Lean checks each proof.
-# 5. Fail if a proof uses `sorry`, or if an axiom report is absent.
+#    workspace and translates the copy to `no-review/Generated/`.
+#    The script removes the line positions and the dependency versions from
+#    the `Source:` comments. Thus a Rust edit that only moves lines does not
+#    change the files.
+# 4. Fail if `no-review/Generated/` is different from the files in git.
+# 5. Build the Lean project. Lean checks each proof.
+# 6. Run `review/check_axioms.py` on the build log. It reads the axiom report
+#    of each theorem. It fails if a theorem does not have exactly one report.
+#    It fails if a report has an axiom that is not a standard Lean axiom or
+#    an axiom in `Generated/`.
+#    A `sorry` is in a report as the axiom `sorryAx`.
 #
 # When the job fails:
 # - The patch does not apply: run `python3 no-review/make_patch.py` and review
 #   the new patch.
+# - `Generated/` is out of date: run `./review/extract.sh` in `formal/guardian`
+#   and commit the result.
 # - The Lean build fails: a proof needs an update, or the statement is false for
 #   the new code. See `formal/guardian/README.md`.
+# - An axiom is not permitted: a proof uses an `axiom`, a `sorry`, or
+#   `native_decide`. Replace it with a proof.
 #
 # Keep `AENEAS_RELEASE` equal to the release in `formal/guardian/lakefile.toml`
 # and in `formal/guardian/README.md`.
@@ -96,13 +110,25 @@ jobs:
         working-directory: formal/guardian
         run: ./review/extract.sh
 
+      - name: Check that the committed translation is up to date
+        # `extract.sh` wrote `Generated/` again. The result must be equal to the files in git.
+        run: |
+          set -euo pipefail
+          gen=formal/guardian/no-review/Generated
+          if [ -n "$(git status --porcelain -- "$gen")" ]; then
+            git status --short -- "$gen"
+            git diff -- "$gen"
+            echo "::error::$gen is out of date. Run formal/guardian/review/extract.sh and commit the result."
+            exit 1
+          fi
+
       - name: Download the Lean libraries
         # `lake exe cache get` downloads the compiled Mathlib files.
         working-directory: formal/guardian
         run: lake exe cache get
 
       - name: Cache the compiled Aeneas Lean library
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: formal/guardian/.lake/packages/aeneas/backends/lean/.lake/build
           key: aeneas-lean-${{ runner.os }}-${{ hashFiles('formal/guardian/lake-manifest.json', 'formal/guardian/lean-toolchain') }}
@@ -114,17 +140,10 @@ jobs:
           lake build 2>&1 | tee "$RUNNER_TEMP/lake-build.log"
 
       - name: Check the axiom reports
-        # Each `#print axioms` line in `WithdrawalProof.lean` gives one report.
+        # Each `#print axioms` line in the Lean files gives one report.
+        # The script fails if a theorem does not have exactly one report.
+        # It fails if a report has an axiom that is not permitted.
+        working-directory: formal/guardian
         run: |
-          set -euo pipefail
-          log="$RUNNER_TEMP/lake-build.log"
-          if grep -q -e "sorryAx" -e "declaration uses 'sorry'" "$log"; then
-            echo "::error::A proof uses sorry."
-            exit 1
-          fi
-          for theorem in withdrawal_outflow_bound accepted_call_signs; do
-            if ! grep -q "'$theorem' depends on axioms" "$log"; then
-              echo "::error::The axiom report of $theorem is absent."
-              exit 1
-            fi
-          done
+          python3 review/check_axioms.py "$RUNNER_TEMP/lake-build.log" no-review/Generated \
+            withdrawal_outflow_bound accepted_call_signs accepted_call
