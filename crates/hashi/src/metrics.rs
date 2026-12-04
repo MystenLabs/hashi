@@ -111,7 +111,7 @@ pub struct Metrics {
     pub guardian_rpc_total: IntCounterVec,
     pub guardian_rpc_duration_seconds: HistogramVec,
 
-    /// Guardian's committee epoch as of the leader's last reconcile.
+    /// Last guardian committee epoch seen by this node's reconcile, 0 if none yet.
     pub guardian_current_committee_epoch: IntGauge,
 
     // Lossless object-mirror metrics
@@ -971,7 +971,7 @@ impl Metrics {
             .unwrap(),
             guardian_current_committee_epoch: register_int_gauge_with_registry!(
                 "hashi_guardian_current_committee_epoch",
-                "Committee epoch reported by the guardian as of the last reconcile RPC",
+                "Last guardian committee epoch seen by this node's reconcile, 0 if none yet",
                 registry,
             )
             .unwrap(),
