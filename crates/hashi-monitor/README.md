@@ -92,8 +92,7 @@ cargo run -p hashi-monitor -- \
 - About once an hour, and after the initial catch-up, the monitor saves
   `snapshot.json` in the bucket:
   the position of each source, every open flow, the deposit approvals still
-  being checked, whether a full Bitcoin pass has run on the history, and the
-  UTXO pool.
+  being checked, when the last full Bitcoin pass ran, and the UTXO pool.
 - A restart continues from the snapshot. It reads no event twice and skips
   none.
 - The first run has no snapshot. It starts at the bridge's genesis with an
