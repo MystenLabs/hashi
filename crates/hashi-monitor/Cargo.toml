@@ -35,4 +35,5 @@ base64ct.workspace = true
 e2e-tests = { path = "../e2e-tests" }
 hashi-guardian = { path = "../hashi-guardian", features = ["test-utils"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true

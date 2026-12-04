@@ -14,8 +14,10 @@
 //! 3. Fail at startup if the Sui node has pruned the start checkpoint.
 //! 4. Read Sui events and guardian logs into the flow machines.
 //!    At startup, catch up Sui, then the guardian, then Bitcoin. Retry a failed source
-//!    until it is current. Then remove the closed machines and save the snapshot.
-//!    Only then start the loop, so the loop does not start with a large unanswered backlog.
+//!    until it is current, but once a full Bitcoin pass has run on the history, give the
+//!    guardian and Bitcoin together only `CATCH_UP_SOURCE_LIMIT`, so one that stays down
+//!    does not hold up the checks of new approvals. Then remove the closed machines, save
+//!    the snapshot, and start the loop, which retries a source that still fails.
 //! 5. Check Bitcoin confirmations from each withdrawal's Sui approval on.
 //!    Check each deposit approval against Bitcoin. See `approval_checks`.
 //! 6. Every `MAINTENANCE_INTERVAL`, run one maintenance tick in this order:
@@ -35,8 +37,11 @@
 //! Assumptions:
 //! - Every tick runs on one task. The first catch-up blocks the maintenance tick,
 //!   so a first run reports no stale source while it catches up.
-//! - A source that stays down at startup blocks the loop. The Sui `checked_through`
-//!   gauge then stops too, and its lag alert pages. Only the Sui gauge has a lag alert.
+//! - A source that stays down at startup blocks the loop, except the guardian or Bitcoin
+//!   failing in the catch-up once a full Bitcoin pass has run on the history. A try that
+//!   hangs blocks it too. The Sui `checked_through` gauge then stops, and its lag alert
+//!   pages. Only the Sui gauge has a lag alert. The loop reports a source that stays down
+//!   as `SourceStale`.
 
 use crate::config::Config;
 use crate::domain::MonitorEvent;
@@ -169,6 +174,8 @@ pub struct Auditor {
     last_deposit_approval: Option<UnixSeconds>,
     /// The running or last autopause. See `autopause`.
     pause_task: Option<tokio::task::JoinHandle<()>>,
+    /// Whether a full Bitcoin pass has run on this history.
+    caught_up: bool,
 }
 
 impl Auditor {
@@ -188,6 +195,7 @@ impl Auditor {
                     deposits = snapshot.state.deposits.len(),
                     suspect_spends = snapshot.state.suspect_spends.len(),
                     unsettled_approvals = snapshot.state.unsettled_approvals.len(),
+                    caught_up = snapshot.state.caught_up,
                     utxos_held = snapshot.pool.len(),
                     "loaded the snapshot; resuming where it stopped"
                 );
@@ -228,6 +236,7 @@ impl Auditor {
             last_hbtc_supply_read: 0,
             last_deposit_approval: None,
             pause_task: None,
+            caught_up: false,
         };
         if let Some(state) = state {
             auditor.restore(state);
@@ -260,8 +269,9 @@ impl Auditor {
         Ok(auditor)
     }
 
-    /// The pollers' positions, the open machines, the suspect spends and the
-    /// unsettled approvals, for the snapshot.
+    /// The pollers' positions, the open machines, the suspect spends, the
+    /// unsettled approvals and whether the history is caught up, for the
+    /// snapshot.
     fn state(&self) -> AuditState {
         AuditState {
             sui_next_checkpoint: self.rpc_pollers.sui_poller.next_item_to_poll(),
@@ -276,12 +286,13 @@ impl Auditor {
                 .values()
                 .map(|(event, _)| event.clone())
                 .collect(),
+            caught_up: self.caught_up,
         }
     }
 
-    /// Hold the machines, the suspect spends and the approvals a snapshot
-    /// saved. Each approval's deadline starts again at its next first check,
-    /// so time the monitor was down cannot make it `Unverified`.
+    /// Hold the machines, the suspect spends, the approvals and the caught-up
+    /// flag a snapshot saved. Each approval's deadline starts again at its next
+    /// first check, so time the monitor was down cannot make it `Unverified`.
     fn restore(&mut self, state: AuditState) {
         for sm in state.withdrawals {
             self.pending_withdrawals.insert(sm.wid(), sm);
@@ -296,6 +307,7 @@ impl Auditor {
             self.unsettled_approvals
                 .insert(event.request_id, (event, None));
         }
+        self.caught_up = state.caught_up;
     }
 
     fn ingest(&mut self, event: MonitorEvent) -> Vec<MonitorFinding> {
@@ -683,6 +695,7 @@ mod tests {
             last_hbtc_supply_read: approved_at,
             last_deposit_approval: None,
             pause_task: None,
+            caught_up: false,
         }
     }
 
@@ -900,6 +913,7 @@ mod tests {
             last_hbtc_supply_read: cursor,
             last_deposit_approval: None,
             pause_task: None,
+            caught_up: false,
         }
     }
 
