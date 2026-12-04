@@ -12,8 +12,7 @@
 //!    it audits, its `AuditState`, and the UTXO pool. The audit state is the
 //!    position of each poller, every open state machine, the suspect spends
 //!    of the last pool check, the deposit approvals still unsettled, and
-//!    whether a full Bitcoin pass has run on the history. All of it is taken
-//!    at one instant.
+//!    when the last full Bitcoin pass ran. All of it is taken at one instant.
 //! 2. A restart loads the machines and resumes each poller at its saved
 //!    position. It reads no event twice and skips none, so no flow is cut
 //!    in two.
@@ -86,9 +85,9 @@ pub struct AuditState {
     /// A snapshot saved before approvals were kept has none.
     #[serde(default)]
     pub unsettled_approvals: Vec<SuiDepositApprovedEvent>,
-    /// Whether a full Bitcoin pass has run on this history.
+    /// When the last full Bitcoin pass started, if one is recorded.
     #[serde(default)]
-    pub caught_up: bool,
+    pub btc_checked_through: Option<UnixSeconds>,
 }
 
 impl Snapshot {
@@ -262,7 +261,7 @@ mod tests {
             hbtc_supply_above_pool_since: Some(1_700_000_600),
             last_deposit_approval: Some(1_700_000_500),
             unsettled_approvals: vec![approval_of(&deposit_request(), 1_700_000_500)],
-            caught_up: true,
+            btc_checked_through: Some(1_700_000_400),
         }
     }
 
@@ -321,18 +320,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_snapshot_saved_before_the_caught_up_flag_loads_as_not_caught_up() {
+    async fn a_snapshot_saved_before_the_bitcoin_pass_time_was_kept_loads_with_none() {
         let store = SnapshotStore::in_memory();
         let snapshot = Snapshot::new(&Config::for_tests(), state(), pool_with_a_utxo());
         save(&store, &snapshot).await;
         let key = Path::from(SNAPSHOT_KEY);
         let bytes = store.store.get(&key).await.unwrap().bytes().await.unwrap();
         let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        json.as_object_mut().unwrap().remove("caught_up").unwrap();
+        json.as_object_mut()
+            .unwrap()
+            .remove("btc_checked_through")
+            .unwrap();
         put(&store, &key, serde_json::to_vec(&json).unwrap()).await;
 
         let loaded = store.load().await.unwrap().unwrap();
-        assert!(!loaded.state.caught_up);
+        assert!(loaded.state.btc_checked_through.is_none());
         assert_eq!(loaded.state.deposits, snapshot.state.deposits);
     }
 

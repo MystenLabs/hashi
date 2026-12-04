@@ -14,8 +14,8 @@
 //! 4. Find each source that is behind its limit. The auditor reports it as a `SourceStale` finding.
 //! 5. Leave pool updates and checks to the auditor scheduler.
 //! 6. At startup, catch up Sui, then the guardian, then Bitcoin. Retry a failed source with a
-//!    backoff until it is current, but once a full Bitcoin pass has run on the history, give the
-//!    guardian and Bitcoin together only `CATCH_UP_SOURCE_LIMIT`.
+//!    backoff until it is current, but once the snapshot records a full Bitcoin pass, stop
+//!    retrying the guardian and Bitcoin `CATCH_UP_SOURCE_LIMIT` after Sui is current.
 
 use super::Auditor;
 use crate::config::Config;
@@ -53,10 +53,9 @@ pub struct RpcPollers {
     pub btc_client: BtcRpcClient,
     /// The reference Bitcoin source. See `approval_checks`.
     pub reference_btc: EsploraClient,
-    /// When the last full Bitcoin pass started. It starts at the startup
-    /// time, so a Bitcoin node that is down at startup becomes stale
-    /// `SOURCE_STALE_LIMIT` after it.
-    btc_checked_through: UnixSeconds,
+    /// When the last full Bitcoin pass started, restored from the snapshot at
+    /// startup, or `None` if none is recorded.
+    pub(super) btc_checked_through: Option<UnixSeconds>,
     /// Move's minimum time from a deposit approval to its mint, in seconds.
     pub deposit_delay_secs: u64,
 }
@@ -89,7 +88,7 @@ impl RpcPollers {
             sui_poller,
             btc_client: BtcRpcClient::new(cfg, confirmations, SOURCE_STALE_LIMIT)?,
             reference_btc: EsploraClient::new(&cfg.btc.reference_api_url, confirmations),
-            btc_checked_through: now_timestamp_secs(),
+            btc_checked_through: None,
             deposit_delay_secs: settings.deposit_delay_secs,
         })
     }
@@ -187,7 +186,7 @@ impl Auditor {
 
 impl RpcPollers {
     pub fn btc_read_until(&self) -> UnixSeconds {
-        self.btc_checked_through
+        self.btc_checked_through.unwrap_or_default()
     }
 }
 
@@ -274,9 +273,8 @@ impl Auditor {
             "finished bitcoin confirmation lookups"
         );
         self.report_findings("btc", &findings);
-        self.rpc_pollers.btc_checked_through = started_at;
+        self.rpc_pollers.btc_checked_through = Some(started_at);
         self.metrics.set_checked_through(SOURCE_BTC, started_at);
-        self.caught_up = true;
         Ok(())
     }
 }
@@ -354,7 +352,9 @@ impl Auditor {
     }
 
     fn source_deadline(&self) -> Option<Instant> {
-        self.caught_up
+        self.rpc_pollers
+            .btc_checked_through
+            .is_some()
             .then(|| Instant::now() + CATCH_UP_SOURCE_LIMIT)
     }
 
@@ -399,7 +399,7 @@ impl RpcPollers {
                 &cfg.btc.reference_api_url,
                 MAINNET_MIN_CONFIRMATIONS,
             ),
-            btc_checked_through: timestamp,
+            btc_checked_through: Some(timestamp),
             deposit_delay_secs: 600,
         }
     }
@@ -427,7 +427,7 @@ mod tests {
     async fn a_restart_leaves_a_bitcoin_node_that_is_not_synced_to_the_loop() {
         let mut auditor = auditor_with_btc_answers(vec![IN_IBD.to_string(); 20]);
         let mut state = auditor.state();
-        state.caught_up = true;
+        state.btc_checked_through = Some(1_700_000_000);
         auditor.restore(state);
         let deadline = auditor.source_deadline();
         let started = Instant::now();
@@ -437,6 +437,7 @@ mod tests {
 
         assert_eq!(caught_up, Ok(false));
         assert!(started.elapsed() >= Duration::from_secs(60));
+        assert_eq!(auditor.rpc_pollers.btc_read_until(), 1_700_000_000);
     }
 
     #[tokio::test(start_paused = true)]
@@ -444,14 +445,17 @@ mod tests {
         let mut bodies = vec![IN_IBD.to_string(); 8];
         bodies.extend(synced_btc_node_answers());
         let mut auditor = auditor_with_btc_answers(bodies);
-        assert!(!auditor.state().caught_up);
+        let mut state = auditor.state();
+        state.btc_checked_through = None;
+        auditor.restore(state);
+        assert_eq!(auditor.state().btc_checked_through, None);
         let deadline = auditor.source_deadline();
 
         let caught_up =
             tokio::time::timeout(Duration::from_secs(600), auditor.catch_up_btc(deadline)).await;
 
         assert_eq!(caught_up, Ok(true));
-        assert!(auditor.state().caught_up);
+        assert!(auditor.state().btc_checked_through.is_some());
     }
 
     #[tokio::test]
@@ -459,7 +463,7 @@ mod tests {
         let mut pollers = RpcPollers::for_tests(&Config::for_tests(), 1_700_000_000);
         let sui = pollers.sui_read_until();
         let guardian = pollers.guardian_read_until();
-        pollers.btc_checked_through = sui;
+        pollers.btc_checked_through = Some(sui);
         let stale = |now| {
             pollers
                 .stale_sources(now)
