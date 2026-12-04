@@ -193,7 +193,10 @@ impl Auditor {
                     deposits = snapshot.state.deposits.len(),
                     suspect_spends = snapshot.state.suspect_spends.len(),
                     unsettled_approvals = snapshot.state.unsettled_approvals.len(),
-                    btc_checked_through = ?snapshot.state.btc_checked_through,
+                    btc_checked_through = %snapshot
+                        .state
+                        .btc_checked_through
+                        .map_or_else(|| "none".to_string(), |t| utc_timestamp(t).to_string()),
                     utxos_held = snapshot.pool.len(),
                     "loaded the snapshot; resuming where it stopped"
                 );
