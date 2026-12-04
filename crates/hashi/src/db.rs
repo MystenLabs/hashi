@@ -1789,7 +1789,7 @@ pub(crate) mod tests {
     #[test]
     fn test_is_poisoned_after_a_failed_flush() {
         let tmpdir = tempfile::Builder::new().tempdir().unwrap();
-        let db = Database::open(tmpdir.path()).unwrap();
+        let db = std::mem::ManuallyDrop::new(Database::open(tmpdir.path()).unwrap());
         assert!(!db.is_poisoned());
 
         let (round_state, _, _) = avid_round_fixture();
@@ -1816,15 +1816,12 @@ pub(crate) mod tests {
             db.store_avid_round_state(1, 99, &dealer, &round_state),
             Err(fjall::Error::Poisoned)
         ));
-
-        // Dropping the database blocks forever once a worker has crashed.
-        std::mem::forget(db);
     }
 
     #[test]
     fn test_unchanged_avid_row_is_refused_once_poisoned() {
         let tmpdir = tempfile::Builder::new().tempdir().unwrap();
-        let db = Database::open(tmpdir.path()).unwrap();
+        let db = std::mem::ManuallyDrop::new(Database::open(tmpdir.path()).unwrap());
         let (round_state, _, _) = avid_round_fixture();
         let dealer = Address::new([1u8; 32]);
         db.store_avid_round_state(1, 0, &dealer, &round_state)
@@ -1842,8 +1839,6 @@ pub(crate) mod tests {
         }
 
         let refused = db.store_avid_round_state(1, 0, &dealer, &round_state);
-        std::mem::forget(db);
-
         assert!(matches!(refused, Err(fjall::Error::Poisoned)));
     }
 
