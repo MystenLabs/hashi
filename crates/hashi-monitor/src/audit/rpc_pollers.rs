@@ -14,7 +14,8 @@
 //! 4. Find each source that is behind its limit. The auditor reports it as a `SourceStale` finding.
 //! 5. Leave pool updates and checks to the auditor scheduler.
 //! 6. At startup, catch up Sui, then the guardian, then Bitcoin. Retry a failed source with a
-//!    backoff.
+//!    backoff until it is current, but once a full Bitcoin pass has run on the history, give the
+//!    guardian and Bitcoin together only `CATCH_UP_SOURCE_LIMIT`.
 
 use super::Auditor;
 use crate::config::Config;
@@ -38,6 +39,7 @@ use hashi_types::guardian::time::UnixSeconds;
 use hashi_types::guardian::time::now_timestamp_secs;
 use std::collections::HashSet;
 use std::time::Duration;
+use tokio::time::Instant;
 
 /// How far behind a source may fall before a `SourceStale` finding, in
 /// seconds. The guardian cursor is the start of the current hour directory,
@@ -52,8 +54,8 @@ pub struct RpcPollers {
     /// The reference Bitcoin source. See `approval_checks`.
     pub reference_btc: EsploraClient,
     /// When the last full Bitcoin pass started. It starts at the startup
-    /// time. Thus a Bitcoin node that is down at startup becomes stale only
-    /// after `SOURCE_STALE_LIMIT`.
+    /// time, so a Bitcoin node that is down at startup becomes stale
+    /// `SOURCE_STALE_LIMIT` after it.
     btc_checked_through: UnixSeconds,
     /// Move's minimum time from a deposit approval to its mint, in seconds.
     pub deposit_delay_secs: u64,
@@ -274,6 +276,7 @@ impl Auditor {
         self.report_findings("btc", &findings);
         self.rpc_pollers.btc_checked_through = started_at;
         self.metrics.set_checked_through(SOURCE_BTC, started_at);
+        self.caught_up = true;
         Ok(())
     }
 }
@@ -286,53 +289,97 @@ impl Auditor {
 const CATCH_UP_FIRST_BACKOFF: Duration = Duration::from_secs(1);
 /// The longest wait between two tries of a failed initial catch-up.
 const CATCH_UP_MAX_BACKOFF: Duration = Duration::from_secs(60);
+const CATCH_UP_SOURCE_LIMIT: Duration = Duration::from_secs(60);
 
 /// The wait before the next try of a failed initial catch-up. It doubles at
-/// each failure, up to `CATCH_UP_MAX_BACKOFF`.
+/// each failure, up to `CATCH_UP_MAX_BACKOFF`, and ends at the deadline at the
+/// latest.
 struct CatchUpBackoff {
     delay: Duration,
+    deadline: Option<Instant>,
 }
 
 impl CatchUpBackoff {
-    fn new() -> Self {
+    fn new(deadline: Option<Instant>) -> Self {
         Self {
             delay: CATCH_UP_FIRST_BACKOFF,
+            deadline,
         }
     }
 
-    /// Log the failure, then wait before the next try.
-    async fn wait(&mut self, source: &'static str, error: anyhow::Error) {
+    /// Log the failure, then wait before the next try and return true. At or
+    /// past the deadline, return false without waiting.
+    async fn wait(&mut self, source: &'static str, error: anyhow::Error) -> bool {
+        let now = Instant::now();
+        if self.deadline.is_some_and(|deadline| now >= deadline) {
+            tracing::warn!(
+                source,
+                ?error,
+                "initial catch-up failed; the loop retries it"
+            );
+            return false;
+        }
+        let delay = self
+            .deadline
+            .map_or(self.delay, |deadline| self.delay.min(deadline - now));
         tracing::warn!(
             source,
             ?error,
-            retry_in = ?self.delay,
+            retry_in = ?delay,
             "initial catch-up failed; retrying"
         );
-        tokio::time::sleep(self.delay).await;
+        tokio::time::sleep(delay).await;
         self.delay = (self.delay * 2).min(CATCH_UP_MAX_BACKOFF);
+        true
     }
 }
 
 impl Auditor {
-    /// Catch up Sui, then the guardian, then Bitcoin. Retry a failed source
-    /// with a backoff until it is current. Sui and the guardian add the
-    /// machines, so Bitcoin comes last and looks up all of them.
+    /// Catch up Sui, then the guardian, then Bitcoin. Sui and the guardian add
+    /// the machines, so Bitcoin comes last to look them up. Retry a failed
+    /// source until it is current, except as `source_deadline` says.
     pub async fn persistent_catch_up(&mut self) {
-        let mut backoff = CatchUpBackoff::new();
+        let mut backoff = CatchUpBackoff::new(None);
         while let Err(error) = self.tick_sui().await {
             backoff.wait(SOURCE_SUI, error).await;
         }
         tracing::info!(source = SOURCE_SUI, "finished initial catch-up");
-        let mut backoff = CatchUpBackoff::new();
-        while let Err(error) = self.tick_guardian().await {
-            backoff.wait(SOURCE_GUARDIAN, error).await;
+        let deadline = self.source_deadline();
+        if self.catch_up_guardian(deadline).await {
+            tracing::info!(source = SOURCE_GUARDIAN, "finished initial catch-up");
         }
-        tracing::info!(source = SOURCE_GUARDIAN, "finished initial catch-up");
-        let mut backoff = CatchUpBackoff::new();
-        while let Err(error) = self.tick_btc() {
-            backoff.wait(SOURCE_BTC, error).await;
+        if self.catch_up_btc(deadline).await {
+            tracing::info!(source = SOURCE_BTC, "finished initial catch-up");
         }
-        tracing::info!(source = SOURCE_BTC, "finished initial catch-up");
+    }
+
+    fn source_deadline(&self) -> Option<Instant> {
+        self.caught_up
+            .then(|| Instant::now() + CATCH_UP_SOURCE_LIMIT)
+    }
+
+    async fn catch_up_guardian(&mut self, deadline: Option<Instant>) -> bool {
+        let mut backoff = CatchUpBackoff::new(deadline);
+        loop {
+            let Err(error) = self.tick_guardian().await else {
+                return true;
+            };
+            if !backoff.wait(SOURCE_GUARDIAN, error).await {
+                return false;
+            }
+        }
+    }
+
+    async fn catch_up_btc(&mut self, deadline: Option<Instant>) -> bool {
+        let mut backoff = CatchUpBackoff::new(deadline);
+        loop {
+            let Err(error) = self.tick_btc() else {
+                return true;
+            };
+            if !backoff.wait(SOURCE_BTC, error).await {
+                return false;
+            }
+        }
     }
 }
 
@@ -361,6 +408,51 @@ impl RpcPollers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit::tests::auditor_with;
+    use crate::metrics::MonitorMetrics;
+    use crate::test_utils::btc_rpc_answering;
+    use crate::test_utils::synced_btc_node_answers;
+    use std::sync::Arc;
+
+    const IN_IBD: &str = r#"{"result":{"chain":"regtest","blocks":90,"headers":100,"time":0,"initialblockdownload":true},"error":null,"id":"hashi-monitor"}"#;
+
+    fn auditor_with_btc_answers(bodies: Vec<String>) -> Auditor {
+        let (rpc_url, _server) = btc_rpc_answering(bodies);
+        let mut cfg = Config::for_tests();
+        cfg.btc.rpc_url = rpc_url;
+        auditor_with(&cfg, Arc::new(MonitorMetrics::new()))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_leaves_a_bitcoin_node_that_is_not_synced_to_the_loop() {
+        let mut auditor = auditor_with_btc_answers(vec![IN_IBD.to_string(); 20]);
+        let mut state = auditor.state();
+        state.caught_up = true;
+        auditor.restore(state);
+        let deadline = auditor.source_deadline();
+        let started = Instant::now();
+
+        let caught_up =
+            tokio::time::timeout(Duration::from_secs(600), auditor.catch_up_btc(deadline)).await;
+
+        assert_eq!(caught_up, Ok(false));
+        assert!(started.elapsed() >= Duration::from_secs(60));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_run_waits_for_bitcoin_to_answer_the_history() {
+        let mut bodies = vec![IN_IBD.to_string(); 8];
+        bodies.extend(synced_btc_node_answers());
+        let mut auditor = auditor_with_btc_answers(bodies);
+        assert!(!auditor.state().caught_up);
+        let deadline = auditor.source_deadline();
+
+        let caught_up =
+            tokio::time::timeout(Duration::from_secs(600), auditor.catch_up_btc(deadline)).await;
+
+        assert_eq!(caught_up, Ok(true));
+        assert!(auditor.state().caught_up);
+    }
 
     #[tokio::test]
     async fn a_source_behind_its_limit_is_stale() {
