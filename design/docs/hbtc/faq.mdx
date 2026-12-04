@@ -84,8 +84,10 @@ A deposit passes through 3 waits before Hashi mints `hBTC`:
    window must pass, 10 minutes by default, before anyone can confirm the
    deposit and mint.
 
-A request that is not confirmed within 24 hours expires, and you can submit
-the UTXO again. See the [Deposit](../deposit.mdx) lifecycle.
+If the committee does not confirm a request within 24 hours, the request
+expires. Expiry does not move your BTC: the UTXO stays at your deposit
+address, and you can submit it again. See the [Deposit](../deposit.mdx)
+lifecycle.
 
 ## How long does a withdrawal take?
 
@@ -109,8 +111,10 @@ Both minimums are governance parameters, 30,000 satoshis by default:
   worst-case miner fee and still leave an output above Bitcoin's dust
   threshold.
 
-Read the live values with `hashi config on-chain` in the CLI or
-`client.hashi.view.all()` in the SDK.
+Read the live values in either of these ways:
+
+- **CLI:** Run `hashi config on-chain`.
+- **SDK:** Call `client.hashi.view.all()`.
 
 ## What fees do I pay?
 
@@ -129,8 +133,10 @@ minimum. See [Withdrawal fees](../fees.mdx#withdrawal-fees).
 
 Check these causes in order:
 
-- **Rate limiter capacity:** The Guardian's token bucket is empty, and your
-  request waits for it to refill. Hashi skips a request larger than the bucket's maximum
+- **Rate limiter capacity:** The Guardian's rate limiter is a token bucket:
+  each withdrawal uses some of its capacity, and the capacity refills over
+  time up to a maximum. When the bucket is empty, your request waits for it to
+  refill. Hashi skips a request larger than the bucket's maximum
   capacity until governance raises the limit. You can
   [cancel it](cancel.mdx).
 - **Protocol paused:** When the
