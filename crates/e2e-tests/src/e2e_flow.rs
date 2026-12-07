@@ -1974,6 +1974,73 @@ mod tests {
         Ok(())
     }
 
+    /// A full mempool raises the withdrawal fee rate above what block history
+    /// gives, and the validators still sign the withdrawal.
+    #[tokio::test]
+    async fn test_withdrawal_fee_rate_follows_full_mempool() -> Result<()> {
+        init_test_logging();
+        let mut networks = setup_test_networks(
+            TestNetworksBuilder::new()
+                .with_nodes(4)
+                .with_bitcoin_initial_blocks(210)
+                .with_bitcoin_args(["-datacarriersize=100000"]),
+        )
+        .await?;
+        let deposit_sats = 200_000;
+        create_deposit_and_wait(&mut networks, deposit_sats).await?;
+
+        // Regtest has no block history to estimate from, so without the
+        // mempool the withdrawal would pay the 3 sat/vB floor. The fillers pay
+        // about 10 sat/vB.
+        crate::bitcoin_node::fill_next_block(&networks.bitcoin_node)?;
+
+        let destination = networks.bitcoin_node.get_new_address()?;
+        let request_id = {
+            let hashi = networks.hashi_network.nodes()[0].hashi();
+            let user_key = networks.sui_network.user_keys[0].clone();
+            SuiTxExecutor::from_config(&hashi.config, hashi.onchain_state())?
+                .with_signer(user_key.into())
+                .execute_create_withdrawal_request(30_000, extract_witness_program(&destination)?)
+                .await?
+        };
+        let tx = tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                let txid = networks.hashi_network.nodes()[0]
+                    .hashi()
+                    .onchain_state()
+                    .withdrawal_txns()
+                    .iter()
+                    .find(|txn| txn.request_ids.contains(&request_id) && txn.is_fully_signed())
+                    .map(|txn| Txid::from(txn.txid));
+                if let Some(txid) = txid {
+                    let rpc = networks.bitcoin_node.rpc_client();
+                    let mempool: Vec<Txid> = rpc.call("getrawmempool", &[])?;
+                    if mempool.contains(&txid) {
+                        return Ok::<_, anyhow::Error>(
+                            rpc.get_raw_transaction(txid)?.transaction()?,
+                        );
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .context("Withdrawal did not become signed and enter the mempool")??;
+
+        assert_eq!(
+            tx.input.len(),
+            1,
+            "Withdrawal should spend only the deposit"
+        );
+        let fee = deposit_sats - tx.output.iter().map(|o| o.value.to_sat()).sum::<u64>();
+        let vsize = tx.vsize() as u64;
+        assert!(
+            fee >= 9 * vsize,
+            "Withdrawal paid {fee} sats for {vsize} vB, well below the mempool's 10 sat/vB"
+        );
+        Ok(())
+    }
+
     // TODO(guardian): re-enable once the guardian is idempotent per withdrawal
     // id. With the guardian now always-on, a withdrawal finalized through the
     // guardian in epoch N consumes its limiter seq; if `sign_withdrawal` does
