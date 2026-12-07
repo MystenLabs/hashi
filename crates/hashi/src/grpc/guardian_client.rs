@@ -21,6 +21,7 @@ use hashi_types::proto::guardian_service_client::GuardianServiceClient;
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 const GET_GUARDIAN_INFO_TIMEOUT: Duration = Duration::from_secs(10);
+const UPDATE_COMMITTEE_CHAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Boxed transport handed to the tonic-generated `GuardianServiceClient`.
 /// Same shape as `crate::grpc::Client::BoxedChannel`, so the metrics
@@ -169,10 +170,13 @@ impl GuardianClient {
         &self,
         request: hashi_types::proto::UpdateCommitteeChainRequest,
     ) -> Result<hashi_types::proto::UpdateCommitteeResponse, tonic::Status> {
-        let response = self
-            .guardian_service_client()
-            .update_committee_chain(request)
-            .await?;
+        let mut client = self.guardian_service_client();
+        let response = tokio::time::timeout(
+            UPDATE_COMMITTEE_CHAIN_TIMEOUT,
+            client.update_committee_chain(request),
+        )
+        .await
+        .map_err(|_| tonic::Status::deadline_exceeded("UpdateCommitteeChain timed out"))??;
         Ok(response.into_inner())
     }
 }
@@ -230,5 +234,36 @@ mod tests {
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::Unimplemented);
         assert_eq!(*seen.lock().unwrap(), [tls_private_key.verifying_key(); 2]);
+    }
+
+    #[tokio::test]
+    async fn a_committee_handoff_the_guardian_never_answers_times_out_within_a_minute() {
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let stub_reached = reached.clone();
+        let app = axum::Router::new().fallback(move || {
+            stub_reached.notify_one();
+            std::future::pending::<axum::response::Response>()
+        });
+        let server = sui_http::Builder::new().serve("127.0.0.1:0", app).unwrap();
+        let client = GuardianClient::new(
+            &format!("http://{}", server.local_addr()),
+            &ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+        )
+        .unwrap();
+
+        let call =
+            tokio::spawn(async move { client.update_committee_chain(Default::default()).await });
+        tokio::time::timeout(Duration::from_secs(10), reached.notified())
+            .await
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60)).await;
+
+        let status = tokio::time::timeout(Duration::from_secs(1), call)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
     }
 }

@@ -43,8 +43,7 @@ use crate::node::members::get_committee;
 use crate::node::members::get_object;
 use crate::node::members::ChainSource;
 
-/// Nodes set no deadline on a committee update, so a stalled fullnode would
-/// otherwise hold the request open.
+/// Nodes retry a committee update, so a stalled fullnode must not hold it open.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[tonic::async_trait]
