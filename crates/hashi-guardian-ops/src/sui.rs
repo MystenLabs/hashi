@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The Sui epoch, from Sui GraphQL. hashi's committee hands off to the guardian once per epoch, so a switchover must
-//! sit well inside one.
+//! sit well inside one. A leader with hashi #1696 also re-checks the guardian on every turn.
 
 use anyhow::Context;
 use anyhow::Result;
@@ -107,8 +107,9 @@ pub fn window(ctx: &Ctx, now: i64) -> Result<Window> {
 }
 
 /// Stops unless the Sui epoch, and hashi's committee with it, stays put while guardians switch, and the serving guardian
-/// holds this epoch's committee. hashi's leader hands the guardian each new committee once per epoch, and a standby the
-/// proxy fronts before its activation takes none, which leaves it a committee behind until the next epoch.
+/// holds this epoch's committee. A leader without hashi #1696 hands the guardian each new committee once per epoch, and
+/// a standby the proxy fronts before its activation takes none, which leaves it a committee behind until the next epoch.
+/// A leader with #1696 re-checks the guardian on every turn and hands it what it missed.
 pub fn require_epoch_window(window: &Window, committee_epoch: Option<&str>) -> Result<()> {
     if let Some(refusal) = window.refusal() {
         anyhow::bail!("{refusal}");

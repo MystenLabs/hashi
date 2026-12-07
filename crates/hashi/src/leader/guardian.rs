@@ -26,8 +26,25 @@ use tracing::info;
 use tracing::trace;
 use tracing::warn;
 
+#[derive(Debug, Default)]
+pub(super) struct GuardianReconcileSchedule {
+    last_epoch: Option<u64>,
+    last_turn: Option<u64>,
+}
+
+impl GuardianReconcileSchedule {
+    fn is_due(&self, current_epoch: u64, turn: u64) -> bool {
+        self.last_epoch != Some(current_epoch) || self.last_turn != Some(turn)
+    }
+
+    fn begin(&mut self, current_epoch: u64, turn: u64) {
+        self.last_epoch = Some(current_epoch);
+        self.last_turn = Some(turn);
+    }
+}
+
 impl LeaderService {
-    pub(super) fn check_reconcile_guardian_committee(&mut self) {
+    pub(super) fn check_reconcile_guardian_committee(&mut self, checkpoint_height: u64) {
         if self.inner.guardian_client().is_none() {
             return;
         }
@@ -37,14 +54,15 @@ impl LeaderService {
         if self.guardian_committee_reconcile_task.is_some() {
             return;
         }
-        // Only kick a reconcile when the hashi epoch advances (or on the
-        // first leader tick). A no-op reconcile still costs a GetGuardianInfo
-        // RPC, so don't run it every checkpoint.
+        // Only kick a reconcile once per leader turn, or when the hashi epoch
+        // advances; a failed one is left to the next turn. A no-op reconcile
+        // still costs a GetGuardianInfo RPC, so don't run it every checkpoint.
         let hashi_epoch = self.inner.onchain_state().epoch();
-        if self.last_guardian_reconcile_epoch == Some(hashi_epoch) {
+        let turn = super::leader_turn(checkpoint_height);
+        if !self.guardian_reconcile_schedule.is_due(hashi_epoch, turn) {
             return;
         }
-        self.last_guardian_reconcile_epoch = Some(hashi_epoch);
+        self.guardian_reconcile_schedule.begin(hashi_epoch, turn);
         let inner = self.inner.clone();
         let handle = tokio::spawn(async move { Self::reconcile_guardian_committee(&inner).await });
         self.guardian_committee_reconcile_task = Some(AbortOnDropHandle::new(handle));
@@ -265,7 +283,7 @@ impl LeaderService {
         // full stored handoff chain and submit it to the guardian in one RPC.
         let info = inner.fetch_guardian_info_data().await?;
         let Some(mut guardian_epoch) = info.current_committee_epoch else {
-            // ProvisionerInit hasn't run yet; the bootstrap CLI seeds it.
+            // Not activated yet; activation installs the committee.
             return Ok(());
         };
         inner
@@ -427,5 +445,20 @@ impl LeaderService {
                 );
             })
             .ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GuardianReconcileSchedule;
+
+    #[test]
+    fn a_guardian_reconcile_is_due_once_per_leader_turn_and_epoch() {
+        let mut schedule = GuardianReconcileSchedule::default();
+        assert!(schedule.is_due(7, 1));
+        schedule.begin(7, 1);
+        assert!(!schedule.is_due(7, 1));
+        assert!(schedule.is_due(7, 2));
+        assert!(schedule.is_due(8, 1));
     }
 }

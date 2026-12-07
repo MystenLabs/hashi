@@ -174,10 +174,7 @@ pub(crate) struct LeaderService {
 
     // Singleton task that reconciles the guardian committee with the on-chain committee.
     guardian_committee_reconcile_task: Option<AbortOnDropHandle<anyhow::Result<()>>>,
-    // Last hashi epoch we triggered a guardian-committee reconcile for, so
-    // we only kick a new task when the chain advances (not every checkpoint).
-    // `None` triggers an initial reconcile on the first leader tick.
-    last_guardian_reconcile_epoch: Option<u64>,
+    guardian_reconcile_schedule: guardian::GuardianReconcileSchedule,
     // Last observed (effective, active) withdrawal package version pair, so
     // the semantics-selection log fires only on change. `None` logs the
     // initial selection on the first tick.
@@ -229,7 +226,7 @@ impl LeaderService {
             tob_prune_retry: GlobalRetryTracker::new(),
             tob_prune_schedule: Default::default(),
             guardian_committee_reconcile_task: None,
-            last_guardian_reconcile_epoch: None,
+            guardian_reconcile_schedule: Default::default(),
         }
     }
 
@@ -318,7 +315,7 @@ impl LeaderService {
                             self.process_actionable_unapproved_deposits();
                         }
                         self.process_approved_deposit_requests();
-                        self.check_reconcile_guardian_committee();
+                        self.check_reconcile_guardian_committee(checkpoint_height);
                         self.process_unapproved_withdrawal_requests(checkpoint_timestamp_ms);
                         self.process_approved_withdrawal_requests(
                             checkpoint_height,
@@ -459,12 +456,6 @@ impl LeaderService {
                 }
                 Some(result) = OptionFuture::from(self.guardian_committee_reconcile_task.as_mut()) => {
                     self.guardian_committee_reconcile_task = None;
-                    // On failure, clear the epoch gate so the next tick retries
-                    // (e.g. transient guardian downtime); success holds the gate
-                    // until the hashi epoch advances again.
-                    if !matches!(&result, Ok(Ok(()))) {
-                        self.last_guardian_reconcile_epoch = None;
-                    }
                     Self::log_task_result("guardian_committee_reconcile", result);
                 }
 
