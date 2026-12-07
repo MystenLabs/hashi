@@ -103,15 +103,21 @@ the worst case, so the user receives more.
 ## Fee rate estimation
 
 Hashi obtains the current fee rate from the connected Bitcoin Core node
-through `estimatesmartfee` in `ECONOMICAL` mode, targeting confirmation
-within `withdrawal_fee_conf_target` blocks (default `3`, around 30
-minutes; at most `12`). Longer targets would read Core's day- and
-week-long estimation horizons, which lag the fee market.
+through `estimatesmartfee` in `ECONOMICAL` mode. It asks Core's two
+estimators separately and uses the higher rate:
 
-If Bitcoin Core has no estimate, for example while its estimator warms up
-after a restart, the leader doesn't build withdrawal transactions and
-validators don't sign them. Only regtest, which has no fee market, falls
-back to `1 sat/vB`.
+- **Block policy** estimates from the fee rates that confirmed in recent
+  blocks, targeting confirmation within `withdrawal_fee_conf_target` blocks
+  (default `3`, around 30 minutes; at most `12`). Longer targets would read
+  Core's day- and week-long estimation horizons, which lag the fee market.
+- **Mempool policy** estimates from the transactions waiting in the node's
+  mempool. After a long gap between blocks, it sees the backlog before
+  block history does.
+
+If either estimator has no estimate, for example while it warms up after a
+restart, the leader doesn't build withdrawal transactions and validators
+don't sign them. Only regtest, which has no fee market, falls back to
+`1 sat/vB`.
 
 Hashi then floors the estimated fee rate at 3 sat/vB (configurable per node
 with `withdrawal_min_fee_rate_sat_vb`). The onchain
