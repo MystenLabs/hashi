@@ -1059,12 +1059,12 @@ impl Hashi {
         &self,
         charge: BitcoindCharge,
     ) -> anyhow::Result<FeeRate> {
-        let kyoto_fee_rate = self
+        let estimate = self
             .btc_monitor()
             .get_recent_fee_rate(self.config.withdrawal_fee_conf_target(), charge)
             .await
             .map_err(FeeEstimateUnavailable)?;
-        Ok(withdrawal_fee_rate(&self.config, kyoto_fee_rate))
+        Ok(withdrawal_fee_rate(&self.config, estimate))
     }
 
     pub(crate) fn finish_withdrawal_tx_commitment(
@@ -1896,13 +1896,11 @@ impl Hashi {
         requests: &[WithdrawalRequest],
         excluded_inputs: &BTreeSet<UtxoId>,
     ) -> Result<WithdrawalTxCommitment, WithdrawalCommitmentError> {
-        let kyoto_fee_rate = self
-            .btc_monitor()
-            .get_recent_fee_rate(self.config.withdrawal_fee_conf_target(), None)
+        let fee_rate = self
+            .withdrawal_commitment_fee_rate(None)
             .await
-            .map_err(|e| WithdrawalCommitmentError::FeeEstimateFailed(anyhow!(e)))?;
+            .map_err(WithdrawalCommitmentError::FeeEstimateFailed)?;
         let min_fee_rate = self.config.withdrawal_min_fee_rate();
-        let fee_rate = withdrawal_fee_rate(&self.config, kyoto_fee_rate);
 
         let change_address = self
             .get_deposit_address(None)

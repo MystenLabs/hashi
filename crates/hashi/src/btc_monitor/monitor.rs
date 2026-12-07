@@ -53,6 +53,11 @@ use crate::metrics::Metrics;
 /// 1 sat/vB expressed as sat/kwu.
 const FALLBACK_FEE_RATE_SAT_PER_KWU: u64 = 250;
 
+/// `estimatesmartfee`'s `fee_rate_estimator` values for the history-based and
+/// mempool-based estimators (Bitcoin Core 32.1+)
+const BLOCK_POLICY_ESTIMATOR: &str = "block_policy";
+const MEMPOOL_POLICY_ESTIMATOR: &str = "mempool_policy";
+
 /// Number of consecutive connection failures before restarting Kyoto.
 const KYOTO_MAX_CONSECUTIVE_FAILURES: u32 = 15;
 
@@ -1707,16 +1712,25 @@ impl Monitor {
         mut caller: Caller<FeeRate>,
     ) {
         // ECONOMICAL tracks spot fees more closely than the default
-        // CONSERVATIVE, which blends in a long-horizon max.
+        // CONSERVATIVE, which blends in a long-horizon max. We ask both
+        // estimators and use the higher rate, because the default returns the
+        // lower of the two.
         let rpc_result = caller
             .rpc(&bitcoind_rpc, move |rpc| {
-                rpc.call::<corepc_client::types::v29::EstimateSmartFee>(
-                    "estimatesmartfee",
-                    &[
-                        serde_json::json!(conf_target as u32),
-                        serde_json::json!("ECONOMICAL"),
-                    ],
-                )
+                let estimate = |estimator: &str| {
+                    rpc.call::<corepc_client::types::v29::EstimateSmartFee>(
+                        "estimatesmartfee",
+                        &[
+                            serde_json::json!(conf_target as u32),
+                            serde_json::json!("ECONOMICAL"),
+                            serde_json::json!({ "fee_rate_estimator": estimator }),
+                        ],
+                    )
+                };
+                Ok::<_, corepc_client::client_sync::Error>((
+                    estimate(BLOCK_POLICY_ESTIMATOR)?,
+                    estimate(MEMPOOL_POLICY_ESTIMATOR)?,
+                ))
             })
             .await;
         let Some(rpc_result) = rpc_result else {
@@ -1727,7 +1741,11 @@ impl Monitor {
         };
         let result = rpc_result
             .map_err(anyhow::Error::from)
-            .and_then(|estimate| fee_rate_from_estimate(&estimate, network, conf_target))
+            .and_then(|(block_policy, mempool_policy)| {
+                let block_policy = fee_rate_from_estimate(&block_policy, network, conf_target)?;
+                let mempool_policy = fee_rate_from_estimate(&mempool_policy, network, conf_target)?;
+                Ok(block_policy.max(mempool_policy))
+            })
             .inspect(|fee_rate| {
                 metrics
                     .btc_fee_rate_sat_per_kvb
