@@ -970,17 +970,17 @@ impl Hashi {
         Ok(())
     }
 
-    /// Verify the connected bitcoind is on the expected network.
+    /// Verify the connected bitcoind is a supported version on the expected network.
     fn verify_bitcoind_network(&self) -> anyhow::Result<()> {
         let rpc = crate::btc_monitor::config::new_rpc_client(
             self.config.bitcoin_rpc(),
             self.config.bitcoin_rpc_auth(),
         )?;
 
-        let info = rpc
-            .get_blockchain_info()
-            .map_err(bitcoind_rpc_error_with_version_hint)?
-            .into_model()?;
+        let version = rpc.server_version()?;
+        ensure_supported_bitcoin_core(self.config.bitcoin_rpc(), version)?;
+
+        let info = rpc.get_blockchain_info()?.into_model()?;
         let expected = self.config.bitcoin_network();
 
         anyhow::ensure!(
@@ -1673,18 +1673,33 @@ impl Hashi {
     }
 }
 
-/// Wrap a bitcoind response-decode failure with a version hint. A response
-/// that is valid JSON but does not match the v29 schema is almost always a
-/// pre-v29 bitcoind (`warnings` was a string, not an array, until Core v28),
-/// so name the real problem instead of surfacing a bare serde error.
-fn bitcoind_rpc_error_with_version_hint(e: corepc_client::client_sync::Error) -> anyhow::Error {
-    match &e {
-        corepc_client::client_sync::Error::JsonRpc(jsonrpc::Error::Json(_))
-        | corepc_client::client_sync::Error::Json(_) => anyhow!(
-            "unexpected getblockchaininfo response from bitcoind: {e}. Hashi requires \
-             Bitcoin Core v29 or newer; check the node's version with `bitcoin-cli getnetworkinfo`"
-        ),
-        _ => anyhow!(e),
+/// Oldest Bitcoin Core release Hashi runs against, in `getnetworkinfo`'s
+/// `version` encoding. 32.1 is the first release whose `estimatesmartfee`
+/// can estimate from the mempool alone.
+const MIN_BITCOIN_CORE_VERSION: usize = 320100;
+
+fn ensure_supported_bitcoin_core(rpc_url: &str, version: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        version >= MIN_BITCOIN_CORE_VERSION,
+        "bitcoind at {rpc_url} runs Bitcoin Core {}, but Hashi requires Bitcoin Core {} \
+         or newer. Upgrade bitcoind, then restart Hashi.",
+        bitcoin_core_version_name(version),
+        bitcoin_core_version_name(MIN_BITCOIN_CORE_VERSION),
+    );
+    tracing::info!(
+        "Bitcoind version verified: Bitcoin Core {}",
+        bitcoin_core_version_name(version)
+    );
+    Ok(())
+}
+
+/// Formats `getnetworkinfo`'s `version`, e.g. 310200 as "31.2"
+fn bitcoin_core_version_name(version: usize) -> String {
+    let (major, minor, patch) = (version / 10_000, version / 100 % 100, version % 100);
+    if patch == 0 {
+        format!("{major}.{minor}")
+    } else {
+        format!("{major}.{minor}.{patch}")
     }
 }
 
@@ -1770,7 +1785,7 @@ mod test {
     use crate::Hashi;
     use crate::ServerVersion;
     use crate::backup;
-    use crate::bitcoind_rpc_error_with_version_hint;
+    use crate::ensure_supported_bitcoin_core;
 
     use crate::config::Config;
     use crate::grpc::Client;
@@ -1786,20 +1801,17 @@ mod test {
     }
 
     #[test]
-    fn bitcoind_decode_errors_get_version_hint_but_transport_errors_do_not() {
-        // A pre-v29 bitcoind returns `"warnings": ""` where v29 has an array;
-        // the resulting serde error must be wrapped with the version hint.
-        let decode = serde_json::from_str::<Vec<String>>("\"\"").unwrap_err();
-        let e = corepc_client::client_sync::Error::JsonRpc(jsonrpc::Error::Json(decode));
-        let msg = bitcoind_rpc_error_with_version_hint(e).to_string();
-        assert!(msg.contains("Bitcoin Core v29 or newer"), "{msg}");
+    fn bitcoin_core_older_than_32_1_is_rejected() {
+        let msg = ensure_supported_bitcoin_core("http://btc", 310200)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("runs Bitcoin Core 31.2, but Hashi requires Bitcoin Core 32.1 or newer"),
+            "{msg}"
+        );
 
-        // Connectivity problems must not be misattributed to the version.
-        let transport =
-            jsonrpc::Error::Transport(Box::new(std::io::Error::other("connection refused")));
-        let e = corepc_client::client_sync::Error::JsonRpc(transport);
-        let msg = bitcoind_rpc_error_with_version_hint(e).to_string();
-        assert!(!msg.contains("Bitcoin Core"), "{msg}");
+        ensure_supported_bitcoin_core("http://btc", 320100).unwrap();
+        ensure_supported_bitcoin_core("http://btc", 330000).unwrap();
     }
 
     #[test]
