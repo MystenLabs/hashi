@@ -1715,9 +1715,10 @@ impl Monitor {
         // CONSERVATIVE, which blends in a long-horizon max. We ask both
         // estimators and use the higher rate, because the default returns the
         // lower of the two.
-        let rpc_result = caller
-            .rpc(&bitcoind_rpc, move |rpc| {
-                let estimate = |estimator: &str| {
+        let mut fee_rate = FeeRate::ZERO;
+        for estimator in [BLOCK_POLICY_ESTIMATOR, MEMPOOL_POLICY_ESTIMATOR] {
+            let rpc_result = caller
+                .rpc(&bitcoind_rpc, move |rpc| {
                     rpc.call::<corepc_client::types::v29::EstimateSmartFee>(
                         "estimatesmartfee",
                         &[
@@ -1726,32 +1727,29 @@ impl Monitor {
                             serde_json::json!({ "fee_rate_estimator": estimator }),
                         ],
                     )
-                };
-                Ok::<_, corepc_client::client_sync::Error>((
-                    estimate(BLOCK_POLICY_ESTIMATOR)?,
-                    estimate(MEMPOOL_POLICY_ESTIMATOR)?,
-                ))
-            })
-            .await;
-        let Some(rpc_result) = rpc_result else {
-            caller.reply(Err(anyhow::anyhow!(
-                "Fee estimate expired before its bitcoind RPC could start"
-            )));
-            return;
-        };
-        let result = rpc_result
-            .map_err(anyhow::Error::from)
-            .and_then(|(block_policy, mempool_policy)| {
-                let block_policy = fee_rate_from_estimate(&block_policy, network, conf_target)?;
-                let mempool_policy = fee_rate_from_estimate(&mempool_policy, network, conf_target)?;
-                Ok(block_policy.max(mempool_policy))
-            })
-            .inspect(|fee_rate| {
-                metrics
-                    .btc_fee_rate_sat_per_kvb
-                    .set((fee_rate.to_sat_per_kwu() * 4) as i64);
-            });
-        caller.reply(result);
+                })
+                .await;
+            let Some(rpc_result) = rpc_result else {
+                caller.reply(Err(anyhow::anyhow!(
+                    "Fee estimate expired before its bitcoind RPC could start"
+                )));
+                return;
+            };
+            match rpc_result
+                .map_err(anyhow::Error::from)
+                .and_then(|estimate| fee_rate_from_estimate(&estimate, network, conf_target))
+            {
+                Ok(estimate) => fee_rate = fee_rate.max(estimate),
+                Err(e) => {
+                    caller.reply(Err(e));
+                    return;
+                }
+            }
+        }
+        metrics
+            .btc_fee_rate_sat_per_kvb
+            .set((fee_rate.to_sat_per_kwu() * 4) as i64);
+        caller.reply(Ok(fee_rate));
     }
 
     async fn test_mempool_accept(

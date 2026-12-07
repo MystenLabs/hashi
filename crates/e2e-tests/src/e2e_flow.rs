@@ -411,7 +411,10 @@ mod tests {
 
         // Wait until the tx is visible (either in mempool or already confirmed).
         loop {
-            if bitcoin_node.rpc_client().get_mempool_entry(*txid).is_ok() {
+            // Only membership is needed. The v29 typed entry schema requires
+            // fields removed by newer Core.
+            let mempool: Vec<Txid> = bitcoin_node.rpc_client().call("getrawmempool", &[])?;
+            if mempool.contains(txid) {
                 info!("Withdrawal tx {} is in mempool", txid);
                 break;
             }

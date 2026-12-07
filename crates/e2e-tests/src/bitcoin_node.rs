@@ -208,7 +208,12 @@ impl BitcoinNodeHandle {
             if start.elapsed() > timeout {
                 return Err(anyhow!("Transaction {} not found within timeout", txid));
             }
-            match self.rpc_client.get_transaction(*txid) {
+            // Untyped: the v29 schema requires `bip125-replaceable`, which
+            // Core 32.1 omits by default.
+            match self
+                .rpc_client
+                .call::<serde_json::Value>("gettransaction", &[serde_json::json!(txid)])
+            {
                 Ok(_) => {
                     info!("Transaction {} confirmed", txid);
                     return Ok(());

@@ -978,7 +978,7 @@ impl Hashi {
         )?;
 
         let version = rpc.server_version()?;
-        ensure_supported_bitcoin_core(self.config.bitcoin_rpc(), version)?;
+        ensure_supported_bitcoin_core(version)?;
 
         let info = rpc.get_blockchain_info()?.into_model()?;
         let expected = self.config.bitcoin_network();
@@ -1678,10 +1678,10 @@ impl Hashi {
 /// can estimate from the mempool alone.
 const MIN_BITCOIN_CORE_VERSION: usize = 320100;
 
-fn ensure_supported_bitcoin_core(rpc_url: &str, version: usize) -> anyhow::Result<()> {
+fn ensure_supported_bitcoin_core(version: usize) -> anyhow::Result<()> {
     anyhow::ensure!(
         version >= MIN_BITCOIN_CORE_VERSION,
-        "bitcoind at {rpc_url} runs Bitcoin Core {}, but Hashi requires Bitcoin Core {} \
+        "bitcoind runs Bitcoin Core {}, but Hashi requires Bitcoin Core {} \
          or newer. Upgrade bitcoind, then restart Hashi.",
         bitcoin_core_version_name(version),
         bitcoin_core_version_name(MIN_BITCOIN_CORE_VERSION),
@@ -1802,7 +1802,7 @@ mod test {
 
     #[test]
     fn bitcoin_core_older_than_32_1_is_rejected() {
-        let msg = ensure_supported_bitcoin_core("http://btc", 310200)
+        let msg = ensure_supported_bitcoin_core(310200)
             .unwrap_err()
             .to_string();
         assert!(
@@ -1810,8 +1810,8 @@ mod test {
             "{msg}"
         );
 
-        ensure_supported_bitcoin_core("http://btc", 320100).unwrap();
-        ensure_supported_bitcoin_core("http://btc", 330000).unwrap();
+        ensure_supported_bitcoin_core(320100).unwrap();
+        ensure_supported_bitcoin_core(330000).unwrap();
     }
 
     #[test]
