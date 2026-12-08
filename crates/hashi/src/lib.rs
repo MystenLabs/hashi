@@ -970,15 +970,12 @@ impl Hashi {
         Ok(())
     }
 
-    /// Verify the connected bitcoind is a supported version on the expected network.
+    /// Verify the connected bitcoind is on the expected network.
     fn verify_bitcoind_network(&self) -> anyhow::Result<()> {
         let rpc = crate::btc_monitor::config::new_rpc_client(
             self.config.bitcoin_rpc(),
             self.config.bitcoin_rpc_auth(),
         )?;
-
-        let version = rpc.server_version()?;
-        ensure_supported_bitcoin_core(version)?;
 
         let info = rpc.get_blockchain_info()?.into_model()?;
         let expected = self.config.bitcoin_network();
@@ -1673,36 +1670,6 @@ impl Hashi {
     }
 }
 
-/// Oldest Bitcoin Core release Hashi runs against, in `getnetworkinfo`'s
-/// `version` encoding. 32.1 is the first release whose `estimatesmartfee`
-/// can estimate from the mempool alone.
-const MIN_BITCOIN_CORE_VERSION: usize = 320100;
-
-fn ensure_supported_bitcoin_core(version: usize) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        version >= MIN_BITCOIN_CORE_VERSION,
-        "bitcoind runs Bitcoin Core {}, but Hashi requires Bitcoin Core {} \
-         or newer. Upgrade bitcoind, then restart Hashi.",
-        bitcoin_core_version_name(version),
-        bitcoin_core_version_name(MIN_BITCOIN_CORE_VERSION),
-    );
-    tracing::info!(
-        "Bitcoind version verified: Bitcoin Core {}",
-        bitcoin_core_version_name(version)
-    );
-    Ok(())
-}
-
-/// Formats `getnetworkinfo`'s `version`, e.g. 310200 as "31.2"
-fn bitcoin_core_version_name(version: usize) -> String {
-    let (major, minor, patch) = (version / 10_000, version / 100 % 100, version % 100);
-    if patch == 0 {
-        format!("{major}.{minor}")
-    } else {
-        format!("{major}.{minor}.{patch}")
-    }
-}
-
 #[derive(Clone)]
 pub struct ServerVersion {
     pub bin: &'static str,
@@ -1785,7 +1752,6 @@ mod test {
     use crate::Hashi;
     use crate::ServerVersion;
     use crate::backup;
-    use crate::ensure_supported_bitcoin_core;
 
     use crate::config::Config;
     use crate::grpc::Client;
@@ -1798,20 +1764,6 @@ mod test {
         let registry = prometheus::Registry::new();
         let hashi = Hashi::new_with_registry(server_version, None, config, &registry).unwrap();
         (hashi, tmpdir)
-    }
-
-    #[test]
-    fn bitcoin_core_older_than_32_1_is_rejected() {
-        let msg = ensure_supported_bitcoin_core(310200)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            msg.contains("runs Bitcoin Core 31.2, but Hashi requires Bitcoin Core 32.1 or newer"),
-            "{msg}"
-        );
-
-        ensure_supported_bitcoin_core(320100).unwrap();
-        ensure_supported_bitcoin_core(330000).unwrap();
     }
 
     #[test]

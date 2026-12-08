@@ -219,6 +219,7 @@ pub struct Metrics {
     pub withdrawal_bitcoin_check_blind: IntGauge,
 
     pub btc_fee_rate_sat_per_kvb: IntGauge,
+    pub bitcoind_version: IntGauge,
 
     pub mpc_sign_duration_seconds: HistogramVec,
     pub mpc_sign_failures_total: IntCounterVec,
@@ -1402,6 +1403,12 @@ impl Metrics {
             btc_fee_rate_sat_per_kvb: register_int_gauge_with_registry!(
                 "hashi_btc_fee_rate_sat_per_kvb",
                 "Current estimated Bitcoin fee rate in sat/kvB used for withdrawals",
+                registry,
+            )
+            .unwrap(),
+            bitcoind_version: register_int_gauge_with_registry!(
+                "hashi_bitcoind_version",
+                "Version of the connected bitcoind from getnetworkinfo, e.g. 320100 for 32.1",
                 registry,
             )
             .unwrap(),
