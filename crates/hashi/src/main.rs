@@ -128,6 +128,14 @@ enum Commands {
         /// Sui address to query
         address: String,
     },
+
+    /// Print the package versions this binary supports. Needs no config,
+    /// keys, or network
+    SupportedVersions {
+        /// Output as JSON
+        #[clap(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main]
@@ -176,6 +184,23 @@ async fn main() -> anyhow::Result<()> {
             )
             .await
         }
+        Commands::SupportedVersions { json } => {
+            print_supported_versions(json);
+            Ok(())
+        }
+    }
+}
+
+fn print_supported_versions(json: bool) {
+    let versions = hashi::constants::SUPPORTED_PACKAGE_VERSIONS;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({ "supported_package_versions": versions })
+        );
+    } else {
+        let versions: Vec<String> = versions.iter().map(u64::to_string).collect();
+        println!("Supported package versions: {}", versions.join(", "));
     }
 }
 
