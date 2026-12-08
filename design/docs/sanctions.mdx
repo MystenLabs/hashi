@@ -125,3 +125,15 @@ it must be available during coin selection to process withdraw requests.
 ## What happens when the TRM API key is invalid
 
 An invalid or unauthorized API key does not let requests through, and it does not mark addresses as sanctioned. When TRM answers with `401 Unauthorized`, the node treats the failure as transient. It logs a warning such as `TRM is unavailable to screen deposit` or `TRM is unavailable to screen withdrawal request` and does not vote. The leader retries a deposit on the next Bitcoin block, so the node keeps abstaining until you fix the key. To find a misconfigured key, search the node logs for `TRM returned 401 Unauthorized`.
+
+## How the node matches the `OWNERSHIP` risk type
+
+The `OWNERSHIP` risk type comes from the address risk indicators that TRM returns for a screened address. It marks a category that TRM attributes to the address directly. The node compares each indicator's risk type against the fixed string `OWNERSHIP` in its screening code, and no node config setting changes this. The node ignores counterparty and indirect exposure on purpose: anyone can send dust from a flagged source to any address, so counting that exposure would let a third party block any address. When the node rejects an address, its log names the address, the matching TRM categories, and a link to the address in the TRM app.
+
+## TRM screening settings
+
+The TRM screening settings accept the following values:
+
+- `trm-verdict-reuse-ms`: How many milliseconds the node reuses a TRM verdict for the same addresses. It defaults to 300000 milliseconds and accepts at most 3600000 milliseconds. Set it to 0 to disable reuse.
+- `trm-per-caller-burst`: The whole number of TRM calls each caller can spend in a burst at each endpoint. It defaults to 200 calls, which is also the minimum.
+- `trm-per-caller-refill-per-sec`: The number of TRM calls each caller regains per second at each endpoint, as a decimal number. It defaults to 1.0 calls per second.
