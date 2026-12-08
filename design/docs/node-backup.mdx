@@ -652,3 +652,7 @@ Send only the encrypted `.bcs.asc` file; you need to share neither your backup d
 the full backup. The command never writes a plaintext record.
 The coordinator can pass these files to `hashi backup recover-mpc-key` and decrypt
 them with their own key.
+
+## Restore from a local archive
+
+To restore from a local file, pass the archive path as the first argument to `hashi backup restore` and choose a destination with `--output-dir`. For a `.tar.asc` archive, add `--backup-pgp-secret-key` with the path to your secret key file, for example `hashi backup restore ARCHIVE_PATH --backup-pgp-secret-key SECRET_KEY_PATH --output-dir OUTPUT_DIR`. The archive name must end in `.tar` or `.tar.asc`. Hashi extracts the files into a directory under the output directory whose name is the archive name with the suffix removed. For example, `<backup-prefix>-20260409T230419Z.tar.asc` restores into `<backup-prefix>-20260409T230419Z`. Hashi accepts `--region` only for S3 restores and rejects it for local files.
