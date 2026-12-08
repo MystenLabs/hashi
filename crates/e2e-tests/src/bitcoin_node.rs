@@ -208,7 +208,12 @@ impl BitcoinNodeHandle {
             if start.elapsed() > timeout {
                 return Err(anyhow!("Transaction {} not found within timeout", txid));
             }
-            match self.rpc_client.get_transaction(*txid) {
+            // Untyped: the v29 schema requires `bip125-replaceable`, which
+            // Core 32.1 omits by default.
+            match self
+                .rpc_client
+                .call::<serde_json::Value>("gettransaction", &[serde_json::json!(txid)])
+            {
                 Ok(_) => {
                     info!("Transaction {} confirmed", txid);
                     return Ok(());
@@ -336,6 +341,8 @@ impl Default for BitcoinNodeBuilder {
 
 #[cfg(test)]
 pub(crate) use tests::fill_mempool_until_evicted;
+#[cfg(test)]
+pub(crate) use tests::fill_next_block;
 
 #[cfg(test)]
 mod tests {
@@ -424,33 +431,52 @@ mod tests {
         Ok(())
     }
 
-    pub(crate) fn fill_mempool_until_evicted(
-        node: &BitcoinNodeHandle,
-        txids: &[Txid],
-    ) -> Result<()> {
-        // Independent confirmed inputs avoid ancestor limits and CPFP effects.
-        // Each large transaction pays about 10 sat/vB.
-        let script = wallet_script(node)?;
+    /// Spends a confirmed coin with an 80 kB OP_RETURN output, paying about
+    /// 10 sat/vB. Independent confirmed inputs avoid ancestor limits and CPFP
+    /// effects.
+    fn filler(node: &BitcoinNodeHandle, input: OutPoint, amount: Amount) -> Result<Transaction> {
         let data = bitcoin::script::PushBytesBuf::try_from(vec![0; 80_000])?;
         let data_script = bitcoin::script::Builder::new()
             .push_opcode(bitcoin::opcodes::all::OP_RETURN)
             .push_slice(data)
             .into_script();
+        signed_spend(
+            node,
+            input,
+            vec![
+                TxOut {
+                    value: amount - Amount::from_sat(810_000),
+                    script_pubkey: wallet_script(node)?,
+                },
+                TxOut {
+                    value: Amount::ZERO,
+                    script_pubkey: data_script,
+                },
+            ],
+        )
+    }
+
+    /// Fills the mempool with more than a block's worth of fillers.
+    pub(crate) fn fill_next_block(node: &BitcoinNodeHandle) -> Result<()> {
         for (input, amount) in confirmed_coins(node)? {
-            let filler = signed_spend(
-                node,
-                input,
-                vec![
-                    TxOut {
-                        value: amount - Amount::from_sat(810_000),
-                        script_pubkey: script.clone(),
-                    },
-                    TxOut {
-                        value: Amount::ZERO,
-                        script_pubkey: data_script.clone(),
-                    },
-                ],
-            )?;
+            broadcast(node, &filler(node, input, amount)?)?;
+            let info: Value = node.rpc_client().call("getmempoolinfo", &[])?;
+            let vbytes = info["bytes"]
+                .as_u64()
+                .ok_or_else(|| anyhow!("Missing mempool size: {info}"))?;
+            if vbytes > 1_000_000 {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("Exhausted confirmed coins before filling a block")
+    }
+
+    pub(crate) fn fill_mempool_until_evicted(
+        node: &BitcoinNodeHandle,
+        txids: &[Txid],
+    ) -> Result<()> {
+        for (input, amount) in confirmed_coins(node)? {
+            let filler = filler(node, input, amount)?;
             // Equal-feerate fillers tie for eviction, so Core may trim the one
             // just submitted. That still raises the floor; check the pool below.
             if let Err(error) = broadcast(node, &filler)

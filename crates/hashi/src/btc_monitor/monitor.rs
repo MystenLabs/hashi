@@ -53,6 +53,16 @@ use crate::metrics::Metrics;
 /// 1 sat/vB expressed as sat/kwu.
 const FALLBACK_FEE_RATE_SAT_PER_KWU: u64 = 250;
 
+/// `estimatesmartfee`'s `fee_rate_estimator` values for the history-based and
+/// mempool-based estimators (Bitcoin Core 32.1+)
+const BLOCK_POLICY_ESTIMATOR: &str = "block_policy";
+const MEMPOOL_POLICY_ESTIMATOR: &str = "mempool_policy";
+
+/// First Bitcoin Core release with mempool fee estimates, in `getnetworkinfo`'s
+/// `version` encoding. Older releases still run, with block policy estimates
+/// alone, until a later release requires this one.
+const MIN_BITCOIN_CORE_VERSION: usize = 320100;
+
 /// Number of consecutive connection failures before restarting Kyoto.
 const KYOTO_MAX_CONSECUTIVE_FAILURES: u32 = 15;
 
@@ -89,6 +99,16 @@ fn next_restart_delay() -> Duration {
         rand::thread_rng().gen_range(0..=KYOTO_MAX_RESTART_DELAY_JITTER.as_millis() as u64),
     );
     KYOTO_RESTART_DELAY_BASE + jitter
+}
+
+/// Formats `getnetworkinfo`'s `version`, e.g. 310200 as "31.2"
+fn bitcoin_core_version_name(version: usize) -> String {
+    let (major, minor, patch) = (version / 10_000, version / 100 % 100, version % 100);
+    if patch == 0 {
+        format!("{major}.{minor}")
+    } else {
+        format!("{major}.{minor}.{patch}")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -558,6 +578,8 @@ pub struct Monitor {
     rpc_workers: JoinSet<()>,
     /// Endless rotation of `config.trusted_peers`; yields `None` when it's empty.
     trusted_peer_rotation: std::iter::Cycle<std::vec::IntoIter<kyoto::TrustedPeer>>,
+    /// Whether bitcoind is new enough for mempool fee estimates.
+    mempool_fee_estimates: bool,
 }
 
 /// bitcoind is still catching up (-8 out of range, -28 warming up), overloaded,
@@ -1229,6 +1251,35 @@ impl Monitor {
             async move {
                 let bitcoind_rpc = Arc::new(bitcoind_rpc);
 
+                let mempool_fee_estimates = match BitcoindRpc::new(bitcoind_rpc.clone(), None)
+                    .call(|rpc| rpc.server_version())
+                    .await
+                {
+                    Ok(version) => {
+                        metrics.bitcoind_version.set(version as i64);
+                        if version < MIN_BITCOIN_CORE_VERSION {
+                            error!(
+                                "bitcoind runs Bitcoin Core {}, but Hashi needs {} or newer for \
+                                 mempool fee estimates, so withdrawal fees use block history \
+                                 alone. An upcoming Hashi release will refuse to start against \
+                                 it. Upgrade bitcoind, then restart Hashi.",
+                                bitcoin_core_version_name(version),
+                                bitcoin_core_version_name(MIN_BITCOIN_CORE_VERSION),
+                            );
+                        }
+                        version >= MIN_BITCOIN_CORE_VERSION
+                    }
+                    Err(e) => {
+                        error!(
+                            "Could not read the bitcoind version with getnetworkinfo: {e}. \
+                             Withdrawal fees use Bitcoin Core's default estimate. Allow \
+                             getnetworkinfo in bitcoind's RPC permissions; an upcoming Hashi \
+                             release will refuse to start without it."
+                        );
+                        false
+                    }
+                };
+
                 let start_checkpoint =
                     Self::resolve_start_checkpoint(&bitcoind_rpc, &config).await?;
                 let (kyoto_node, kyoto_client) = Self::build_kyoto_node(&config, start_checkpoint);
@@ -1253,6 +1304,7 @@ impl Monitor {
                     deposit_tracker,
                     rpc_workers: JoinSet::new(),
                     trusted_peer_rotation,
+                    mempool_fee_estimates,
                 };
 
                 monitor
@@ -1630,6 +1682,7 @@ impl Monitor {
                     self.bitcoind_rpc.clone(),
                     self.metrics.clone(),
                     self.config.network,
+                    self.mempool_fee_estimates,
                     conf_target,
                     caller,
                 ));
@@ -1703,37 +1756,78 @@ impl Monitor {
         bitcoind_rpc: Arc<corepc_client::client_sync::v29::Client>,
         metrics: Arc<Metrics>,
         network: bitcoin::Network,
+        mempool_fee_estimates: bool,
         conf_target: u16,
         mut caller: Caller<FeeRate>,
     ) {
-        // ECONOMICAL tracks spot fees more closely than the default
-        // CONSERVATIVE, which blends in a long-horizon max.
-        let rpc_result = caller
-            .rpc(&bitcoind_rpc, move |rpc| {
-                rpc.call::<corepc_client::types::v29::EstimateSmartFee>(
-                    "estimatesmartfee",
-                    &[
-                        serde_json::json!(conf_target as u32),
-                        serde_json::json!("ECONOMICAL"),
-                    ],
-                )
-            })
-            .await;
-        let Some(rpc_result) = rpc_result else {
-            caller.reply(Err(anyhow::anyhow!(
-                "Fee estimate expired before its bitcoind RPC could start"
-            )));
-            return;
-        };
-        let result = rpc_result
-            .map_err(anyhow::Error::from)
-            .and_then(|estimate| fee_rate_from_estimate(&estimate, network, conf_target))
-            .inspect(|fee_rate| {
-                metrics
-                    .btc_fee_rate_sat_per_kvb
-                    .set((fee_rate.to_sat_per_kwu() * 4) as i64);
-            });
+        // We ask both estimators and use the higher rate, because the default
+        // returns the lower of the two. Before Bitcoin Core 32.1, the default
+        // is block policy alone.
+        let result = async {
+            let block_estimate = Self::estimate_smart_fee(
+                &bitcoind_rpc,
+                &mut caller,
+                conf_target,
+                mempool_fee_estimates.then_some(BLOCK_POLICY_ESTIMATOR),
+            )
+            .await?;
+            let block_rate = fee_rate_from_estimate(&block_estimate, network, conf_target)?;
+            if !mempool_fee_estimates {
+                return Ok(block_rate);
+            }
+            let mempool_estimate = Self::estimate_smart_fee(
+                &bitcoind_rpc,
+                &mut caller,
+                conf_target,
+                Some(MEMPOOL_POLICY_ESTIMATOR),
+            )
+            .await?;
+            // The mempool estimator has no estimate until it has tracked 6
+            // recent blocks. Until then, use block policy alone.
+            if mempool_estimate.fee_rate.is_none() {
+                warn!(
+                    errors = ?mempool_estimate.errors,
+                    "No mempool fee estimate; using block policy alone"
+                );
+                return Ok(block_rate);
+            }
+            let mempool_rate = fee_rate_from_estimate(&mempool_estimate, network, conf_target)?;
+            anyhow::Ok(block_rate.max(mempool_rate))
+        }
+        .await
+        .inspect(|fee_rate| {
+            metrics
+                .btc_fee_rate_sat_per_kvb
+                .set((fee_rate.to_sat_per_kwu() * 4) as i64);
+        });
         caller.reply(result);
+    }
+
+    /// One `estimatesmartfee` call, with the given `fee_rate_estimator` if
+    /// any. ECONOMICAL tracks spot fees more closely than the default
+    /// CONSERVATIVE, which blends in a long-horizon max.
+    async fn estimate_smart_fee(
+        bitcoind_rpc: &Arc<corepc_client::client_sync::v29::Client>,
+        caller: &mut Caller<FeeRate>,
+        conf_target: u16,
+        estimator: Option<&'static str>,
+    ) -> Result<corepc_client::types::v29::EstimateSmartFee> {
+        caller
+            .rpc(bitcoind_rpc, move |rpc| {
+                let mut args = vec![
+                    serde_json::json!(conf_target as u32),
+                    serde_json::json!("ECONOMICAL"),
+                ];
+                if let Some(estimator) = estimator {
+                    args.push(serde_json::json!({ "fee_rate_estimator": estimator }));
+                }
+                rpc.call::<corepc_client::types::v29::EstimateSmartFee>("estimatesmartfee", &args)
+            })
+            .await
+            .ok_or_else(|| {
+                anyhow::anyhow!("Fee estimate expired before its bitcoind RPC could start")
+            })?
+            .map_err(anyhow::Error::from)
     }
 
     async fn test_mempool_accept(
@@ -2722,6 +2816,7 @@ mod tests {
             deposit_tracker: tracker,
             rpc_workers: JoinSet::new(),
             trusted_peer_rotation: Vec::new().into_iter().cycle(),
+            mempool_fee_estimates: true,
         }
     }
 

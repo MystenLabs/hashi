@@ -211,7 +211,8 @@ The leader then constructs an unsigned Bitcoin transaction:
    address, plus, when the inputs exceed the requested total, one change
    output back to a Hashi-controlled address.
 3. **Fee calculation**: the leader estimates the miner fee through Bitcoin
-   Core's `estimatesmartfee` RPC, floored at `3 sat/vB`, and deducts each
+   Core's `estimatesmartfee` RPC, taking the higher of its block-history and
+   mempool estimates, floored at `3 sat/vB`, and deducts each
    user's share of the miner fee from their output. Validators independently verify
    that the fee is within acceptable bounds (at least `1 sat/vB`, at most 3x
    their own estimate).
