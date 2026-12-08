@@ -85,3 +85,9 @@ Clear the flag with another `update-config` proposal (`bool:false`). Clearing it
 ```bash
 hashi committee start-reconfig
 ```
+
+## How long a reconfiguration can run
+
+Hashi sets no fixed timer on a reconfiguration. Its window is the rest of the Sui epoch it started in, so the time available depends on the network's Sui epoch length. Once that epoch ends, the window closes and an abort becomes possible.
+
+A reconfiguration normally finishes within minutes. For alerting, use the `Reconfig not tracking` rule, `hashi_epoch < hashi_sui_epoch` for 30m, which holds whatever the network's epoch length. Treat a `hashi_reconfig_in_progress` value of `1` that lasts well past a few minutes as a sign that the reconfiguration is stalling.
