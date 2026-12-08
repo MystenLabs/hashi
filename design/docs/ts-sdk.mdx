@@ -331,3 +331,9 @@ key is read from the on-chain `guardian_btc_public_key` config, and `generateDep
 `HashiConfigError` until the deployment publishes it. See the
 [Hashi address-scheme docs](https://mystenlabs.github.io/hashi/design/address-scheme.html) for the
 full design.
+
+## What happens when a deposit expires?
+
+A deposit request expires when Hashi does not confirm it before the request's expiry window ends, counted from when you created the request. The usual cause is a Bitcoin funding transaction that confirms too slowly. Hashi never confirms an expired request, so it mints no `hBTC` for it. A cleanup transaction later deletes the expired request from the onchain deposit queue.
+
+To recover a slow deposit, wait until the original request expires, then call `client.hashi.deposit` again for the same funding `txid` and `vout`. Hashi accepts more than one request for the same Bitcoin output, and it tracks each request separately.
