@@ -123,3 +123,9 @@ hashi proposal vote 0x<proposal-id>
 # `proposal execute` command rejects upgrade types.
 hashi proposal execute-upgrade 0x<proposal-id> --package-path /path/to/packages/hashi
 ```
+
+## What happens when a proposal expires
+
+A proposal expires 7 days after creation. After expiry, nobody can vote on it or execute it: the chain aborts with `EProposalExpired`, and the CLI refuses before signing. Its only remaining action is deletion.
+
+Deletion is permissionless. Anyone can call the `delete_expired` entry function to remove an expired, unexecuted proposal from the active proposals. The function emits a `ProposalDeleted` event, and nothing is lost because the proposal can no longer be voted on or executed. Executed proposals stay archived and are never deletable, even after they expire. Until someone deletes it, `hashi proposal view` shows the expired proposal as awaiting deletion. After deletion, the view reports `Not found`.
