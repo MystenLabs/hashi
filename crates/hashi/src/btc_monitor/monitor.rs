@@ -1711,45 +1711,70 @@ impl Monitor {
         conf_target: u16,
         mut caller: Caller<FeeRate>,
     ) {
-        // ECONOMICAL tracks spot fees more closely than the default
-        // CONSERVATIVE, which blends in a long-horizon max. We ask both
-        // estimators and use the higher rate, because the default returns the
-        // lower of the two.
-        let mut fee_rate = FeeRate::ZERO;
-        for estimator in [BLOCK_POLICY_ESTIMATOR, MEMPOOL_POLICY_ESTIMATOR] {
-            let rpc_result = caller
-                .rpc(&bitcoind_rpc, move |rpc| {
-                    rpc.call::<corepc_client::types::v29::EstimateSmartFee>(
-                        "estimatesmartfee",
-                        &[
-                            serde_json::json!(conf_target as u32),
-                            serde_json::json!("ECONOMICAL"),
-                            serde_json::json!({ "fee_rate_estimator": estimator }),
-                        ],
-                    )
-                })
-                .await;
-            let Some(rpc_result) = rpc_result else {
-                caller.reply(Err(anyhow::anyhow!(
-                    "Fee estimate expired before its bitcoind RPC could start"
-                )));
-                return;
-            };
-            match rpc_result
-                .map_err(anyhow::Error::from)
-                .and_then(|estimate| fee_rate_from_estimate(&estimate, network, conf_target))
-            {
-                Ok(estimate) => fee_rate = fee_rate.max(estimate),
-                Err(e) => {
-                    caller.reply(Err(e));
-                    return;
-                }
+        // We ask both estimators and use the higher rate, because the default
+        // returns the lower of the two.
+        let result = async {
+            let block_estimate = Self::estimate_smart_fee(
+                &bitcoind_rpc,
+                &mut caller,
+                conf_target,
+                BLOCK_POLICY_ESTIMATOR,
+            )
+            .await?;
+            let block_rate = fee_rate_from_estimate(&block_estimate, network, conf_target)?;
+            let mempool_estimate = Self::estimate_smart_fee(
+                &bitcoind_rpc,
+                &mut caller,
+                conf_target,
+                MEMPOOL_POLICY_ESTIMATOR,
+            )
+            .await?;
+            // The mempool estimator has no estimate until it has tracked 6
+            // recent blocks. Until then, use block policy alone.
+            if mempool_estimate.fee_rate.is_none() {
+                warn!(
+                    errors = ?mempool_estimate.errors,
+                    "No mempool fee estimate; using block policy alone"
+                );
+                return Ok(block_rate);
             }
+            let mempool_rate = fee_rate_from_estimate(&mempool_estimate, network, conf_target)?;
+            anyhow::Ok(block_rate.max(mempool_rate))
         }
-        metrics
-            .btc_fee_rate_sat_per_kvb
-            .set((fee_rate.to_sat_per_kwu() * 4) as i64);
-        caller.reply(Ok(fee_rate));
+        .await
+        .inspect(|fee_rate| {
+            metrics
+                .btc_fee_rate_sat_per_kvb
+                .set((fee_rate.to_sat_per_kwu() * 4) as i64);
+        });
+        caller.reply(result);
+    }
+
+    /// One `estimatesmartfee` call with the given `fee_rate_estimator`.
+    /// ECONOMICAL tracks spot fees more closely than the default CONSERVATIVE,
+    /// which blends in a long-horizon max.
+    async fn estimate_smart_fee(
+        bitcoind_rpc: &Arc<corepc_client::client_sync::v29::Client>,
+        caller: &mut Caller<FeeRate>,
+        conf_target: u16,
+        estimator: &'static str,
+    ) -> Result<corepc_client::types::v29::EstimateSmartFee> {
+        caller
+            .rpc(bitcoind_rpc, move |rpc| {
+                rpc.call::<corepc_client::types::v29::EstimateSmartFee>(
+                    "estimatesmartfee",
+                    &[
+                        serde_json::json!(conf_target as u32),
+                        serde_json::json!("ECONOMICAL"),
+                        serde_json::json!({ "fee_rate_estimator": estimator }),
+                    ],
+                )
+            })
+            .await
+            .ok_or_else(|| {
+                anyhow::anyhow!("Fee estimate expired before its bitcoind RPC could start")
+            })?
+            .map_err(anyhow::Error::from)
     }
 
     async fn test_mempool_accept(

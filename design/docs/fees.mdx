@@ -114,7 +114,10 @@ estimators separately and uses the higher rate:
   mempool. After a long gap between blocks, it sees the backlog before
   block history does.
 
-If either estimator has no estimate, for example while it warms up after a
+The mempool estimator has no estimate until it has tracked six recent
+blocks, for example for about an hour after Bitcoin Core first starts or
+misses blocks. Until then Hashi uses the block policy estimate alone. If
+block policy has no estimate, for example while it warms up after a
 restart, the leader doesn't build withdrawal transactions and validators
 don't sign them. Only regtest, which has no fee market, falls back to
 `1 sat/vB`.
