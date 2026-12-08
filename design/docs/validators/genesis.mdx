@@ -132,3 +132,16 @@ validator 0x... has no readable on-chain registration, and a node only registers
 ```
 
 If you then register and leave that node running, its keys are not onchain yet, so it can miss the next committee formation and take its seat an epoch (about a day) late. Restart it right after registering.
+
+## How long signature collection retries before `end_reconfig`
+
+Collecting BLS signatures over the DKG result has no separate fixed timeout. If a collection round falls short of the required committee weight, the node logs a retry warning and tries again. It stops only when the reconfiguration is no longer pending or its Sui epoch window closes. Submitting `end_reconfig` follows the same rule. Watch for these log lines:
+
+- `Signature collection for epoch <N> failed: ..., retrying...` while signatures are still arriving.
+- `epoch <N> no longer pending or past its Sui epoch window` when the node gives up on that epoch.
+
+## What happens if your node goes offline before launch
+
+After your node writes its next-epoch keys, they stay onchain in the committee members registry. A validator counts as fully registered once its next-epoch encryption key is set there, so a crash or shutdown before the launch does not undo registration. Your validator still counts toward the genesis committee.
+
+Your node must be running again when the launch lands. Running nodes submit `start_reconfig` and run DKG and `end_reconfig` automatically after `finish_publish`, so an offline node misses DKG. Restart it as soon as possible. A node that boots already registered publishes its next-epoch keys and proceeds to genesis. If it booted before the launch and never restarted, it checks `bitcoin_chain_id` again when it joins the reconfiguration.
