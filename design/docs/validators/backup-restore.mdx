@@ -181,3 +181,7 @@ or disk loss without suspected compromise**, not to compromise recovery.
    ```bash
    sudo rm -rf /var/lib/hashi/restore/hashi-backup-<timestamp>
    ```
+
+## Manual backup while the node is running
+
+`hashi backup save` opens the database at the `db` path in your config before it writes anything. While a running node holds that database, the open fails and the command exits with an error containing `locked by a running hashi node` and `Stop the node before running backup save.` The command writes no archive in this case. Stop the node, run the save, and start the node again. The command also exits with an error when the `db` path does not exist, so a mistyped path never produces an empty backup.
