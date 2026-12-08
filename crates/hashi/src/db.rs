@@ -264,7 +264,7 @@ impl Database {
     /// fjall only reports poisoning by refusing a write; `persist` checks the
     /// flag before touching the journal, so this is free once poisoned.
     pub fn is_poisoned(&self) -> bool {
-        matches!(self.refuse_if_poisoned(), Err(fjall::Error::Poisoned))
+        self.refuse_if_poisoned().is_err()
     }
 
     fn refuse_if_poisoned(&self) -> Result<()> {
@@ -1786,18 +1786,7 @@ pub(crate) mod tests {
 
     /// Removing the tables directory makes the next flush fail, which poisons
     /// the database from the worker thread.
-    #[test]
-    fn test_is_poisoned_after_a_failed_flush() {
-        let tmpdir = tempfile::Builder::new().tempdir().unwrap();
-        let db = std::mem::ManuallyDrop::new(Database::open(tmpdir.path()).unwrap());
-        assert!(!db.is_poisoned());
-
-        let (round_state, _, _) = avid_round_fixture();
-        let dealer = Address::new([1u8; 32]);
-        for batch_index in 0..16 {
-            db.store_avid_round_state(1, batch_index, &dealer, &round_state)
-                .unwrap();
-        }
+    fn poison_with_a_failed_flush(db: &Database) {
         std::fs::remove_dir_all(db.avid_round_states.path().join("tables")).unwrap();
         // `rotate_memtable_and_wait` would spin forever: a failed flush never
         // clears the sealed memtable it waits on.
@@ -1812,6 +1801,21 @@ pub(crate) mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn test_is_poisoned_after_a_failed_flush() {
+        let tmpdir = tempfile::Builder::new().tempdir().unwrap();
+        let db = Database::open(tmpdir.path()).unwrap();
+        assert!(!db.is_poisoned());
+
+        let (round_state, _, _) = avid_round_fixture();
+        let dealer = Address::new([1u8; 32]);
+        for batch_index in 0..16 {
+            db.store_avid_round_state(1, batch_index, &dealer, &round_state)
+                .unwrap();
+        }
+        poison_with_a_failed_flush(&db);
         assert!(matches!(
             db.store_avid_round_state(1, 99, &dealer, &round_state),
             Err(fjall::Error::Poisoned)
@@ -1821,25 +1825,34 @@ pub(crate) mod tests {
     #[test]
     fn test_unchanged_avid_row_is_refused_once_poisoned() {
         let tmpdir = tempfile::Builder::new().tempdir().unwrap();
-        let db = std::mem::ManuallyDrop::new(Database::open(tmpdir.path()).unwrap());
+        let db = Database::open(tmpdir.path()).unwrap();
         let (round_state, _, _) = avid_round_fixture();
         let dealer = Address::new([1u8; 32]);
         db.store_avid_round_state(1, 0, &dealer, &round_state)
             .unwrap();
-
-        std::fs::remove_dir_all(db.avid_round_states.path().join("tables")).unwrap();
-        assert!(db.avid_round_states.rotate_memtable().unwrap());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !db.is_poisoned() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the failed flush never poisoned the database"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        poison_with_a_failed_flush(&db);
 
         let refused = db.store_avid_round_state(1, 0, &dealer, &round_state);
         assert!(matches!(refused, Err(fjall::Error::Poisoned)));
+    }
+
+    #[test]
+    fn test_poisoned_database_closes() {
+        let tmpdir = tempfile::Builder::new().tempdir().unwrap();
+        let db = Database::open(tmpdir.path()).unwrap();
+        let (round_state, _, _) = avid_round_fixture();
+        let dealer = Address::new([1u8; 32]);
+        db.store_avid_round_state(1, 0, &dealer, &round_state)
+            .unwrap();
+        poison_with_a_failed_flush(&db);
+
+        let (closed, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(db);
+            let _ = closed.send(());
+        });
+        wait.recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the poisoned database never closed");
     }
 
     #[test]
