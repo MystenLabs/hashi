@@ -104,3 +104,11 @@ transaction. The request's status becomes cancelled, and
 `client.hashi.view.withdrawalStatus` reports it as `cancelled`. You can
 confirm the refund with the balance command or the balance reader described in
 [Deposit BTC](deposit.mdx#step-3-check-your-hbtc-balance).
+
+## Why did my cancellation fail?
+
+When a cancellation fails, the Sui transaction aborts in the `hashi::withdraw` Move module. The abort error names the condition that failed:
+
+- `ECooldownNotElapsed`: `Cancellation cooldown has not elapsed`. Wait until `withdrawal_cancellation_cooldown_ms` has passed since you submitted the request, then retry.
+- `EUnauthorizedCancellation`: `Only the original requester can cancel`. Sign with the Sui address that submitted the request.
+- `ECannotCancelProcessingWithdrawal`: `Cannot cancel a withdrawal that is already being processed`. The committee has already committed the request, so you cannot cancel it.
