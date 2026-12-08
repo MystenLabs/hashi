@@ -305,3 +305,13 @@ Nodes normally submit these transactions themselves; `abort-reconfig` and
 | `hashi launch` | Sends `hashi::finish_publish` at genesis, finalizing the deploy configuration and handing the package `UpgradeCap` into onchain custody, which opens the launch switch | None |
 | `hashi committee abort-reconfig` | Submits the abort for the pending reconfiguration | Nothing is pending, or the pending epoch is still Sui's current epoch |
 | `hashi committee start-reconfig` | Submits the replacement `start_reconfig` | Governance holds reconfiguration (`reconfig_hold` is set), a reconfiguration is already pending, a committee already exists for Sui's current epoch, Hashi is already on Sui's current epoch, or the fullnode's Sui epoch is behind Hashi's |
+
+## Who can call `abort_reconfig`?
+
+Any funded signer can send `abort_reconfig`, with no vote and no signer check. Running nodes also submit it themselves at the Sui epoch boundary. The chain gates it only on onchain facts:
+
+- A reconfiguration must be pending, or the call aborts with `ENotReconfiguring`.
+- The `epoch` argument must name the pending epoch, or the call aborts with `EWrongReconfigEpoch`. A stale transaction cannot tear down a different reconfiguration.
+- The pending epoch must differ from Sui's current epoch, or the call aborts with `EPendingEpochStillCurrent`.
+
+`end_reconfig` requires the opposite condition. Nobody can abort a reconfiguration that is still inside its Sui epoch window, and an abort never races a completion. An abort leaves the current epoch, committee, and MPC public key untouched. Hashi does not use a governance proposal here, because a stalled reconfiguration puts the committees that would vote in doubt.
