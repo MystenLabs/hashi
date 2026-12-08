@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Source branch, tag, or commit (defaults to latest main, separate from the workflow ref). Mainnet takes the testnet-X.Y tag to promote
+        description: Source branch, tag, or commit (defaults to latest main, separate from the workflow ref). Testnet takes the X.Y release from crates/hashi/Cargo.toml. Mainnet takes the testnet-X.Y tag to promote
         type: string
         required: false
         default: main
@@ -16,11 +16,6 @@ on:
           - devnet
           - testnet
           - mainnet
-      bump_contract_version:
-        description: Bump X and reset Y after a Move contract upgrade (testnet only; does not deploy contracts)
-        type: boolean
-        required: false
-        default: false
 
 concurrency:
   group: hashi-release-${{ inputs.network }}
@@ -68,14 +63,12 @@ jobs:
         env:
           NETWORK: ${{ inputs.network }}
           SOURCE_REF: ${{ inputs.ref || 'main' }}
-          BUMP_CONTRACT_VERSION: ${{ inputs.bump_contract_version }}
         run: |
           set -euo pipefail
           RESERVATION=$(bash "$GITHUB_WORKSPACE/scripts/release/reserve.sh" \
             --network "$NETWORK" \
             --ref "$SOURCE_REF" \
-            --run-id "$GITHUB_RUN_ID" \
-            --bump-contract-version "$BUMP_CONTRACT_VERSION")
+            --run-id "$GITHUB_RUN_ID")
           jq -r '"sha=\(.sha)", "release_tag=\(.release_tag)"' \
             <<< "$RESERVATION" >> "$GITHUB_OUTPUT"
 

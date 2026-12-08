@@ -2472,9 +2472,13 @@ pub fn force_run_as_leader_metric(
 /// Create a metric that measures the uptime from when this metric was constructed.
 /// The metric is labeled with:
 /// - 'version': binary version, generally be of the format: 'semver-gitrevision'
-/// - 'chain_identifier': the identifier of the network which this process is part of
+/// - 'release': the `X.Y` release, from the crate version
+/// - 'commit': the git revision the binary was built from
+/// - 'network': `mainnet`, `testnet`, or `other`, derived from `sui_chain_id`
+/// - the chain ids and Hashi ids this process runs against
 pub fn uptime_metric(
     version: &'static str,
+    commit: &'static str,
     sui_chain_id: &str,
     bitcoin_chain_id: &str,
     package_id: &str,
@@ -2482,6 +2486,9 @@ pub fn uptime_metric(
 ) -> Box<dyn prometheus::core::Collector> {
     let opts = prometheus::opts!("uptime", "uptime of the node service in seconds")
         .variable_label("version")
+        .variable_label("release")
+        .variable_label("commit")
+        .variable_label("network")
         .variable_label("sui_chain_id")
         .variable_label("bitcoin_chain_id")
         .variable_label("package_id")
@@ -2495,6 +2502,9 @@ pub fn uptime_metric(
         uptime,
         &[
             version,
+            crate::constants::RELEASE,
+            commit,
+            crate::constants::sui_network_name(sui_chain_id),
             sui_chain_id,
             bitcoin_chain_id,
             package_id,

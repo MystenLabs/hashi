@@ -49,7 +49,9 @@ clone() {
 
 commit() {
   printf '%s\n' "$1" >"$work/source.txt"
-  git_at "$work" add source.txt
+  mkdir -p "$work/crates/hashi"
+  printf '[package]\nname = "hashi"\nversion = "%s"\n' "$2" >"$work/crates/hashi/Cargo.toml"
+  git_at "$work" add source.txt crates/hashi/Cargo.toml
   git_at "$work" commit -m "$1" >>"$log"
   git_at "$work" push origin main >>"$log"
   git_at "$work" rev-parse HEAD
@@ -62,17 +64,27 @@ setup() {
   mkdir "$scenario"
   git_at "$scenario" init --bare --initial-branch=main "$origin" >>"$log"
   clone "$work"
-  initial_sha=$(commit initial)
-  # Historical SHA-named releases must not initialize the numeric counter.
+  initial_sha=$(commit initial 0.1.0)
+  # Historical SHA-named releases must not count as taken versions.
   git_at "$work" tag "testnet-$initial_sha"
   git_at "$work" push origin --tags >>"$log"
 }
 
 reserve() (
   cd -- "$1"
-  exec timeout --kill-after=2s 30s bash "$allocator" --network "${5:-testnet}" \
-    --ref "$3" --run-id "$2" --bump-contract-version "$4" 2>>"$log"
+  exec timeout --kill-after=2s 30s bash "$allocator" --network "${4:-testnet}" \
+    --ref "$3" --run-id "$2" 2>>"$log"
 )
+
+assert_rejected() {
+  local before
+  before=$(remote_refs)
+  if reserve "$@" >"$scenario/rejected.json"; then
+    printf 'Reservation accepted for <%s>\n' "$*" >&2
+    return 1
+  fi
+  assert_equal "$(remote_refs)" "$before"
+}
 
 assert_equal() {
   if [[ $1 != "$2" ]]; then
@@ -92,32 +104,38 @@ remote_refs() {
   git_at "$work" ls-remote origin
 }
 
-setup numeric
-assert_reservation "$(reserve "$work" initial '' false)" testnet-0.1 "$initial_sha"
-# Carry 0.9 to 0.10, then choose 0.10 over 0.9 rather than sorting lexically.
-# Lightweight numbered tags count for the initial boundary too.
-git_at "$work" tag testnet-0.9
-git_at "$work" push origin refs/tags/testnet-0.9 >>"$log"
-assert_reservation "$(reserve "$work" decimal-carry main false)" testnet-0.10 "$initial_sha"
-assert_reservation "$(reserve "$work" after-numeric-boundary main false)" testnet-0.11 "$initial_sha"
-assert_reservation "$(reserve "$work" contract-bump main true)" testnet-1.0 "$initial_sha"
-assert_reservation "$(reserve "$work" after-bump main false)" testnet-1.1 "$initial_sha"
-printf 'ok 1 - historical tags, numeric ordering, and contract bump\n'
+setup versions
+assert_reservation "$(reserve "$work" initial '')" testnet-0.1 "$initial_sha"
+# A taken version is rejected, including a lightweight numbered tag.
+assert_rejected "$work" same-version main
+commit 'lightweight taken' 0.2.0 >/dev/null
+git_at "$work" tag testnet-0.2
+git_at "$work" push origin refs/tags/testnet-0.2 >>"$log"
+assert_rejected "$work" lightweight-version main
+for version in 0.3.1 0.3.0-dev 0.3; do
+  commit "invalid $version" "$version" >/dev/null
+  assert_rejected "$work" "invalid-$version" main
+done
+# Versions compare numerically: 0.10 is distinct from 0.1.
+decimal_sha=$(commit 'decimal' 0.10.0)
+assert_reservation "$(reserve "$work" decimal main)" testnet-0.10 "$decimal_sha"
+bump_sha=$(commit 'contract bump' 1.0.0)
+assert_reservation "$(reserve "$work" contract-bump main)" testnet-1.0 "$bump_sha"
+printf 'ok 1 - committed versions, taken versions, and invalid versions\n'
 
 setup resume
-assert_reservation "$(reserve "$work" original-run main false)" testnet-0.1 "$initial_sha"
-assert_reservation "$(reserve "$work" different-run "$initial_sha" false)" testnet-0.2 "$initial_sha"
-moved_sha=$(commit 'main moved')
-assert_reservation "$(reserve "$work" newer-run main false)" testnet-0.3 "$moved_sha"
+assert_reservation "$(reserve "$work" original-run main)" testnet-0.1 "$initial_sha"
+moved_sha=$(commit 'main moved' 0.2.0)
+assert_reservation "$(reserve "$work" newer-run main)" testnet-0.2 "$moved_sha"
 before=$(remote_refs)
 clone "$scenario/retry"
-assert_reservation "$(reserve "$scenario/retry" original-run main false)" testnet-0.1 "$initial_sha"
+assert_reservation "$(reserve "$scenario/retry" original-run main)" testnet-0.1 "$initial_sha"
 assert_equal "$(remote_refs)" "$before"
 printf 'ok 2 - distinct runs and fresh-clone retry after branch movement\n'
 
 setup conflict
-assert_reservation "$(reserve "$work" conflicted-run main false)" testnet-0.1 "$initial_sha"
-other_sha=$(commit 'different source')
+assert_reservation "$(reserve "$work" conflicted-run main)" testnet-0.1 "$initial_sha"
+other_sha=$(commit 'different source' 0.1.0)
 # Keep the real annotation, but change its target so source metadata conflicts.
 git_at "$work" fetch origin refs/tags/testnet-0.1 >>"$log"
 annotation=$(git_at "$work" cat-file tag FETCH_HEAD)
@@ -128,7 +146,7 @@ conflicting_object=$(
 git_at "$work" push --force origin "$conflicting_object:refs/tags/testnet-0.1" >>"$log"
 before=$(remote_refs)
 clone "$scenario/conflict-retry"
-if reserve "$scenario/conflict-retry" conflicted-run main false >"$scenario/rejected.json"; then
+if reserve "$scenario/conflict-retry" conflicted-run main >"$scenario/rejected.json"; then
   printf 'Conflicting source metadata was accepted\n' >&2
   exit 1
 fi
@@ -168,7 +186,7 @@ HOOK
 chmod +x "$hook"
 for index in 0 1; do
   (
-    if reserve "${checkouts[index]}" "race-$index" main false; then
+    if reserve "${checkouts[index]}" "race-$index" main; then
       exit 0
     else
       exit "$?"
@@ -198,38 +216,26 @@ assert_equal "$winners" 1
 assert_reservation "$(cat "$scenario/result-$winner.json")" testnet-0.1 "$initial_sha"
 first_tag=$(git_at "$origin" rev-parse refs/tags/testnet-0.1)
 loser=$((1 - winner))
-assert_reservation "$(reserve "${checkouts[loser]}" "race-$loser" main false)" testnet-0.2 "$initial_sha"
+assert_rejected "${checkouts[loser]}" "race-$loser" main
 assert_equal "$(git_at "$origin" rev-parse refs/tags/testnet-0.1)" "$first_tag"
-printf 'ok 4 - tagless remote, concurrent winner, and safe loser retry\n'
+printf 'ok 4 - tagless remote, concurrent winner, and rejected loser retry\n'
 
 setup mainnet
-assert_reservation "$(reserve "$work" testnet-run main false)" testnet-0.1 "$initial_sha"
-moved_sha=$(commit 'main moved')
+assert_reservation "$(reserve "$work" testnet-run main)" testnet-0.1 "$initial_sha"
+moved_sha=$(commit 'main moved' 0.2.0)
 # Promotion takes the testnet release's commit and version, not the moved main.
-assert_reservation "$(reserve "$work" mainnet-run testnet-0.1 false mainnet)" mainnet-0.1 "$initial_sha"
+assert_reservation "$(reserve "$work" mainnet-run testnet-0.1 mainnet)" mainnet-0.1 "$initial_sha"
 clone "$scenario/retry"
-assert_reservation "$(reserve "$scenario/retry" mainnet-run testnet-0.1 false mainnet)" mainnet-0.1 "$initial_sha"
-# Mainnet tags stay out of testnet numbering.
-assert_reservation "$(reserve "$work" second-testnet-run main false)" testnet-0.2 "$moved_sha"
+assert_reservation "$(reserve "$scenario/retry" mainnet-run testnet-0.1 mainnet)" mainnet-0.1 "$initial_sha"
+# Mainnet tags do not take testnet versions.
+assert_reservation "$(reserve "$work" second-testnet-run main)" testnet-0.2 "$moved_sha"
 # A lightweight tag was never reserved by a workflow run.
 git_at "$work" tag testnet-0.9
 git_at "$work" push origin refs/tags/testnet-0.9 >>"$log"
-before=$(remote_refs)
-rejected=(
-  'another-run testnet-0.1 false'
-  'branch-run main false'
-  "commit-run $moved_sha false"
-  'lightweight-run testnet-0.9 false'
-  'missing-run testnet-7.7 false'
-  'bump-run testnet-0.2 true'
-)
-for arguments in "${rejected[@]}"; do
-  read -r run ref bump <<<"$arguments"
-  if reserve "$work" "$run" "$ref" "$bump" mainnet >"$scenario/rejected.json"; then
-    printf 'Mainnet reservation accepted for <%s>\n' "$arguments" >&2
-    exit 1
-  fi
+for arguments in 'another-run testnet-0.1' 'branch-run main' "commit-run $moved_sha" \
+  'lightweight-run testnet-0.9' 'missing-run testnet-7.7'; do
+  read -r run ref <<<"$arguments"
+  assert_rejected "$work" "$run" "$ref" mainnet
 done
-assert_equal "$(remote_refs)" "$before"
-assert_reservation "$(reserve "$work" second-mainnet-run testnet-0.2 false mainnet)" mainnet-0.2 "$moved_sha"
+assert_reservation "$(reserve "$work" second-mainnet-run testnet-0.2 mainnet)" mainnet-0.2 "$moved_sha"
 printf 'ok 5 - mainnet promotion, retry, and rejected sources\n'

@@ -70,8 +70,25 @@ pub const PRESIG_DELTA_LABEL: &str = "presig";
 /// (stamped nonce certs, deferred archival, TOB pruning) ships as v1.
 pub const SUPPORTED_PACKAGE_VERSIONS: &[u64] = &[1];
 
+/// The `X.Y` release this binary belongs to. Release tags take it from the
+/// crate version, which must be `X.Y.0`.
+pub const RELEASE: &str = concat!(
+    env!("CARGO_PKG_VERSION_MAJOR"),
+    ".",
+    env!("CARGO_PKG_VERSION_MINOR")
+);
+
 pub fn is_production_sui_chain(chain_id: &str) -> bool {
     chain_id == SUI_MAINNET_CHAIN_ID || chain_id == SUI_TESTNET_CHAIN_ID
+}
+
+/// The Sui network name for `chain_id`: `mainnet`, `testnet`, or `other`
+pub fn sui_network_name(chain_id: &str) -> &'static str {
+    match chain_id {
+        SUI_MAINNET_CHAIN_ID => "mainnet",
+        SUI_TESTNET_CHAIN_ID => "testnet",
+        _ => "other",
+    }
 }
 
 /// Refuse a Sui chain / Bitcoin chain pairing the protocol never deploys:
