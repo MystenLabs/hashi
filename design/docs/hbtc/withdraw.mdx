@@ -184,3 +184,9 @@ Hashi does not replace a slow Bitcoin transaction with a higher-fee version.
 If your withdrawal sits in the mempool, you can speed it up yourself by
 spending your output with a higher-fee child transaction, which pays for the
 parent. See [Stuck transactions](../fees.mdx#stuck-transactions).
+
+## What happens if the miner fee exceeds your amount?
+
+Hashi does not compute a miner fee when you submit the request. `request_withdrawal` stores the full amount and checks only that it is at least `bitcoin_withdrawal_minimum`. A smaller amount aborts the Sui transaction with `EBelowMinimumWithdrawal`, so your request never enters the queue. The minimum covers the worst-case miner fee plus dust, so the fee never consumes an accepted request.
+
+Hashi deducts the fee later, when the committee commits your request to a Bitcoin transaction. If the per-request fee share would exceed the worst-case network fee budget, the leader does not build that batch. It retries until fees fall or more requests share them. Onchain, Move rejects a commitment if the per-user fee exceeds the budget (`EMinerFeeExceedsMax`) or if the output falls below dust (`EOutputBelowDust`).
