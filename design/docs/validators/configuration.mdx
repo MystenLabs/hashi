@@ -475,3 +475,7 @@ Point a liveness probe at `/health` on this port rather than on 443, once your n
 - The node registers the TLS public key onchain, so peers verify certificates against the onchain registry, with no certificate authority requirement.
 - The node auto-generates certificates from the `tls-private-key` at startup.
 - The node also presents this key's certificate to the guardian's node endpoint (`guardian_node_url`), which serves node calls only to current or pending committee members. It refuses a key that isn't registered onchain and picks up a key change within about 30 seconds.
+
+## Guardian endpoint resolution at startup
+
+At startup, the node reads the onchain `guardian_node_url` first and falls back to `guardian-endpoint`, which has no default. If neither is set, which is normal before launch, the node still starts so that you can register your keys. It logs a warning that the guardian endpoint is not available yet and runs without a guardian client. After the launch transaction (`finish_publish`) writes `guardian_node_url` onchain, the node configures the guardian client from that value on first use, without a restart. If an endpoint is set but the node cannot configure a guardian client for it, startup fails with `Failed to configure guardian client`.
