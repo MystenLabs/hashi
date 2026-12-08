@@ -123,3 +123,7 @@ prioritized before ordinary smallest-first candidates. The 4,320-block
 threshold estimates 30 days using Bitcoin's ten-minute block target; actual
 MPC-only recovery eligibility remains governed by the time-based CSV script
 above.
+
+## Where is the base Hashi MPC public key stored?
+
+Hashi stores the base MPC public key `H` onchain in the `CommitteeSet` as the BCS-encoded group element `bcs::to_bytes(&G)`. Hashi writes it atomically with the `end_reconfig` event, so the key is empty until the committee completes distributed key generation (DKG). To use it, read the bytes from onchain state and deserialize them with BCS to get the group element, then derive the child key `h` from it.
