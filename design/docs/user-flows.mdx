@@ -161,3 +161,9 @@ sequenceDiagram
 For step-by-step instructions with the CLI or the SDK, see
 [Withdraw BTC](hbtc/withdraw.mdx) and [Cancel a Withdrawal](hbtc/cancel.mdx).
 For a detailed breakdown of each phase, see [Withdraw](withdraw.mdx).
+
+## What happens to your hBTC during a withdrawal
+
+When you submit a withdrawal request, Hashi holds your `hBTC` in escrow against the target Bitcoin address. Hashi does not burn it at submission. The committee approves the request and then batches 1 or more requests into a withdrawal transaction. At that point, Hashi burns the escrowed `hBTC` and locks the Bitcoin inputs that the transaction spends.
+
+Until the committee commits your request into a withdrawal transaction, you can cancel it after the `withdrawal_cancellation_cooldown_ms` cooldown, and Hashi refunds your `hBTC`. Only the original requester can cancel. After the committee starts processing the withdrawal, you can no longer cancel it. See [Cancel a Withdrawal](hbtc/cancel.mdx).
