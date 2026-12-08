@@ -165,3 +165,7 @@ See [Committee](../committee.mdx) for what membership means and how Hashi derive
 | Your node refused one of its own stored MPC rows in the last hour | Warning | Its store is damaged or, when several nodes see this right after an upgrade, the new build refuses what an earlier one accepted. A rotation that needs the row can fail. Tell the operator channel with your version and the alert's `phase`. |
 | `hashi_mpc_nonce_local_skip_batches_total` rose in the last hour (see `monitoring/validator-alerts.example.yml`) | Warning | Your node skipped a dealer and threw the nonce batch away. This can delay signing. If the alert keeps firing, fix `HashiSuiMirrorStale` first if that is firing too, otherwise tell the operator channel. |
 | `up == 0` (Prometheus target down) | Critical | Node is down. Restart and check logs. |
+
+## Prometheus alert rules file
+
+A ready-to-use Prometheus rules file with the full alert expressions is at `monitoring/validator-alerts.example.yml` in the source repository. The `monitoring/validator-alerts.test.yml` file next to it holds `promtool` tests for the peer, pause, MPC work, MPC refusal, and nonce batch alerts.
