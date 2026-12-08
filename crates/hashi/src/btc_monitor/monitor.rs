@@ -1251,21 +1251,34 @@ impl Monitor {
             async move {
                 let bitcoind_rpc = Arc::new(bitcoind_rpc);
 
-                let version = BitcoindRpc::new(bitcoind_rpc.clone(), None)
+                let mempool_fee_estimates = match BitcoindRpc::new(bitcoind_rpc.clone(), None)
                     .call(|rpc| rpc.server_version())
-                    .await?;
-                metrics.bitcoind_version.set(version as i64);
-                let mempool_fee_estimates = version >= MIN_BITCOIN_CORE_VERSION;
-                if !mempool_fee_estimates {
-                    error!(
-                        "bitcoind runs Bitcoin Core {}, but Hashi needs {} or newer for mempool \
-                         fee estimates, so withdrawal fees use block history alone. An upcoming \
-                         Hashi release will refuse to start against it. Upgrade bitcoind, then \
-                         restart Hashi.",
-                        bitcoin_core_version_name(version),
-                        bitcoin_core_version_name(MIN_BITCOIN_CORE_VERSION),
-                    );
-                }
+                    .await
+                {
+                    Ok(version) => {
+                        metrics.bitcoind_version.set(version as i64);
+                        if version < MIN_BITCOIN_CORE_VERSION {
+                            error!(
+                                "bitcoind runs Bitcoin Core {}, but Hashi needs {} or newer for \
+                                 mempool fee estimates, so withdrawal fees use block history \
+                                 alone. An upcoming Hashi release will refuse to start against \
+                                 it. Upgrade bitcoind, then restart Hashi.",
+                                bitcoin_core_version_name(version),
+                                bitcoin_core_version_name(MIN_BITCOIN_CORE_VERSION),
+                            );
+                        }
+                        version >= MIN_BITCOIN_CORE_VERSION
+                    }
+                    Err(e) => {
+                        error!(
+                            "Could not read the bitcoind version with getnetworkinfo: {e}. \
+                             Withdrawal fees use Bitcoin Core's default estimate. Allow \
+                             getnetworkinfo in bitcoind's RPC permissions; an upcoming Hashi \
+                             release will refuse to start without it."
+                        );
+                        false
+                    }
+                };
 
                 let start_checkpoint =
                     Self::resolve_start_checkpoint(&bitcoind_rpc, &config).await?;
