@@ -270,3 +270,18 @@ hashi validator remove-inactive <address>    # Remove a member that holds no epo
 ```
 
 Keep a resigned node running until the next committee forms. No one can remove members that governance ignores.
+
+## Instant and epoch config
+
+Hashi keeps two governed config stores onchain:
+
+- **Instant config:** Values apply as soon as the proposal executes. Change them with `hashi proposal create update-config`. Keys include `paused`, `reconfig_hold`, `guardian_url`, and `guardian_node_url`.
+- **Epoch config:** Holds the MPC parameters and any epoch-scoped keys governance added. Change them with `hashi proposal create update-epoch-config`. Hashi copies the change onto the next committee formed after execution, and the active committee keeps its pinned copy.
+
+`hashi config on-chain` lists both stores. An update can only change a key that already exists in the targeted store, and it cannot change the key's value type. If the key lives in the other store, the CLI refuses the proposal and names the right command. To introduce a new key, use `add-config`, which targets the instant config unless you pass `--epoch`.
+
+## Proposal command options
+
+`hashi proposal view`, `hashi proposal remove-vote`, and `hashi proposal execute` take only the proposal object ID.
+
+`hashi proposal vote` also accepts `--execute` (short form `-e`). With it, the CLI also executes the proposal if your vote pushes it over quorum. When quorum isn't reached, the CLI skips the execute and prints an information message. `--execute` doesn't support upgrade proposals; use `hashi proposal execute-upgrade` for those.
