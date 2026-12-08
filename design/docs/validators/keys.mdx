@@ -179,3 +179,7 @@ backup-dir = "/var/lib/hashi/backups"
 ```
 
 The [Hashi Node Backups](../node-backup.mdx) guide covers key generation, and [Restoring a node](backup-restore.mdx#restoring-a-node) covers restoring a node. Store the private key / YubiKey securely and separately from the backup files. Keep a copy of the public certificate file as well: backups do not include it, and a config that points at a missing certificate file does not load.
+
+## Deprecated `--print-only` flag
+
+`--print-only` still works in current releases. The CLI accepts it as an alias of `--serialize-unsigned-transaction`, so both flags set the same option and print the same unsigned transaction. Because the alias is deprecated, use `--serialize-unsigned-transaction` in new scripts and update existing scripts that pass `--print-only`.
