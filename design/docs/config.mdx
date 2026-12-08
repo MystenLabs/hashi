@@ -362,3 +362,17 @@ value (which fixes the key's type for later updates), and the store: the epoch
 config when every node must agree on the value for the whole epoch, the
 instant config otherwise. A node reads an absent key as its built-in default,
 so you can add the key before or after the node release that consumes it.
+
+## When an MPC proposal breaks the invariant
+
+A single-key `UpdateEpochConfig` proposal that would leave `mpc_weight_reduction_allowed_delta` at or above `mpc_max_faulty_in_basis_points` still passes creation and can collect votes. Creation runs only the per-entry checks: the key exists, the value type matches, and the value is in range. The cross-key rule runs at execution only, on the store the proposal leaves behind. At that point, execution aborts with `EInconsistentMpcConfig` (`mpc_weight_reduction_allowed_delta must stay below mpc_max_faulty_in_basis_points`). To avoid this abort, put both keys in the same proposal. Entry order does not matter.
+
+## Where the config proposal threshold lives
+
+The two-thirds approval threshold for `UpdateEpochConfig` and `AddConfig` is not a key in either config store. Each proposal module defines it as a constant in basis points of committee weight, and passes it to `proposal::create` when you create a proposal:
+
+```move
+const THRESHOLD_BPS: u64 = 6667;
+```
+
+You cannot read or change this threshold through the config stores. The emergency pause and unpause thresholds work differently. They are config keys (`governance_emergency_pause_threshold_bps` and `governance_emergency_unpause_threshold_bps`).
