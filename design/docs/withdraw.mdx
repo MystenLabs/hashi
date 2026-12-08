@@ -342,3 +342,12 @@ If a transaction gets stuck, CPFP handles fee bumping. Either the
 withdrawal recipient spends their output with a high-fee child, or a later
 withdrawal batch spends the stuck transaction's change UTXO and pays its fee
 shortfall (see [Fees: stuck transactions](fees.mdx#stuck-transactions)).
+
+## What happens if a request never reaches quorum
+
+A withdrawal request does not expire. A request that never collects a quorum of approvals stays in the queue, and its `hBTC` stays held with the request until one of these happens:
+
+- The committee approves it and the leader commits it.
+- You cancel it.
+
+To recover the `hBTC`, call `hashi::withdraw::cancel_withdrawal` after the cancellation cooldown elapses. The contract destroys the request and returns the full balance.
