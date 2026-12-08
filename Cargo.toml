@@ -133,7 +133,9 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev]
+debug = "limited"
 codegen-units = 512
 
 [profile.test]
+debug = "limited"
 codegen-units = 512
