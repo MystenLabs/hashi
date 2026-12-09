@@ -51,6 +51,15 @@ on Sui and represents that BTC onchain as `hBTC`. This documentation is the
 canonical description of Hashi's design, how it operates, and how to
 use, integrate, and run it.
 
+:::info
+
+`hBTC` is the only coin Hashi creates. There is no HASHI governance, utility,
+or airdrop token. Committee members govern the protocol by voting onchain with
+their validator stake weight. Treat any HASHI token offering, presale, or
+airdrop as an imitation.
+
+:::
+
 ## What is Hashi?
 
 Hashi is a protocol that lets you move BTC onto Sui and back without handing
@@ -61,7 +70,9 @@ holds the signing key, and the key moves to each new committee as the Sui
 validator set changes.
 
 A second, independent signer called the Guardian co-signs every withdrawal
-from inside a cloud enclave. Every deposit address requires both the committee
+from inside a cloud enclave. A cloud enclave is a cloud-hosted trusted
+execution environment that isolates the code running inside it from the rest
+of the machine. Every deposit address requires both the committee
 and the Guardian to spend it, so a compromised committee cannot move funds on
 its own. See [Guardian](guardian.mdx) and
 [Bitcoin Address Scheme](address-scheme.mdx) for the details.
@@ -82,21 +93,22 @@ Deposits are free and withdrawals pay only the Bitcoin miner fee. There is no
 protocol fee. See [User Flows](user-flows.mdx) for the end-to-end picture and
 [Fees](fees.mdx) for the numbers.
 
+The `hashi` CLI has a command for each flow, plus one to check a balance:
+
+- **`hashi deposit`:** Generates the Taproot deposit address for a Sui
+  address, then submits and tracks deposit requests on Sui for the BTC you
+  sent to it. You send the BTC itself from your own Bitcoin wallet.
+- **`hashi withdraw`:** Submits, cancels, and tracks withdrawal requests on
+  Sui.
+- **`hashi balance`:** Reports the `hBTC` balance of a Sui address in
+  satoshis and BTC.
+
 ## What is hBTC?
 
 `hBTC` is a fungible `Coin<BTC>` on Sui that Hashi mints on deposit and burns
 on withdrawal. Each `hBTC` corresponds to BTC that the committee and Guardian
 hold in the Hashi pool. Because `hBTC` is a standard Sui coin, you can use it
 in any Sui app, for example as collateral in a lending protocol.
-
-:::info
-
-`hBTC` is the only coin Hashi creates. There is no HASHI governance, utility,
-or airdrop token. Committee members govern the protocol by voting onchain with
-their validator stake weight. Treat any HASHI token offering, presale, or
-airdrop as an imitation.
-
-:::
 
 ## Where do I start?
 

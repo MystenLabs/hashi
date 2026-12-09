@@ -32,8 +32,26 @@ questions:
   - How do I run the hashi server?
   - How do I create a Hashi governance proposal with the CLI?
 answer: >-
-  The hashi CLI has the first-level subcommands server, register, committee, config, proposal, backup, deposit, withdraw, balance, publish, and validator. Global options such as --config belong after the first-level subcommand, not after hashi itself.
+  The hashi CLI has the first-level subcommands server, register, committee, config, proposal, backup, deposit, withdraw, balance, publish, launch, validator, and supported-versions. Global options such as --config belong after the first-level subcommand, not after hashi itself.
 ---
+
+The `hashi` CLI has 13 first-level subcommands:
+
+- `server`
+- `register`
+- `committee`
+- `config`
+- `proposal`
+- `backup`
+- `deposit`
+- `withdraw`
+- `balance`
+- `publish`
+- `launch`
+- `validator`
+- `supported-versions`
+
+`server`, `register`, `publish`, `launch`, and `supported-versions` take their own options instead of the [global options](#global-options).
 
 ## Global options
 
@@ -159,6 +177,8 @@ hashi proposal execute <proposal-id>
 hashi proposal execute-upgrade <proposal-id> --package-path <path>   # upgrade proposals only
 ```
 
+`view`, `remove-vote`, and `execute` take only the proposal object ID. `vote --execute` (short form `-e`) also executes the proposal if your vote pushes it over quorum. When quorum isn't reached, the CLI skips the execute and prints an info message. `--execute` doesn't support upgrade proposals; use `execute-upgrade` for those.
+
 Create proposals:
 
 ```bash
@@ -175,11 +195,25 @@ hashi proposal create ignore-member --validator <address> [--unignore] [-m key=v
 
 Config values are type-prefixed: `u64:30000`, `bool:true`, `string:https://guardian.example`.
 
-Nodes use the guardian for guardian information, limiter bootstrap, and withdrawal signing ([Outbound](../validators/configuration.mdx#outbound)). Nodes call the guardian at the `guardian_node_url` instant config key; `guardian_url` is its public endpoint (`/info`, the key-provisioner relay). Changing either is an `update-config` proposal:
+Hashi keeps 2 governed config stores onchain, and `hashi config on-chain` lists both:
+
+- **Instant config:** Values apply as soon as the proposal executes. Change them with `update-config`. Keys include `paused`, `reconfig_hold`, `guardian_url`, and `guardian_node_url`.
+- **Epoch config:** Holds the MPC parameters and any epoch-scoped keys governance added. Change them with `update-epoch-config`. Hashi copies the change onto the next committee formed after execution, and the active committee keeps its pinned copy.
+
+An update can only change a key that already exists in the targeted store, and it cannot change the key's value type. If the key lives in the other store, the CLI refuses the proposal and names the right command. To introduce a new key, use `add-config`, which targets the instant config unless you pass `--epoch`.
+
+Nodes use the guardian for guardian information, limiter bootstrap, and withdrawal signing ([Outbound](../validators/configuration.mdx#outbound)). Two instant config keys hold guardian URLs:
+
+- `guardian_node_url`: the endpoint that nodes call
+- `guardian_url`: the guardian's public endpoint (`/info`, the key-provisioner relay)
+
+Changing either is an `update-config` proposal:
 
 ```bash
 hashi proposal create update-config guardian_node_url string:<url> [-m key=value]
 ```
+
+Replace `<url>` with the full URL and keep the `string:` prefix, for example `string:https://guardian.example`.
 
 Executing the proposal changes the onchain value, but a running node keeps the guardian client it already resolved and goes on dialing the old endpoint. Restart each node after a `guardian_node_url` change for the new endpoint to take effect; nodes don't dial `guardian_url`.
 
