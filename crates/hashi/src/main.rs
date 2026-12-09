@@ -219,6 +219,7 @@ async fn run_server(config_path: std::path::PathBuf) -> anyhow::Result<()> {
     prometheus::default_registry()
         .register(hashi::metrics::uptime_metric(
             VERSION,
+            GIT_REVISION,
             config.sui_chain_id(),
             config.bitcoin_chain_id(),
             &hashi_ids.package_id.to_string(),
