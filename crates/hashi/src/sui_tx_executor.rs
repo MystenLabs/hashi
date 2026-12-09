@@ -29,7 +29,7 @@
 //! let response = executor.execute(builder).await?;
 //! ```
 
-mod draft_check;
+pub mod draft_check;
 
 pub use draft_check::Refusal;
 pub use draft_check::SimulatedExecutionFailure;
@@ -744,7 +744,7 @@ impl SuiTxExecutor {
         Ok(chain_id)
     }
 
-    async fn hashi_initial_shared_version(&mut self) -> anyhow::Result<u64> {
+    pub async fn hashi_initial_shared_version(&mut self) -> anyhow::Result<u64> {
         if let Some(version) = self.hashi_initial_shared_version {
             return Ok(version);
         }
@@ -892,21 +892,11 @@ impl SuiTxExecutor {
     // Domain-specific execution methods
     // ========================================================================
 
-    /// Execute the first phase of deposit confirmation: record the
-    /// committee certificate against the deposit request via
-    /// `deposit::approve_deposit`. The deposit is not yet final — it
-    /// must still pass `confirm_deposit` after the configured time-delay
-    /// window has elapsed. Returns the checkpoint containing the transaction.
-    #[tracing::instrument(
-        level = "info",
-        skip_all,
-        fields(deposit_id = %deposit_request.id),
-    )]
-    pub async fn execute_approve_deposit(
+    pub async fn build_approve_deposit(
         &mut self,
         deposit_request: &DepositRequest,
         signed_message: SignedMessage<DepositConfirmationMessage>,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<TransactionBuilder> {
         let mut builder = TransactionBuilder::new();
         let package_id = self.active_call_package_id();
 
@@ -928,6 +918,22 @@ impl SuiTxExecutor {
             vec![hashi_arg, request_id_arg, cert_arg, clock_arg],
         );
 
+        Ok(builder)
+    }
+
+    #[tracing::instrument(
+        level = "info",
+        skip_all,
+        fields(deposit_id = %deposit_request.id),
+    )]
+    pub async fn execute_approve_deposit(
+        &mut self,
+        deposit_request: &DepositRequest,
+        signed_message: SignedMessage<DepositConfirmationMessage>,
+    ) -> anyhow::Result<u64> {
+        let builder = self
+            .build_approve_deposit(deposit_request, signed_message)
+            .await?;
         let response = self.execute(builder).await?;
         if !response.transaction().effects().status().success() {
             anyhow::bail!(
@@ -941,18 +947,10 @@ impl SuiTxExecutor {
             .ok_or_else(|| anyhow::anyhow!("approve_deposit response missing checkpoint"))
     }
 
-    /// Execute the second phase of deposit confirmation: finalize a
-    /// previously-approved deposit via `deposit::confirm_deposit`. The
-    /// on-chain function re-verifies the stored committee certificate
-    /// against the current committee and asserts that the configured
-    /// time-delay since approval has elapsed. Returns the checkpoint containing
-    /// the transaction.
-    #[tracing::instrument(
-        level = "info",
-        skip_all,
-        fields(deposit_id = %request_id),
-    )]
-    pub async fn execute_confirm_deposit(&mut self, request_id: Address) -> anyhow::Result<u64> {
+    pub async fn build_confirm_deposit(
+        &mut self,
+        request_id: Address,
+    ) -> anyhow::Result<TransactionBuilder> {
         let mut builder = TransactionBuilder::new();
 
         let hashi_arg = builder.object(self.hashi_input().await?);
@@ -968,6 +966,22 @@ impl SuiTxExecutor {
             vec![hashi_arg, request_id_arg, clock_arg],
         );
 
+        Ok(builder)
+    }
+
+    /// Execute the second phase of deposit confirmation: finalize a
+    /// previously-approved deposit via `deposit::confirm_deposit`. The
+    /// on-chain function re-verifies the stored committee certificate
+    /// against the current committee and asserts that the configured
+    /// time-delay since approval has elapsed. Returns the checkpoint containing
+    /// the transaction.
+    #[tracing::instrument(
+        level = "info",
+        skip_all,
+        fields(deposit_id = %request_id),
+    )]
+    pub async fn execute_confirm_deposit(&mut self, request_id: Address) -> anyhow::Result<u64> {
+        let builder = self.build_confirm_deposit(request_id).await?;
         let response = self.execute(builder).await?;
         if !response.transaction().effects().status().success() {
             anyhow::bail!(
@@ -981,19 +995,10 @@ impl SuiTxExecutor {
             .ok_or_else(|| anyhow::anyhow!("confirm_deposit response missing checkpoint"))
     }
 
-    /// Execute a batch deletion of expired deposit requests.
-    ///
-    /// This builds and executes a PTB that calls `deposit::delete_expired_deposit`
-    /// for each expired request in the batch.
-    #[tracing::instrument(
-        level = "info",
-        skip_all,
-        fields(expired_count = expired_requests.len()),
-    )]
-    pub async fn execute_delete_expired_deposit_requests(
+    pub async fn build_delete_expired_deposit_requests(
         &mut self,
         expired_requests: &[DepositRequest],
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<TransactionBuilder> {
         // Build a PTB that calls delete_expired_deposit for each expired request
         let mut builder = TransactionBuilder::new();
         let package_id = self.active_call_package_id();
@@ -1015,11 +1020,47 @@ impl SuiTxExecutor {
             );
         }
 
+        Ok(builder)
+    }
+
+    #[tracing::instrument(
+        level = "info",
+        skip_all,
+        fields(expired_count = expired_requests.len()),
+    )]
+    pub async fn execute_delete_expired_deposit_requests(
+        &mut self,
+        expired_requests: &[DepositRequest],
+    ) -> anyhow::Result<()> {
+        let builder = self
+            .build_delete_expired_deposit_requests(expired_requests)
+            .await?;
         let response = self.execute(builder).await?;
         if !response.transaction().effects().status().success() {
             anyhow::bail!("Transaction failed to delete expired deposit requests");
         }
         Ok(())
+    }
+
+    pub async fn build_create_deposit_request(
+        &mut self,
+        txid: Address,
+        vout: u32,
+        amount_sats: u64,
+        derivation_path: Option<Address>,
+    ) -> anyhow::Result<TransactionBuilder> {
+        let hashi_initial_shared_version = self.hashi_initial_shared_version().await?;
+        let builder = crate::sui_tx_executor::build_create_deposit_request(
+            self.hashi_ids,
+            hashi_initial_shared_version,
+            self.active_call_package_id(),
+            txid,
+            vout,
+            amount_sats,
+            derivation_path,
+        );
+
+        Ok(builder)
     }
 
     /// Execute a deposit request transaction.
@@ -1045,17 +1086,9 @@ impl SuiTxExecutor {
         amount_sats: u64,
         derivation_path: Option<Address>,
     ) -> anyhow::Result<Address> {
-        let hashi_initial_shared_version = self.hashi_initial_shared_version().await?;
-        let builder = build_create_deposit_request(
-            self.hashi_ids,
-            hashi_initial_shared_version,
-            self.active_call_package_id(),
-            txid,
-            vout,
-            amount_sats,
-            derivation_path,
-        );
-
+        let builder = self
+            .build_create_deposit_request(txid, vout, amount_sats, derivation_path)
+            .await?;
         let response = self.execute(builder).await?;
 
         if !response.transaction().effects().status().success() {
@@ -1068,25 +1101,12 @@ impl SuiTxExecutor {
         deposit_request_id_from_response(&response)
     }
 
-    /// Execute a batch deposit request transaction.
-    ///
-    /// Creates multiple deposit requests on-chain in a single PTB by repeating
-    /// the deposit sequence for each UTXO output:
-    /// 1. Creating a UTXO object (txid, vout, amount, derivation_path)
-    /// 2. Calling deposit(hashi, utxo, clock) which creates the DepositRequest on-chain
-    ///
-    /// Returns the deposit request IDs on success.
-    #[tracing::instrument(
-        level = "info",
-        skip_all,
-        fields(bitcoin_txid = %txid, utxo_count = utxos.len()),
-    )]
-    pub async fn execute_create_deposit_requests_batch(
+    pub async fn build_create_deposit_requests_batch(
         &mut self,
         txid: Address,
         utxos: &[(u32, u64)],
         derivation_path: Option<Address>,
-    ) -> anyhow::Result<Vec<Address>> {
+    ) -> anyhow::Result<TransactionBuilder> {
         anyhow::ensure!(!utxos.is_empty(), "No UTXOs to deposit");
 
         let mut builder = TransactionBuilder::new();
@@ -1132,6 +1152,23 @@ impl SuiTxExecutor {
             );
         }
 
+        Ok(builder)
+    }
+
+    #[tracing::instrument(
+        level = "info",
+        skip_all,
+        fields(bitcoin_txid = %txid, utxo_count = utxos.len()),
+    )]
+    pub async fn execute_create_deposit_requests_batch(
+        &mut self,
+        txid: Address,
+        utxos: &[(u32, u64)],
+        derivation_path: Option<Address>,
+    ) -> anyhow::Result<Vec<Address>> {
+        let builder = self
+            .build_create_deposit_requests_batch(txid, utxos, derivation_path)
+            .await?;
         let response = self.execute(builder).await?;
 
         if !response.transaction().effects().status().success() {
@@ -1162,24 +1199,11 @@ impl SuiTxExecutor {
         Ok(request_ids)
     }
 
-    /// Execute a batch deposit request transaction from multiple Bitcoin txids.
-    ///
-    /// Each entry is `(txid, vout, amount)`. All deposits share the same
-    /// optional `derivation_path`. This packs multiple deposits into a single
-    /// PTB, reducing round-trips compared to individual calls.
-    ///
-    /// Callers must ensure the batch size stays within the PTB command limit
-    /// (roughly 300 deposits per PTB due to the 1024-command cap).
-    #[tracing::instrument(
-        level = "info",
-        skip_all,
-        fields(deposit_count = deposits.len()),
-    )]
-    pub async fn execute_create_deposit_requests_multi(
+    pub async fn build_create_deposit_requests_multi(
         &mut self,
         deposits: &[(Address, u32, u64)],
         derivation_path: Option<Address>,
-    ) -> anyhow::Result<Vec<Address>> {
+    ) -> anyhow::Result<TransactionBuilder> {
         anyhow::ensure!(!deposits.is_empty(), "No deposits to create");
 
         let mut builder = TransactionBuilder::new();
@@ -1222,6 +1246,22 @@ impl SuiTxExecutor {
             );
         }
 
+        Ok(builder)
+    }
+
+    #[tracing::instrument(
+        level = "info",
+        skip_all,
+        fields(deposit_count = deposits.len()),
+    )]
+    pub async fn execute_create_deposit_requests_multi(
+        &mut self,
+        deposits: &[(Address, u32, u64)],
+        derivation_path: Option<Address>,
+    ) -> anyhow::Result<Vec<Address>> {
+        let builder = self
+            .build_create_deposit_requests_multi(deposits, derivation_path)
+            .await?;
         let response = self.execute(builder).await?;
 
         if !response.transaction().effects().status().success() {
@@ -1383,15 +1423,14 @@ impl SuiTxExecutor {
     /// [`Self::withdrawal_version_package`] instead, which refuses to fall
     /// back. Only the target varies by version; no call shapes its argument
     /// list by package version.
-    pub(crate) fn active_call_package_id(&self) -> Address {
+    pub fn active_call_package_id(&self) -> Address {
         self.onchain_state
             .as_ref()
             .and_then(OnchainState::active_package)
             .map_or(self.hashi_ids.package_id, |(id, _version)| id)
     }
 
-    #[tracing::instrument(level = "info", skip_all)]
-    pub async fn execute_start_reconfig(&mut self) -> anyhow::Result<()> {
+    pub async fn build_start_reconfig(&mut self) -> anyhow::Result<TransactionBuilder> {
         let mut builder = TransactionBuilder::new();
         let hashi_arg = builder.object(self.hashi_input().await?);
         let sui_system_arg = builder.object(system_state_input());
@@ -1403,6 +1442,12 @@ impl SuiTxExecutor {
             ),
             vec![hashi_arg, sui_system_arg],
         );
+        Ok(builder)
+    }
+
+    #[tracing::instrument(level = "info", skip_all)]
+    pub async fn execute_start_reconfig(&mut self) -> anyhow::Result<()> {
+        let builder = self.build_start_reconfig().await?;
         let response = self.execute(builder).await?;
         if !response.transaction().effects().status().success() {
             anyhow::bail!(
@@ -1413,13 +1458,7 @@ impl SuiTxExecutor {
         Ok(())
     }
 
-    /// Tear down a reconfiguration that has overrun its Sui epoch
-    /// (`reconfig::abort_reconfig`). Permissionless on chain; `epoch` names
-    /// the pending target so a stale submission cannot abort a newer one.
-    /// A failed status surfaces as `TransactionExecutionError` so the
-    /// caller can tell a lost abort race from a real failure.
-    #[tracing::instrument(level = "info", skip_all, fields(epoch))]
-    pub async fn execute_abort_reconfig(&mut self, epoch: u64) -> anyhow::Result<()> {
+    pub async fn build_abort_reconfig(&mut self, epoch: u64) -> anyhow::Result<TransactionBuilder> {
         let mut builder = TransactionBuilder::new();
         let hashi_arg = builder.object(self.hashi_input().await?);
         let epoch_arg = builder.pure(&epoch);
@@ -1431,6 +1470,12 @@ impl SuiTxExecutor {
             ),
             vec![hashi_arg, epoch_arg],
         );
+        Ok(builder)
+    }
+
+    #[tracing::instrument(level = "info", skip_all, fields(epoch))]
+    pub async fn execute_abort_reconfig(&mut self, epoch: u64) -> anyhow::Result<()> {
+        let builder = self.build_abort_reconfig(epoch).await?;
         let response = self.execute(builder).await?;
         let status = response.transaction().effects().status();
         if !status.success() {
@@ -1443,15 +1488,12 @@ impl SuiTxExecutor {
         Ok(())
     }
 
-    /// Submit the outgoing committee handoff and activate its successor in one
-    /// PTB, so the handoff certificate is never committed before activation.
-    #[tracing::instrument(level = "info", skip_all)]
-    pub async fn execute_end_reconfig(
+    pub async fn build_end_reconfig(
         &mut self,
         mpc_public_key: &[u8],
         mpc_cert: &CommitteeSignature,
         committee_handoff_cert: Option<&CommitteeSignature>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<TransactionBuilder> {
         let mut builder = TransactionBuilder::new();
         let package_id = self.active_call_package_id();
         let hashi_arg = builder.object(self.hashi_input().await?);
@@ -1475,6 +1517,19 @@ impl SuiTxExecutor {
             mpc_public_key_arg,
             mpc_cert_arg,
         );
+        Ok(builder)
+    }
+
+    #[tracing::instrument(level = "info", skip_all)]
+    pub async fn execute_end_reconfig(
+        &mut self,
+        mpc_public_key: &[u8],
+        mpc_cert: &CommitteeSignature,
+        committee_handoff_cert: Option<&CommitteeSignature>,
+    ) -> anyhow::Result<()> {
+        let builder = self
+            .build_end_reconfig(mpc_public_key, mpc_cert, committee_handoff_cert)
+            .await?;
         let response = self.execute(builder).await?;
         let status = response.transaction().effects().status();
         if !status.success() {
@@ -1485,6 +1540,25 @@ impl SuiTxExecutor {
             .into());
         }
         Ok(())
+    }
+
+    pub async fn build_reallocate_presigs(
+        &mut self,
+        withdrawal_id: &Address,
+    ) -> anyhow::Result<TransactionBuilder> {
+        let mut builder = TransactionBuilder::new();
+        let hashi_arg = builder.object(self.hashi_input().await?);
+        let withdrawal_id_arg = builder.pure(withdrawal_id);
+        let random_arg = builder.object(self.random_input().await?);
+        builder.move_call(
+            Function::new(
+                self.active_call_package_id(),
+                Identifier::from_static("withdraw"),
+                Identifier::from_static("reallocate_presigs"),
+            ),
+            vec![hashi_arg, withdrawal_id_arg, random_arg],
+        );
+        Ok(builder)
     }
 
     /// Reassign presig indices for a withdrawal transaction from a previous epoch.
@@ -1501,18 +1575,7 @@ impl SuiTxExecutor {
         &mut self,
         withdrawal_id: &Address,
     ) -> anyhow::Result<()> {
-        let mut builder = TransactionBuilder::new();
-        let hashi_arg = builder.object(self.hashi_input().await?);
-        let withdrawal_id_arg = builder.pure(withdrawal_id);
-        let random_arg = builder.object(self.random_input().await?);
-        builder.move_call(
-            Function::new(
-                self.active_call_package_id(),
-                Identifier::from_static("withdraw"),
-                Identifier::from_static("reallocate_presigs"),
-            ),
-            vec![hashi_arg, withdrawal_id_arg, random_arg],
-        );
+        let builder = self.build_reallocate_presigs(withdrawal_id).await?;
         let response = self.execute(builder).await?;
         if !response.transaction().effects().status().success() {
             anyhow::bail!(
@@ -1583,21 +1646,10 @@ impl SuiTxExecutor {
         Ok(Some(checkpoint))
     }
 
-    /// Execute a certificate submission transaction.
-    ///
-    /// This submits a DKG, rotation, or nonce generation certificate to the on-chain
-    /// certificate store. The certificate contains the dealer's message hash and
-    /// committee signature. Every submit entry takes the Sui `Clock` and stamps
-    /// the submission with chain time, so the argument is unconditional.
-    #[tracing::instrument(
-        level = "info",
-        skip_all,
-        fields(cert_kind = tracing::field::Empty),
-    )]
-    pub async fn execute_submit_certificate(
+    pub async fn build_submit_certificate(
         &mut self,
         cert: &CertificateV1,
-    ) -> Result<bool, SubmitCertError> {
+    ) -> anyhow::Result<TransactionBuilder> {
         let (inner_cert, function_name, batch_index) = match cert {
             CertificateV1::Dkg(c) => (c, "submit_dkg_cert", None),
             CertificateV1::Rotation(c) => (c, "submit_rotation_cert", None),
@@ -1615,11 +1667,7 @@ impl SuiTxExecutor {
 
         let mut builder = TransactionBuilder::new();
 
-        let hashi_arg = builder.object(
-            self.hashi_input()
-                .await
-                .map_err(SubmitCertError::NotSubmitted)?,
-        );
+        let hashi_arg = builder.object(self.hashi_input().await?);
         let epoch_arg = builder.pure(&epoch);
         let mut args = vec![hashi_arg, epoch_arg];
         if let Some(bi) = batch_index {
@@ -1640,6 +1688,22 @@ impl SuiTxExecutor {
             args,
         );
 
+        Ok(builder)
+    }
+
+    #[tracing::instrument(
+        level = "info",
+        skip_all,
+        fields(cert_kind = tracing::field::Empty),
+    )]
+    pub async fn execute_submit_certificate(
+        &mut self,
+        cert: &CertificateV1,
+    ) -> Result<bool, SubmitCertError> {
+        let builder = self
+            .build_submit_certificate(cert)
+            .await
+            .map_err(SubmitCertError::NotSubmitted)?;
         let response = self
             .execute(builder)
             .await
@@ -1652,21 +1716,11 @@ impl SuiTxExecutor {
         Ok(created_any(effects.changed_objects()))
     }
 
-    /// Execute `withdraw::approve_request` to approve one withdrawal request
-    /// on-chain. One request per transaction (matching `execute_approve_deposit`)
-    /// so a duplicate approval aborting on-chain cannot take unrelated
-    /// approvals down with it. Returns the checkpoint the transaction landed
-    /// in, for the caller's object-mirror wait.
-    #[tracing::instrument(
-        level = "info",
-        skip_all,
-        fields(request_id = %request_id),
-    )]
-    pub async fn execute_approve_withdrawal_request(
+    pub async fn build_approve_withdrawal_request(
         &mut self,
         request_id: Address,
         cert: &CommitteeSignature,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<TransactionBuilder> {
         let mut builder = TransactionBuilder::new();
         let package_id = self.active_call_package_id();
 
@@ -1684,6 +1738,22 @@ impl SuiTxExecutor {
             vec![hashi_arg, request_id_arg, cert_arg, clock_arg],
         );
 
+        Ok(builder)
+    }
+
+    #[tracing::instrument(
+        level = "info",
+        skip_all,
+        fields(request_id = %request_id),
+    )]
+    pub async fn execute_approve_withdrawal_request(
+        &mut self,
+        request_id: Address,
+        cert: &CommitteeSignature,
+    ) -> anyhow::Result<u64> {
+        let builder = self
+            .build_approve_withdrawal_request(request_id, cert)
+            .await?;
         let response = self.execute(builder).await?;
         if !response.transaction().effects().status().success() {
             anyhow::bail!(
@@ -1697,21 +1767,11 @@ impl SuiTxExecutor {
             .ok_or_else(|| anyhow::anyhow!("approve_request response missing checkpoint"))
     }
 
-    /// Execute `withdraw::commit_withdrawal_tx` to commit to a withdrawal on-chain.
-    /// - `r: &Random`
-    #[tracing::instrument(
-        level = "info",
-        skip_all,
-        fields(
-            bitcoin_txid = %approval.txid,
-            request_count = approval.request_ids.len(),
-        ),
-    )]
-    pub async fn execute_commit_withdrawal_tx(
+    pub async fn build_commit_withdrawal_tx(
         &mut self,
         approval: &WithdrawalTxCommitment,
         cert: &CommitteeSignature,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<TransactionBuilder> {
         let mut builder = TransactionBuilder::new();
         let package_id = self.active_call_package_id();
 
@@ -1793,6 +1853,23 @@ impl SuiTxExecutor {
             ],
         );
 
+        Ok(builder)
+    }
+
+    #[tracing::instrument(
+        level = "info",
+        skip_all,
+        fields(
+            bitcoin_txid = %approval.txid,
+            request_count = approval.request_ids.len(),
+        ),
+    )]
+    pub async fn execute_commit_withdrawal_tx(
+        &mut self,
+        approval: &WithdrawalTxCommitment,
+        cert: &CommitteeSignature,
+    ) -> anyhow::Result<()> {
+        let builder = self.build_commit_withdrawal_tx(approval, cert).await?;
         let response = self.execute(builder).await?;
         if !response.transaction().effects().status().success() {
             anyhow::bail!(
@@ -1803,16 +1880,11 @@ impl SuiTxExecutor {
         Ok(())
     }
 
-    #[tracing::instrument(
-        level = "info",
-        skip_all,
-        fields(epoch = message.epoch, batch_index = message.batch_index),
-    )]
-    pub async fn execute_submit_presig_dealer_set(
+    pub async fn build_submit_presig_dealer_set(
         &mut self,
         message: &PresigDealerSetMessage,
         cert: &CommitteeSignature,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<TransactionBuilder> {
         let mut builder = TransactionBuilder::new();
         let package_id = self.active_call_package_id();
         let hashi_arg = builder.object(self.hashi_input().await?);
@@ -1828,6 +1900,20 @@ impl SuiTxExecutor {
             ),
             vec![hashi_arg, batch_index_arg, digest_arg, cert_arg, random_arg],
         );
+        Ok(builder)
+    }
+
+    #[tracing::instrument(
+        level = "info",
+        skip_all,
+        fields(epoch = message.epoch, batch_index = message.batch_index),
+    )]
+    pub async fn execute_submit_presig_dealer_set(
+        &mut self,
+        message: &PresigDealerSetMessage,
+        cert: &CommitteeSignature,
+    ) -> anyhow::Result<()> {
+        let builder = self.build_submit_presig_dealer_set(message, cert).await?;
         let response = self.execute(builder).await?;
         if !response.transaction().effects().status().success() {
             anyhow::bail!(
@@ -1838,25 +1924,13 @@ impl SuiTxExecutor {
         Ok(())
     }
 
-    /// Execute `withdraw::commit_input_signatures` to durably record one chunk of
-    /// out-of-order per-input MPC signatures on-chain. Cert is over
-    /// `MpcInputSignaturesMessage { withdrawal_id, indices, signatures }`.
-    ///
-    /// Sui limits each pure argument to 16 KiB; the `Vec<Vec<u8>>` of signatures
-    /// is split into chunks that each fit the pure-arg budget and stitched back
-    /// via `0x1::vector::append` in the PTB.
-    #[tracing::instrument(
-        level = "info",
-        skip_all,
-        fields(withdrawal_txn_id = %withdrawal_id, chunk_size = indices.len()),
-    )]
-    pub async fn execute_commit_input_signatures(
+    pub async fn build_commit_input_signatures(
         &mut self,
         withdrawal_id: &Address,
         indices: &[u64],
         signatures: &[Vec<u8>],
         cert: &CommitteeSignature,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<TransactionBuilder> {
         let mut builder = TransactionBuilder::new();
         let package_id = self.active_call_package_id();
 
@@ -1882,6 +1956,24 @@ impl SuiTxExecutor {
             ],
         );
 
+        Ok(builder)
+    }
+
+    #[tracing::instrument(
+        level = "info",
+        skip_all,
+        fields(withdrawal_txn_id = %withdrawal_id, chunk_size = indices.len()),
+    )]
+    pub async fn execute_commit_input_signatures(
+        &mut self,
+        withdrawal_id: &Address,
+        indices: &[u64],
+        signatures: &[Vec<u8>],
+        cert: &CommitteeSignature,
+    ) -> anyhow::Result<u64> {
+        let builder = self
+            .build_commit_input_signatures(withdrawal_id, indices, signatures, cert)
+            .await?;
         let response = self.execute(builder).await?;
         if !response.transaction().effects().status().success() {
             anyhow::bail!(
@@ -1895,21 +1987,12 @@ impl SuiTxExecutor {
         Ok(checkpoint)
     }
 
-    /// Execute `withdraw::finalize_withdrawal` to attach the one-shot guardian
-    /// signatures and flip the broadcast gate once every input is MPC-signed.
-    /// Cert is over `WithdrawalSignedMessage { withdrawal_id, signatures (read
-    /// from the batch on-chain), guardian_signatures }`.
-    #[tracing::instrument(
-        level = "info",
-        skip_all,
-        fields(withdrawal_txn_id = %withdrawal_id),
-    )]
-    pub async fn execute_finalize_withdrawal(
+    pub async fn build_finalize_withdrawal(
         &mut self,
         withdrawal_id: &Address,
         guardian_signatures: &[Vec<u8>],
         cert: &CommitteeSignature,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<TransactionBuilder> {
         let mut builder = TransactionBuilder::new();
         let package_id = self.active_call_package_id();
 
@@ -1935,6 +2018,23 @@ impl SuiTxExecutor {
             ],
         );
 
+        Ok(builder)
+    }
+
+    #[tracing::instrument(
+        level = "info",
+        skip_all,
+        fields(withdrawal_txn_id = %withdrawal_id),
+    )]
+    pub async fn execute_finalize_withdrawal(
+        &mut self,
+        withdrawal_id: &Address,
+        guardian_signatures: &[Vec<u8>],
+        cert: &CommitteeSignature,
+    ) -> anyhow::Result<u64> {
+        let builder = self
+            .build_finalize_withdrawal(withdrawal_id, guardian_signatures, cert)
+            .await?;
         let response = self.execute(builder).await?;
         if !response.transaction().effects().status().success() {
             anyhow::bail!(
@@ -1947,6 +2047,22 @@ impl SuiTxExecutor {
             .checkpoint_opt()
             .ok_or_else(|| anyhow::anyhow!("finalize_withdrawal response missing checkpoint"))?;
         Ok(checkpoint)
+    }
+
+    pub async fn build_cancel_withdrawal(
+        &mut self,
+        withdrawal_id: &Address,
+    ) -> anyhow::Result<TransactionBuilder> {
+        let hashi_initial_shared_version = self.hashi_initial_shared_version().await?;
+        let builder = build_cancel_withdrawal(
+            self.hashi_ids,
+            hashi_initial_shared_version,
+            self.active_call_package_id(),
+            withdrawal_id,
+            self.sender(),
+        );
+
+        Ok(builder)
     }
 
     /// Execute `withdraw::cancel_withdrawal` to cancel a pending withdrawal request.
@@ -1962,15 +2078,7 @@ impl SuiTxExecutor {
         &mut self,
         withdrawal_id: &Address,
     ) -> anyhow::Result<()> {
-        let hashi_initial_shared_version = self.hashi_initial_shared_version().await?;
-        let builder = build_cancel_withdrawal(
-            self.hashi_ids,
-            hashi_initial_shared_version,
-            self.active_call_package_id(),
-            withdrawal_id,
-            self.sender(),
-        );
-
+        let builder = self.build_cancel_withdrawal(withdrawal_id).await?;
         let response = self.execute(builder).await?;
         if !response.transaction().effects().status().success() {
             anyhow::bail!(
@@ -1979,6 +2087,31 @@ impl SuiTxExecutor {
             );
         }
         Ok(())
+    }
+
+    pub async fn build_confirm_withdrawal(
+        &mut self,
+        withdrawal_id: &Address,
+        cert: &CommitteeSignature,
+    ) -> anyhow::Result<TransactionBuilder> {
+        let mut builder = TransactionBuilder::new();
+        let package_id = self.active_call_package_id();
+
+        let hashi_arg = builder.object(self.hashi_input().await?);
+        let withdrawal_id_arg = builder.pure(withdrawal_id);
+        let cert_arg = build_committee_signature_arg(&mut builder, package_id, cert);
+        let clock_arg = builder.object(clock_input());
+
+        builder.move_call(
+            Function::new(
+                package_id,
+                Identifier::from_static("withdraw"),
+                Identifier::from_static("confirm_withdrawal"),
+            ),
+            vec![hashi_arg, withdrawal_id_arg, cert_arg, clock_arg],
+        );
+
+        Ok(builder)
     }
 
     /// Execute `withdraw::confirm_withdrawal` to finalize a withdrawal on-chain.
@@ -1999,23 +2132,7 @@ impl SuiTxExecutor {
         withdrawal_id: &Address,
         cert: &CommitteeSignature,
     ) -> anyhow::Result<u64> {
-        let mut builder = TransactionBuilder::new();
-        let package_id = self.active_call_package_id();
-
-        let hashi_arg = builder.object(self.hashi_input().await?);
-        let withdrawal_id_arg = builder.pure(withdrawal_id);
-        let cert_arg = build_committee_signature_arg(&mut builder, package_id, cert);
-        let clock_arg = builder.object(clock_input());
-
-        builder.move_call(
-            Function::new(
-                package_id,
-                Identifier::from_static("withdraw"),
-                Identifier::from_static("confirm_withdrawal"),
-            ),
-            vec![hashi_arg, withdrawal_id_arg, cert_arg, clock_arg],
-        );
-
+        let builder = self.build_confirm_withdrawal(withdrawal_id, cert).await?;
         let response = self.execute(builder).await?;
         if !response.transaction().effects().status().success() {
             anyhow::bail!(
@@ -2050,44 +2167,7 @@ impl SuiTxExecutor {
 
         let mut max_checkpoint = 0;
         for chunk in utxo_ids.chunks(MAX_PER_TX) {
-            let mut builder = TransactionBuilder::new();
-            let package_id = self.active_call_package_id();
-            let hashi_arg = builder.object(self.hashi_input().await?);
-
-            // Build the vector<UtxoId> argument
-            let utxo_id_type = StructTag::new(
-                self.hashi_ids.package_id,
-                Identifier::from_static("utxo"),
-                Identifier::from_static("UtxoId"),
-                vec![],
-            );
-            let utxo_elements: Vec<_> = chunk
-                .iter()
-                .map(|id| {
-                    let txid_arg = builder.pure(&id.txid);
-                    let vout_arg = builder.pure(&id.vout);
-                    builder.move_call(
-                        Function::new(
-                            package_id,
-                            Identifier::from_static("utxo"),
-                            Identifier::from_static("utxo_id"),
-                        ),
-                        vec![txid_arg, vout_arg],
-                    )
-                })
-                .collect();
-            let utxo_ids_arg =
-                build_chunked_move_vec_arg(&mut builder, utxo_elements, utxo_id_type.into());
-
-            builder.move_call(
-                Function::new(
-                    package_id,
-                    Identifier::from_static("withdraw"),
-                    Identifier::from_static("cleanup_spent_utxos"),
-                ),
-                vec![hashi_arg, utxo_ids_arg],
-            );
-
+            let builder = self.build_cleanup_spent_utxos(chunk).await?;
             let response = self.execute(builder).await?;
             if !response.transaction().effects().status().success() {
                 anyhow::bail!(
@@ -2103,10 +2183,53 @@ impl SuiTxExecutor {
         Ok(max_checkpoint)
     }
 
+    pub async fn build_cleanup_spent_utxos(
+        &mut self,
+        chunk: &[UtxoId],
+    ) -> anyhow::Result<TransactionBuilder> {
+        let mut builder = TransactionBuilder::new();
+        let package_id = self.active_call_package_id();
+        let hashi_arg = builder.object(self.hashi_input().await?);
+        let utxo_id_type = StructTag::new(
+            self.hashi_ids.package_id,
+            Identifier::from_static("utxo"),
+            Identifier::from_static("UtxoId"),
+            vec![],
+        );
+        let utxo_elements: Vec<_> = chunk
+            .iter()
+            .map(|id| {
+                let txid_arg = builder.pure(&id.txid);
+                let vout_arg = builder.pure(&id.vout);
+                builder.move_call(
+                    Function::new(
+                        package_id,
+                        Identifier::from_static("utxo"),
+                        Identifier::from_static("utxo_id"),
+                    ),
+                    vec![txid_arg, vout_arg],
+                )
+            })
+            .collect();
+        let utxo_ids_arg =
+            build_chunked_move_vec_arg(&mut builder, utxo_elements, utxo_id_type.into());
+
+        builder.move_call(
+            Function::new(
+                package_id,
+                Identifier::from_static("withdraw"),
+                Identifier::from_static("cleanup_spent_utxos"),
+            ),
+            vec![hashi_arg, utxo_ids_arg],
+        );
+
+        Ok(builder)
+    }
+
     /// Package id the withdrawal GC entries route through: the active
     /// package. Errors when no version has resolved yet, so callers fail
     /// loudly instead of targeting a fallback package.
-    fn withdrawal_version_package(&self) -> anyhow::Result<Address> {
+    pub fn withdrawal_version_package(&self) -> anyhow::Result<Address> {
         let onchain_state = self
             .onchain_state
             .as_ref()
@@ -2131,8 +2254,30 @@ impl SuiTxExecutor {
         &mut self,
         victims: &[ArchiveVictim],
     ) -> anyhow::Result<u64> {
-        let package_id = self.withdrawal_version_package()?;
         let mut max_checkpoint = 0;
+        for (builder, function) in self.build_archive_confirmed_withdrawals(victims).await? {
+            let response = self.execute(builder).await?;
+            if !response.transaction().effects().status().success() {
+                anyhow::bail!(
+                    "{function} failed: {:?}",
+                    response.transaction().effects().status()
+                );
+            }
+            let checkpoint = response
+                .transaction()
+                .checkpoint_opt()
+                .ok_or_else(|| anyhow::anyhow!("{function} response missing checkpoint"))?;
+            max_checkpoint = max_checkpoint.max(checkpoint);
+        }
+        Ok(max_checkpoint)
+    }
+
+    pub async fn build_archive_confirmed_withdrawals(
+        &mut self,
+        victims: &[ArchiveVictim],
+    ) -> anyhow::Result<Vec<(TransactionBuilder, &'static str)>> {
+        let package_id = self.withdrawal_version_package()?;
+        let mut calls = Vec::new();
         for call in plan_archive_calls(victims) {
             let mut builder = TransactionBuilder::new();
             let hashi_arg = builder.object(self.hashi_input().await?);
@@ -2165,21 +2310,9 @@ impl SuiTxExecutor {
                 ),
                 args,
             );
-
-            let response = self.execute(builder).await?;
-            if !response.transaction().effects().status().success() {
-                anyhow::bail!(
-                    "{function} failed: {:?}",
-                    response.transaction().effects().status()
-                );
-            }
-            let checkpoint = response
-                .transaction()
-                .checkpoint_opt()
-                .ok_or_else(|| anyhow::anyhow!("{function} response missing checkpoint"))?;
-            max_checkpoint = max_checkpoint.max(checkpoint);
+            calls.push((builder, function));
         }
-        Ok(max_checkpoint)
+        Ok(calls)
     }
 
     pub async fn execute_destroy_tob_certs(
@@ -2236,10 +2369,30 @@ impl SuiTxExecutor {
     /// One destroy transaction for `chunk`; see [`Self::execute_destroy_tob_certs`].
     async fn destroy_tob_chunk(
         &mut self,
-        chunk: &[crate::onchain::TobPruneTarget],
+        chunk: &[onchain::TobPruneTarget],
         call_package_id: Address,
         hashi_initial_shared_version: u64,
     ) -> anyhow::Result<()> {
+        let builder =
+            self.build_destroy_tob_chunk(chunk, call_package_id, hashi_initial_shared_version);
+        let response = self.execute(builder).await?;
+        let status = response.transaction().effects().status();
+        if !status.success() {
+            return Err(TransactionExecutionError {
+                function: "destroy_tob_certs",
+                status: status.clone(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    pub fn build_destroy_tob_chunk(
+        &self,
+        chunk: &[onchain::TobPruneTarget],
+        call_package_id: Address,
+        hashi_initial_shared_version: u64,
+    ) -> TransactionBuilder {
         use crate::onchain::TobPruneTarget;
 
         let mut builder = TransactionBuilder::new();
@@ -2276,23 +2429,14 @@ impl SuiTxExecutor {
                 }
             }
         }
-        let response = self.execute(builder).await?;
-        let status = response.transaction().effects().status();
-        if !status.success() {
-            return Err(TransactionExecutionError {
-                function: "destroy_tob_certs",
-                status: status.clone(),
-            }
-            .into());
-        }
-        Ok(())
+        builder
     }
 }
 
 /// A confirmed withdrawal txn awaiting archival, with its request ids so the
 /// planner can price and, when oversized, chunk it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ArchiveVictim {
+pub struct ArchiveVictim {
     pub txn_id: Address,
     pub request_ids: Vec<Address>,
 }
@@ -2721,6 +2865,44 @@ pub(crate) async fn build_validator_tx(
     checkpoint_epoch: Option<u64>,
     metrics: Option<&Metrics>,
 ) -> anyhow::Result<Option<Transaction>> {
+    let Some(draft) = validator_tx_draft(
+        client,
+        hashi_ids,
+        call_package,
+        config,
+        operator_address,
+        sender,
+        next_epoch_encryption_public_key,
+        next_epoch_signing_key,
+        allow_first_registration,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let transaction = checked_transaction(
+        client,
+        &draft,
+        config.sui_chain_digest()?,
+        checkpoint_epoch,
+        metrics,
+    )
+    .await?;
+    Ok(Some(transaction))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn validator_tx_draft(
+    client: &mut Client,
+    hashi_ids: &HashiIds,
+    call_package: Address,
+    config: &Config,
+    operator_address: Option<Address>,
+    sender: Option<Address>,
+    next_epoch_encryption_public_key: Option<&EncryptionPublicKey>,
+    next_epoch_signing_key: Option<&Bls12381PrivateKey>,
+    allow_first_registration: bool,
+) -> anyhow::Result<Option<draft_check::Draft>> {
     let validator_address = config.validator_address()?;
 
     // Fetch the Hashi object to get the members Bag ID.
@@ -2946,16 +3128,7 @@ pub(crate) async fn build_validator_tx(
         sender.unwrap_or(validator_address)
     };
 
-    let draft = draft_check::Draft::new(builder, effective_sender)?;
-    let transaction = checked_transaction(
-        client,
-        &draft,
-        config.sui_chain_digest()?,
-        checkpoint_epoch,
-        metrics,
-    )
-    .await?;
-    Ok(Some(transaction))
+    Ok(Some(draft_check::Draft::new(builder, effective_sender)?))
 }
 
 /// Sweeps SUI coins into the account's Address Balance.
@@ -2989,36 +3162,64 @@ pub async fn sweep_to_address_balance(
     }
 
     // Bootstrap by ensuring sender has at least 1 SUI in its AB
-    if balance.address_balance() < 1_000_000_000 {
-        let mut builder = TransactionBuilder::new();
-        let sender_arg = builder.pure(&sender);
-        let amount = builder.pure(&1_000_000_000u64);
-        let gas = builder.gas();
-        let coin = builder.split_coins(gas, vec![amount]);
-        builder.move_call(
-            Function::new(
-                Address::TWO,
-                Identifier::from_static("coin"),
-                Identifier::from_static("send_funds"),
-            )
-            .with_type_args(vec![StructTag::sui().into()]),
-            vec![coin[0], sender_arg],
-        );
-        let checkpoint_epoch = onchain_state.latest_checkpoint_epoch();
-        if let Err(e) = execute_sweep(
+    if balance.address_balance() < SWEEP_BOOTSTRAP_MIST
+        && let Err(e) = execute_sweep(
             client,
             &signer,
-            builder,
+            sweep_bootstrap(sender),
             chain_id,
-            checkpoint_epoch,
+            onchain_state.latest_checkpoint_epoch(),
             metrics,
         )
         .await
-        {
-            tracing::warn!("SUI sweep bootstrap failed; merging coins anyway: {e:#}");
-        }
+    {
+        tracing::warn!("SUI sweep bootstrap failed; merging coins anyway: {e:#}");
     }
 
+    let mut coins = sweepable_coins(client, sender).await?;
+    let coin_objects = coins.len();
+
+    while !coins.is_empty() {
+        let to_merge = coins.split_off(coins.len().saturating_sub(SWEEP_MERGE_MAX_COINS));
+        execute_sweep(
+            client,
+            &signer,
+            sweep_merge(sender, to_merge),
+            chain_id,
+            onchain_state.latest_checkpoint_epoch(),
+            metrics,
+        )
+        .await?;
+    }
+
+    Ok(coin_objects)
+}
+
+pub const SWEEP_BOOTSTRAP_MIST: u64 = 1_000_000_000;
+pub const SWEEP_MERGE_MAX_COINS: usize = 2000;
+
+pub fn sweep_bootstrap(sender: Address) -> TransactionBuilder {
+    let mut builder = TransactionBuilder::new();
+    let sender_arg = builder.pure(&sender);
+    let amount = builder.pure(&SWEEP_BOOTSTRAP_MIST);
+    let gas = builder.gas();
+    let coin = builder.split_coins(gas, vec![amount]);
+    builder.move_call(
+        Function::new(
+            Address::TWO,
+            Identifier::from_static("coin"),
+            Identifier::from_static("send_funds"),
+        )
+        .with_type_args(vec![StructTag::sui().into()]),
+        vec![coin[0], sender_arg],
+    );
+    builder
+}
+
+pub async fn sweepable_coins(
+    client: &mut Client,
+    sender: Address,
+) -> anyhow::Result<Vec<ObjectInput>> {
     let coin_struct = StructTag::coin(StructTag::sui().into());
     let list_request = sui_rpc::proto::sui::rpc::v2::ListOwnedObjectsRequest::default()
         .with_owner(sender)
@@ -3032,52 +3233,38 @@ pub async fn sweep_to_address_balance(
             "owner",
         ]));
 
-    let mut coins: Vec<ObjectInput> = client
+    Ok(client
         .list_owned_objects(list_request)
         .try_filter_map(|o| async move { Ok(sweep_input(&o)) })
         .try_collect()
-        .await?;
-    let coin_objects = coins.len();
+        .await?)
+}
 
-    while !coins.is_empty() {
-        let mut builder = TransactionBuilder::new();
-        let sender_arg = builder.pure(&sender);
+pub fn sweep_merge(sender: Address, coins: Vec<ObjectInput>) -> TransactionBuilder {
+    let mut builder = TransactionBuilder::new();
+    let sender_arg = builder.pure(&sender);
 
-        let to_merge = coins.split_off(coins.len().saturating_sub(2000));
-
-        if let [first, rest @ ..] = to_merge
-            .into_iter()
-            .map(|coin| builder.object(coin))
-            .collect::<Vec<_>>()
-            .as_slice()
-        {
-            for chunk in rest.chunks(500) {
-                builder.merge_coins(*first, chunk.to_vec());
-            }
-
-            builder.move_call(
-                Function::new(
-                    Address::TWO,
-                    Identifier::from_static("coin"),
-                    Identifier::from_static("send_funds"),
-                )
-                .with_type_args(vec![StructTag::sui().into()]),
-                vec![*first, sender_arg],
-            );
+    if let [first, rest @ ..] = coins
+        .into_iter()
+        .map(|coin| builder.object(coin))
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        for chunk in rest.chunks(500) {
+            builder.merge_coins(*first, chunk.to_vec());
         }
-        let checkpoint_epoch = onchain_state.latest_checkpoint_epoch();
-        execute_sweep(
-            client,
-            &signer,
-            builder,
-            chain_id,
-            checkpoint_epoch,
-            metrics,
-        )
-        .await?;
-    }
 
-    Ok(coin_objects)
+        builder.move_call(
+            Function::new(
+                Address::TWO,
+                Identifier::from_static("coin"),
+                Identifier::from_static("send_funds"),
+            )
+            .with_type_args(vec![StructTag::sui().into()]),
+            vec![*first, sender_arg],
+        );
+    }
+    builder
 }
 
 fn sweep_input(coin: &Object) -> Option<ObjectInput> {

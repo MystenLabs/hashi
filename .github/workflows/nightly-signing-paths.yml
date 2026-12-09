@@ -1,0 +1,28 @@
+name: Nightly signing paths
+
+on:
+  workflow_dispatch:
+  schedule: [cron: "10 2 * * *"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-signing-paths
+
+env:
+  RUSTFLAGS: -Dwarnings
+  RUST_LOG_JSON: "0"
+
+jobs:
+  check:
+    runs-on: ubuntu-ghcloud
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - uses: taiki-e/install-action@cargo-nextest
+
+      - name: Check every node signing path against Sui testnet and mainnet
+        run: cargo nextest run -p hashi --all-features --profile ci --retries 0 --success-output final --test signing_paths --run-ignored only
