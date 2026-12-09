@@ -35,12 +35,14 @@ answer: >-
   Hashi uses two config files: the validator config for hashi server and hashi register, and the CLI config for governance and queries. Keep top-level keys above the TOML tables, point sui-rpc and bitcoin-rpc at your own nodes, and open port 443 inbound to other committee members.
 ---
 
+To configure a Hashi node, write a validator config and a CLI config for your network, then open port 443 (the default) inbound to other committee members. Environment variables override some config values.
+
 Hashi uses two configuration files:
 
 1. **Validator config**, used by `hashi server` and `hashi register`. Contains keys, endpoints, and all node parameters.
 2. **CLI config** (`hashi-cli.toml`), used by governance, query, deposit, and withdraw commands.
 
-## Validator config
+## What is in the validator config? {#validator-config}
 
 All fields use kebab-case. Optional fields show their defaults in comments.
 
@@ -412,14 +414,14 @@ network = "signet"
 </TabItem>
 </Tabs>
 
-## Environment variables
+## Which environment variables override the config? {#environment-variables}
 
 All environment variables override their corresponding config file values.
 
 | Variable | Overrides | Purpose |
 |----------|-----------|---------|
 | `HASHI_CLI_CONFIG` | n/a | Path to CLI config file |
-| `SUI_RPC_URL` | `sui_rpc_url`; `sui-rpc` for `hashi register` only | Sui gRPC endpoint. `hashi server` ignores it. `hashi publish` and `hashi launch` also read it and default to Mainnet when it is unset |
+| `SUI_RPC_URL` | `sui_rpc_url`; `sui-rpc` for `hashi register` only | Sui gRPC endpoint. `hashi server` ignores it and reads `sui-rpc` from the validator config. `hashi publish` and `hashi launch` also read it and default to Mainnet when it is unset |
 | `HASHI_PACKAGE_ID` | `package_id` | Hashi package ID |
 | `HASHI_OBJECT_ID` | `hashi_object_id` | Hashi shared object ID |
 | `HASHI_KEYPAIR` | `keypair_path` | Path to signing key pair |
@@ -430,7 +432,7 @@ All environment variables override their corresponding config file values.
 | `BTC_PRIVATE_KEY` | `bitcoin.private_key_path` | Path to BTC private key (WIF) |
 | `HASHI_GAS_BUDGET` | n/a | Gas budget for transactions (MIST) |
 
-## Network and firewall
+## Which ports does a Hashi node need open? {#network-and-firewall}
 
 ### Inbound
 
@@ -475,3 +477,7 @@ Point a liveness probe at `/health` on this port rather than on 443, once your n
 - The node registers the TLS public key onchain, so peers verify certificates against the onchain registry, with no certificate authority requirement.
 - The node auto-generates certificates from the `tls-private-key` at startup.
 - The node also presents this key's certificate to the guardian's node endpoint (`guardian_node_url`), which serves node calls only to current or pending committee members. It refuses a key that isn't registered onchain and picks up a key change within about 30 seconds.
+
+### Guardian endpoint
+
+At startup, the node uses the onchain `guardian_node_url` and falls back to `guardian-endpoint` from the validator config, which has no default. Before launch, neither is usually set. The node still starts, so that it can register its keys, and logs a warning that the guardian endpoint is not available yet. Once the launch transaction (`finish_publish`) writes `guardian_node_url` onchain, the node configures its guardian client from that value the first time it needs it, without a restart. If an endpoint is set at startup and the node cannot configure a guardian client for it, startup fails with `Failed to configure guardian client for <endpoint>`.
