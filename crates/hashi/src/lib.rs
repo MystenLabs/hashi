@@ -1559,6 +1559,7 @@ impl Hashi {
                 match sui_tx_executor::sweep_to_address_balance(
                     &mut client,
                     &self.config,
+                    self.onchain_state(),
                     Some(&self.metrics),
                 )
                 .await

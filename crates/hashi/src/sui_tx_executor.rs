@@ -2962,6 +2962,7 @@ pub(crate) async fn build_validator_tx(
 pub async fn sweep_to_address_balance(
     client: &mut Client,
     config: &Config,
+    onchain_state: &OnchainState,
     metrics: Option<&Metrics>,
 ) -> anyhow::Result<usize> {
     let signer = config.operator_private_key()?;
@@ -3003,7 +3004,17 @@ pub async fn sweep_to_address_balance(
             .with_type_args(vec![StructTag::sui().into()]),
             vec![coin[0], sender_arg],
         );
-        if let Err(e) = execute_sweep(client, &signer, builder, chain_id, metrics).await {
+        let checkpoint_epoch = onchain_state.latest_checkpoint_epoch();
+        if let Err(e) = execute_sweep(
+            client,
+            &signer,
+            builder,
+            chain_id,
+            checkpoint_epoch,
+            metrics,
+        )
+        .await
+        {
             tracing::warn!("SUI sweep bootstrap failed; merging coins anyway: {e:#}");
         }
     }
@@ -3054,7 +3065,16 @@ pub async fn sweep_to_address_balance(
                 vec![*first, sender_arg],
             );
         }
-        execute_sweep(client, &signer, builder, chain_id, metrics).await?;
+        let checkpoint_epoch = onchain_state.latest_checkpoint_epoch();
+        execute_sweep(
+            client,
+            &signer,
+            builder,
+            chain_id,
+            checkpoint_epoch,
+            metrics,
+        )
+        .await?;
     }
 
     Ok(coin_objects)
@@ -3080,10 +3100,12 @@ async fn execute_sweep(
     signer: &SimpleKeypair,
     builder: TransactionBuilder,
     chain_id: Digest,
+    checkpoint_epoch: u64,
     metrics: Option<&Metrics>,
 ) -> anyhow::Result<()> {
     let draft = draft_check::Draft::new(builder, signer.verifying_key().derive_address())?;
-    let transaction = checked_transaction(client, &draft, chain_id, None, metrics).await?;
+    let transaction =
+        checked_transaction(client, &draft, chain_id, Some(checkpoint_epoch), metrics).await?;
     let signature = signer.sign_transaction(&transaction)?;
     let response = client
         .execute_transaction_and_wait_for_checkpoint(
