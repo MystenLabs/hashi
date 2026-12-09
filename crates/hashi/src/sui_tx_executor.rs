@@ -586,10 +586,11 @@ async fn checked_transaction(
     client: &mut Client,
     draft: &draft_check::Draft,
     chain: Digest,
+    checkpoint_epoch: Option<u64>,
     metrics: Option<&Metrics>,
 ) -> anyhow::Result<Transaction> {
     let transaction = draft_check::simulate(client, draft).await?;
-    if let Err(refusal) = draft_check::check(draft, chain, &transaction) {
+    if let Err(refusal) = draft_check::check(draft, chain, checkpoint_epoch, &transaction) {
         if let Some(metrics) = metrics {
             metrics.sui_tx_refused_total.inc();
         }
@@ -795,7 +796,7 @@ impl SuiTxExecutor {
 
     /// Execute a transaction built with `TransactionBuilder`, whose inputs
     /// must all be resolved. The endpoint's simulation chooses gas and expiry,
-    /// and is signed only if it passes [`Refusal`]'s checks against the draft.
+    /// and is signed only if it passes [`Refusal`]'s checks.
     #[tracing::instrument(
         level = "debug",
         skip_all,
@@ -809,11 +810,17 @@ impl SuiTxExecutor {
         let draft =
             draft_check::Draft::new(builder, self.sender()).map_err(TxFailure::NotSubmitted)?;
         let chain_id = self.chain_id().await.map_err(TxFailure::NotSubmitted)?;
+        let checkpoint_epoch = self.checkpoint_epoch();
         let metrics = self.metrics();
-        let transaction =
-            checked_transaction(&mut self.client, &draft, chain_id, metrics.as_deref())
-                .await
-                .map_err(TxFailure::NotSubmitted)?;
+        let transaction = checked_transaction(
+            &mut self.client,
+            &draft,
+            chain_id,
+            checkpoint_epoch,
+            metrics.as_deref(),
+        )
+        .await
+        .map_err(TxFailure::NotSubmitted)?;
         self.sign_and_submit(transaction).await
     }
 
@@ -840,6 +847,12 @@ impl SuiTxExecutor {
             .as_ref()
             .and_then(OnchainState::metrics)
             .cloned()
+    }
+
+    fn checkpoint_epoch(&self) -> Option<u64> {
+        self.onchain_state
+            .as_ref()
+            .map(OnchainState::latest_checkpoint_epoch)
     }
 
     fn ensure_supported_version(&self) -> anyhow::Result<()> {
@@ -1521,6 +1534,7 @@ impl SuiTxExecutor {
     ) -> anyhow::Result<Option<u64>> {
         let sender = self.signer.verifying_key().derive_address();
         let call_package = self.active_call_package_id();
+        let checkpoint_epoch = self.checkpoint_epoch();
         let metrics = self.metrics();
         let transaction = build_validator_tx(
             &mut self.client,
@@ -1532,6 +1546,7 @@ impl SuiTxExecutor {
             next_epoch_encryption_public_key,
             next_epoch_signing_key,
             allow_first_registration,
+            checkpoint_epoch,
             metrics.as_deref(),
         )
         .await
@@ -2675,6 +2690,7 @@ pub async fn build_register_or_update_validator_tx(
     next_epoch_encryption_public_key: Option<&EncryptionPublicKey>,
     next_epoch_signing_key: Option<&Bls12381PrivateKey>,
 ) -> anyhow::Result<Option<Transaction>> {
+    let checkpoint_epoch = crate::sui_rpc_client::fetch_sui_epoch(client).await?;
     build_validator_tx(
         client,
         hashi_ids,
@@ -2685,6 +2701,7 @@ pub async fn build_register_or_update_validator_tx(
         next_epoch_encryption_public_key,
         next_epoch_signing_key,
         true,
+        Some(checkpoint_epoch),
         None,
     )
     .await
@@ -2701,6 +2718,7 @@ pub(crate) async fn build_validator_tx(
     next_epoch_encryption_public_key: Option<&EncryptionPublicKey>,
     next_epoch_signing_key: Option<&Bls12381PrivateKey>,
     allow_first_registration: bool,
+    checkpoint_epoch: Option<u64>,
     metrics: Option<&Metrics>,
 ) -> anyhow::Result<Option<Transaction>> {
     let validator_address = config.validator_address()?;
@@ -2929,8 +2947,14 @@ pub(crate) async fn build_validator_tx(
     };
 
     let draft = draft_check::Draft::new(builder, effective_sender)?;
-    let transaction =
-        checked_transaction(client, &draft, config.sui_chain_digest()?, metrics).await?;
+    let transaction = checked_transaction(
+        client,
+        &draft,
+        config.sui_chain_digest()?,
+        checkpoint_epoch,
+        metrics,
+    )
+    .await?;
     Ok(Some(transaction))
 }
 
@@ -2999,12 +3023,7 @@ pub async fn sweep_to_address_balance(
 
     let mut coins: Vec<ObjectInput> = client
         .list_owned_objects(list_request)
-        .try_filter_map(|o| async move {
-            Ok((o.owner().kind() == OwnerKind::Address)
-                .then(|| o.object_id().parse().ok().zip(o.digest().parse().ok()))
-                .flatten()
-                .map(|(object_id, digest)| ObjectInput::owned(object_id, o.version(), digest)))
-        })
+        .try_filter_map(|o| async move { Ok(sweep_input(&o)) })
         .try_collect()
         .await?;
     let coin_objects = coins.len();
@@ -3041,6 +3060,21 @@ pub async fn sweep_to_address_balance(
     Ok(coin_objects)
 }
 
+fn sweep_input(coin: &Object) -> Option<ObjectInput> {
+    let object_id = coin.object_id().parse().ok()?;
+    match coin.owner().kind() {
+        OwnerKind::Address => Some(ObjectInput::owned(
+            object_id,
+            coin.version(),
+            coin.digest().parse().ok()?,
+        )),
+        OwnerKind::ConsensusAddress => {
+            Some(ObjectInput::shared(object_id, coin.owner().version(), true))
+        }
+        _ => None,
+    }
+}
+
 async fn execute_sweep(
     client: &mut Client,
     signer: &SimpleKeypair,
@@ -3049,7 +3083,7 @@ async fn execute_sweep(
     metrics: Option<&Metrics>,
 ) -> anyhow::Result<()> {
     let draft = draft_check::Draft::new(builder, signer.verifying_key().derive_address())?;
-    let transaction = checked_transaction(client, &draft, chain_id, metrics).await?;
+    let transaction = checked_transaction(client, &draft, chain_id, None, metrics).await?;
     let signature = signer.sign_transaction(&transaction)?;
     let response = client
         .execute_transaction_and_wait_for_checkpoint(
@@ -3466,6 +3500,58 @@ mod tests {
         assert_eq!(transaction_execution_error(&err), Some(&error));
     }
 
+    #[test]
+    fn sweep_takes_address_and_party_coins() {
+        use sui_rpc::proto::sui::rpc::v2::Owner;
+        use sui_sdk_types::Input;
+        use sui_sdk_types::ObjectReference;
+        use sui_sdk_types::SharedInput;
+
+        let coin = |object_id: Address, kind: OwnerKind| {
+            Object::default()
+                .with_object_id(object_id.to_string())
+                .with_version(9)
+                .with_digest(Digest::ZERO.to_string())
+                .with_owner(Owner::default().with_kind(kind).with_version(5))
+        };
+        let owned = Address::from_static("0xc0");
+        let party = Address::from_static("0xc1");
+        for kind in [
+            OwnerKind::Shared,
+            OwnerKind::Immutable,
+            OwnerKind::Object,
+            OwnerKind::Unknown,
+        ] {
+            assert!(sweep_input(&coin(owned, kind)).is_none());
+        }
+
+        let mut builder = TransactionBuilder::new();
+        let inputs = [
+            coin(owned, OwnerKind::Address),
+            coin(party, OwnerKind::ConsensusAddress),
+        ]
+        .iter()
+        .map(|c| builder.object(sweep_input(c).unwrap()))
+        .collect::<Vec<_>>();
+        builder.merge_coins(inputs[0], vec![inputs[1]]);
+        builder.set_sender(Address::ZERO);
+        builder.set_gas_budget(1);
+        builder.set_gas_price(1);
+        builder.add_gas_objects([ObjectInput::owned(Address::ZERO, 1, Digest::ZERO)]);
+        let sui_sdk_types::TransactionKind::ProgrammableTransaction(ptb) =
+            builder.try_build().unwrap().kind
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            ptb.inputs,
+            vec![
+                Input::ImmutableOrOwned(ObjectReference::new(owned, 9, Digest::ZERO)),
+                Input::Shared(SharedInput::new(party, 5, true)),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn finalize_rejects_failed_effects_that_execute_returns() {
         use bytes::Bytes;
@@ -3850,7 +3936,7 @@ mod tests {
                     .unwrap();
             let mut client = Client::new(format!("http://{addr}").as_str()).unwrap();
             let checked =
-                checked_transaction(&mut client, &draft, Digest::ZERO, Some(&metrics)).await;
+                checked_transaction(&mut client, &draft, Digest::ZERO, None, Some(&metrics)).await;
             assert_eq!(checked.is_ok(), signs);
             assert_eq!(
                 metrics.sui_tx_refused_total.get() - refusals_before,

@@ -3,6 +3,8 @@
 
 use std::time::Duration;
 
+use anyhow::Context;
+
 const SUI_RPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub fn new_sui_rpc_client(url: &str) -> Result<sui_rpc::Client, tonic::Status> {
@@ -33,6 +35,19 @@ pub async fn fetch_sui_chain_id(client: &mut sui_rpc::Client) -> anyhow::Result<
         "Sui RPC endpoint reported an empty chain ID"
     );
     Ok(chain_id.to_owned())
+}
+
+pub async fn fetch_sui_epoch(client: &mut sui_rpc::Client) -> anyhow::Result<u64> {
+    use sui_rpc::proto::sui::rpc::v2::GetServiceInfoRequest;
+
+    client
+        .ledger_client()
+        .get_service_info(GetServiceInfoRequest::default())
+        .await
+        .context("fetching Sui's current epoch")?
+        .into_inner()
+        .epoch_opt()
+        .context("Sui RPC endpoint reported no epoch")
 }
 
 #[cfg(test)]
