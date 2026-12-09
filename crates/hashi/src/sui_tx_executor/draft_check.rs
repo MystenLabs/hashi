@@ -1,0 +1,380 @@
+// Copyright (c) Mysten Labs, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+use sui_rpc::Client;
+use sui_rpc::field::FieldMask;
+use sui_rpc::field::FieldMaskUtil;
+use sui_rpc::proto::sui::rpc::v2::ExecutionError;
+use sui_rpc::proto::sui::rpc::v2::SimulateTransactionRequest;
+use sui_rpc::proto::sui::rpc::v2::SimulateTransactionResponse;
+use sui_sdk_types::Address;
+use sui_sdk_types::Digest;
+use sui_sdk_types::GasPayment;
+use sui_sdk_types::Transaction;
+use sui_sdk_types::TransactionExpiration;
+use sui_sdk_types::TransactionKind;
+use sui_sdk_types::bcs::ToBcs;
+use sui_transaction_builder::ObjectInput;
+use sui_transaction_builder::TransactionBuilder;
+
+pub const MAX_GAS_PRICE: u64 = 10_000;
+const MAX_COMPUTATION_UNITS: u64 = 5_000_000;
+const MAX_STORAGE_BUDGET: u64 = 5_000_000_000;
+
+pub fn budget_cap(price: u64) -> u64 {
+    price
+        .saturating_mul(MAX_COMPUTATION_UNITS)
+        .saturating_add(MAX_STORAGE_BUDGET)
+}
+
+pub(crate) struct Draft {
+    kind: TransactionKind,
+    kind_bcs: Vec<u8>,
+    sender: Address,
+}
+
+impl Draft {
+    pub(crate) fn new(mut builder: TransactionBuilder, sender: Address) -> anyhow::Result<Self> {
+        builder.set_sender(sender);
+        builder.set_gas_budget(0);
+        builder.set_gas_price(0);
+        builder.add_gas_objects([ObjectInput::owned(Address::ZERO, 0, Digest::ZERO)]);
+        let kind = builder.try_build()?.kind;
+        let kind_bcs = kind.to_bcs()?;
+        Ok(Self {
+            kind,
+            kind_bcs,
+            sender,
+        })
+    }
+
+    pub(crate) fn sender(&self) -> Address {
+        self.sender
+    }
+}
+
+#[derive(Debug)]
+pub struct SimulatedExecutionFailure(pub(crate) ExecutionError);
+
+impl SimulatedExecutionFailure {
+    pub fn execution_error(&self) -> &ExecutionError {
+        &self.0
+    }
+}
+
+impl std::error::Error for SimulatedExecutionFailure {}
+
+impl std::fmt::Display for SimulatedExecutionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use sui_rpc::proto::sui::rpc::v2::clever_error::Value;
+        use sui_rpc::proto::sui::rpc::v2::execution_error::ExecutionErrorKind;
+
+        let error = &self.0;
+        write!(f, "transaction simulation failed")?;
+        if let Some(command) = error.command_opt() {
+            write!(f, " in command {command}")?;
+        }
+        if let Some(kind) = error
+            .kind
+            .and_then(|kind| ExecutionErrorKind::try_from(kind).ok())
+        {
+            write!(f, " ({})", kind.as_str_name())?;
+        }
+        if let Some(description) = error.description_opt().filter(|d| !d.is_empty()) {
+            write!(f, ": {description}")?;
+        }
+        if let Some(abort) = error.abort_opt() {
+            if let Some(location) = &abort.location
+                && let (Some(package), Some(module)) =
+                    (location.package.as_deref(), location.module.as_deref())
+            {
+                write!(f, " at {package}::{module}")?;
+                if let Some(function) = location.function_name.as_deref() {
+                    write!(f, "::{function}")?;
+                }
+            }
+            if let Some(clever) = &abort.clever_error
+                && let Some(name) = clever.constant_name.as_deref()
+            {
+                write!(f, " [{name}")?;
+                if let Some(Value::Rendered(value)) = &clever.value {
+                    write!(f, " = {value}")?;
+                }
+                write!(f, "]")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Refusal {
+    #[error("simulation changed what the transaction does")]
+    KindChanged,
+    #[error("simulation changed the sender to {0}")]
+    SenderChanged(Address),
+    #[error("simulation made {0} pay for gas")]
+    GasOwnerChanged(Address),
+    #[error("gas price {0} is above the ceiling of {MAX_GAS_PRICE}")]
+    PriceAboveCeiling(u64),
+    #[error("gas budget {budget} is above the cap of {cap} at price {price}")]
+    BudgetAboveCap { budget: u64, price: u64, cap: u64 },
+    #[error(
+        "expiry {0:?} is neither a window of at most two epochs on this chain nor none with a \
+         coin payment"
+    )]
+    Expiry(Box<TransactionExpiration>),
+}
+
+pub(crate) async fn simulate(client: &mut Client, draft: &Draft) -> anyhow::Result<Transaction> {
+    let mut request = SimulateTransactionRequest::default()
+        .with_read_mask(FieldMask::from_paths([
+            SimulateTransactionResponse::path_builder()
+                .transaction()
+                .transaction()
+                .finish(),
+            SimulateTransactionResponse::path_builder()
+                .transaction()
+                .effects()
+                .finish(),
+        ]))
+        .with_do_gas_selection(true);
+    let transaction = request.transaction_mut();
+    transaction.set_sender(draft.sender);
+    transaction.set_kind(draft.kind.clone());
+    transaction.gas_payment_mut().set_owner(draft.sender);
+
+    let response = client
+        .execution_client()
+        .simulate_transaction(request)
+        .await?
+        .into_inner();
+    let status = response.transaction().effects().status();
+    if !status.success() {
+        return Err(SimulatedExecutionFailure(status.error().clone()).into());
+    }
+    response
+        .transaction()
+        .transaction()
+        .bcs()
+        .deserialize::<Transaction>()
+        .map_err(|e| anyhow::anyhow!("undecodable simulated transaction: {e}"))
+}
+
+pub(crate) fn check(draft: &Draft, chain: Digest, simulated: &Transaction) -> Result<(), Refusal> {
+    if simulated.kind.to_bcs().ok().as_deref() != Some(draft.kind_bcs.as_slice()) {
+        return Err(Refusal::KindChanged);
+    }
+    if simulated.sender != draft.sender {
+        return Err(Refusal::SenderChanged(simulated.sender));
+    }
+    let gas = &simulated.gas_payment;
+    if gas.owner != draft.sender {
+        return Err(Refusal::GasOwnerChanged(gas.owner));
+    }
+    if gas.price > MAX_GAS_PRICE {
+        return Err(Refusal::PriceAboveCeiling(gas.price));
+    }
+    let cap = budget_cap(gas.price);
+    if gas.budget > cap {
+        return Err(Refusal::BudgetAboveCap {
+            budget: gas.budget,
+            price: gas.price,
+            cap,
+        });
+    }
+    if !expiry_allowed(&simulated.expiration, chain, gas) {
+        return Err(Refusal::Expiry(Box::new(simulated.expiration.clone())));
+    }
+    Ok(())
+}
+
+fn expiry_allowed(expiration: &TransactionExpiration, chain: Digest, gas: &GasPayment) -> bool {
+    match expiration {
+        TransactionExpiration::None => !gas.objects.is_empty(),
+        TransactionExpiration::ValidDuring {
+            min_epoch: Some(min),
+            max_epoch: Some(max),
+            min_timestamp: None,
+            max_timestamp: None,
+            chain: window_chain,
+            ..
+        }
+        | TransactionExpiration::Validity {
+            min_epoch: Some(min),
+            max_epoch: Some(max),
+            min_timestamp: None,
+            max_timestamp: None,
+            chain: window_chain,
+            ..
+        } => *window_chain == chain && min <= max && max - min <= 1,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sui_sdk_types::AllowedProposers;
+    use sui_sdk_types::Identifier;
+    use sui_sdk_types::ObjectReference;
+    use sui_transaction_builder::Function;
+
+    const CHAIN: Digest = Digest::new([1; 32]);
+
+    fn draft() -> Draft {
+        let mut builder = TransactionBuilder::new();
+        let hashi = builder.object(ObjectInput::shared(Address::from_static("0x77"), 3, true));
+        let value = builder.pure(&7u64);
+        builder.move_call(
+            Function::new(
+                Address::from_static("0x99"),
+                Identifier::from_static("m"),
+                Identifier::from_static("f"),
+            ),
+            vec![hashi, value],
+        );
+        Draft::new(builder, Address::from_static("0x5e")).unwrap()
+    }
+
+    fn window(min: u64, max: u64, chain: Digest) -> TransactionExpiration {
+        TransactionExpiration::ValidDuring {
+            min_epoch: Some(min),
+            max_epoch: Some(max),
+            min_timestamp: None,
+            max_timestamp: None,
+            chain,
+            nonce: 9,
+        }
+    }
+
+    fn honest(draft: &Draft) -> Transaction {
+        Transaction {
+            kind: draft.kind.clone(),
+            sender: draft.sender,
+            gas_payment: GasPayment {
+                objects: vec![],
+                owner: draft.sender,
+                price: 1_000,
+                budget: 5_000_000,
+            },
+            expiration: window(4, 5, CHAIN),
+        }
+    }
+
+    fn coin() -> ObjectReference {
+        ObjectReference::new(Address::from_static("0xc0"), 2, Digest::ZERO)
+    }
+
+    #[test]
+    fn check_refuses_what_the_draft_did_not_ask_for() {
+        let draft = draft();
+        assert_eq!(check(&draft, CHAIN, &honest(&draft)), Ok(()));
+
+        type Rewrite = Box<dyn Fn(&mut Transaction)>;
+        let cases: Vec<(Rewrite, Option<Refusal>)> = vec![
+            (
+                Box::new(|tx| {
+                    let TransactionKind::ProgrammableTransaction(ptb) = &mut tx.kind else {
+                        unreachable!()
+                    };
+                    ptb.inputs.push(sui_sdk_types::Input::Pure(vec![1]));
+                }),
+                Some(Refusal::KindChanged),
+            ),
+            (
+                Box::new(|tx| tx.sender = Address::from_static("0xbad")),
+                Some(Refusal::SenderChanged(Address::from_static("0xbad"))),
+            ),
+            (
+                Box::new(|tx| tx.gas_payment.owner = Address::from_static("0xbad")),
+                Some(Refusal::GasOwnerChanged(Address::from_static("0xbad"))),
+            ),
+            (
+                Box::new(|tx| tx.gas_payment.price = MAX_GAS_PRICE + 1),
+                Some(Refusal::PriceAboveCeiling(MAX_GAS_PRICE + 1)),
+            ),
+            (
+                Box::new(|tx| tx.gas_payment.budget = budget_cap(1_000) + 1),
+                Some(Refusal::BudgetAboveCap {
+                    budget: budget_cap(1_000) + 1,
+                    price: 1_000,
+                    cap: budget_cap(1_000),
+                }),
+            ),
+            (Box::new(|tx| tx.expiration = window(4, 6, CHAIN)), None),
+            (
+                Box::new(|tx| tx.expiration = window(4, 5, Digest::new([2; 32]))),
+                None,
+            ),
+            (Box::new(|tx| tx.expiration = window(5, 4, CHAIN)), None),
+            (
+                Box::new(|tx| tx.expiration = TransactionExpiration::Epoch(5)),
+                None,
+            ),
+            (
+                Box::new(|tx| tx.expiration = TransactionExpiration::None),
+                None,
+            ),
+            (
+                Box::new(|tx| {
+                    tx.expiration = TransactionExpiration::ValidDuring {
+                        min_epoch: Some(4),
+                        max_epoch: None,
+                        min_timestamp: None,
+                        max_timestamp: None,
+                        chain: CHAIN,
+                        nonce: 9,
+                    }
+                }),
+                None,
+            ),
+        ];
+        for (rewrite, refusal) in cases {
+            let mut simulated = honest(&draft);
+            rewrite(&mut simulated);
+            let expected =
+                refusal.unwrap_or_else(|| Refusal::Expiry(Box::new(simulated.expiration.clone())));
+            assert_eq!(check(&draft, CHAIN, &simulated), Err(expected));
+        }
+
+        let mut coin_paid = honest(&draft);
+        coin_paid.gas_payment.objects = vec![coin()];
+        coin_paid.expiration = TransactionExpiration::None;
+        assert_eq!(check(&draft, CHAIN, &coin_paid), Ok(()));
+
+        let mut restricted = honest(&draft);
+        restricted.expiration = TransactionExpiration::Validity {
+            min_epoch: Some(4),
+            max_epoch: Some(5),
+            min_timestamp: None,
+            max_timestamp: None,
+            chain: CHAIN,
+            nonce: 9,
+            allowed_proposers: Some(AllowedProposers {
+                epoch: 4,
+                proposers: vec![0, 3],
+            }),
+        };
+        assert_eq!(check(&draft, CHAIN, &restricted), Ok(()));
+    }
+
+    #[test]
+    fn draft_needs_every_input_resolved() {
+        let mut builder = TransactionBuilder::new();
+        let hashi = builder.object(
+            ObjectInput::new(Address::from_static("0x77"))
+                .as_shared()
+                .with_mutable(true),
+        );
+        builder.move_call(
+            Function::new(
+                Address::from_static("0x99"),
+                Identifier::from_static("m"),
+                Identifier::from_static("f"),
+            ),
+            vec![hashi],
+        );
+        assert!(Draft::new(builder, Address::from_static("0x5e")).is_err());
+    }
+}

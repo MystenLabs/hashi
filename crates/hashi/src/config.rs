@@ -772,6 +772,13 @@ impl Config {
         self.sui_chain_id.as_deref().unwrap_or(SUI_MAINNET_CHAIN_ID)
     }
 
+    pub fn sui_chain_digest(&self) -> anyhow::Result<sui_sdk_types::Digest> {
+        let chain_id = self.sui_chain_id();
+        chain_id
+            .parse()
+            .with_context(|| format!("sui-chain-id {chain_id} is not a chain digest"))
+    }
+
     pub fn bitcoin_chain_id(&self) -> &str {
         self.bitcoin_chain_id
             .as_deref()

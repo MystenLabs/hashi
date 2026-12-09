@@ -159,22 +159,19 @@ pub fn build_upgrade_package(
 /// publisher from changing the version policy after voting has completed.
 pub fn build_upgrade_execution_transaction(
     hashi_ids: HashiIds,
+    hashi_initial_shared_version: u64,
     current_package_id: Address,
     proposal_id: Address,
     compiled: Publish,
 ) -> TransactionBuilder {
     let mut builder = TransactionBuilder::new();
-    let hashi_arg = builder.object(
-        ObjectInput::new(hashi_ids.hashi_object_id)
-            .as_shared()
-            .with_mutable(true),
-    );
+    let hashi_arg = builder.object(ObjectInput::shared(
+        hashi_ids.hashi_object_id,
+        hashi_initial_shared_version,
+        true,
+    ));
     let proposal_id_arg = builder.pure(&proposal_id);
-    let clock_arg = builder.object(
-        ObjectInput::new(SUI_CLOCK_OBJECT_ID)
-            .as_shared()
-            .with_mutable(false),
-    );
+    let clock_arg = builder.object(crate::sui_tx_executor::clock_input());
 
     let execute_results = builder
         .move_call(
@@ -196,11 +193,11 @@ pub fn build_upgrade_execution_transaction(
         ticket,
     );
 
-    let hashi_arg2 = builder.object(
-        ObjectInput::new(hashi_ids.hashi_object_id)
-            .as_shared()
-            .with_mutable(true),
-    );
+    let hashi_arg2 = builder.object(ObjectInput::shared(
+        hashi_ids.hashi_object_id,
+        hashi_initial_shared_version,
+        true,
+    ));
     builder.move_call(
         Function::new(
             current_package_id,

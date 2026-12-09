@@ -148,7 +148,12 @@ pub async fn fetch_initial_shared_version(
         .await
         .with_context(|| format!("fetching owner of shared object {object_id}"))?
         .into_inner();
-    Ok(response.object().owner().version())
+    let owner = response.object().owner();
+    anyhow::ensure!(
+        owner.kind() == sui_rpc::proto::sui::rpc::v2::owner::OwnerKind::Shared,
+        "object {object_id} is not shared"
+    );
+    Ok(owner.version())
 }
 
 /// Which on-chain proposal bag holds a proposal. Executed proposals are not
@@ -278,6 +283,10 @@ impl HashiClient {
              HashiClient::new_with_bitcoin_state",
         );
         Ok(())
+    }
+
+    pub fn hashi_initial_shared_version(&self) -> u64 {
+        self.hashi_initial_shared_version
     }
 
     /// Get the Hashi IDs

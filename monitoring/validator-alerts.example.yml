@@ -9,7 +9,8 @@
 # On mainnet-1.0 and testnet-1.0, the rules for the withdrawal bitcoind check,
 # signing while paused, MPC refusals, stored-row refusals, unguarded MPC work and
 # the TOB never fire, and the peer-shed rules work only partly: 1.0 does not export
-# their metrics. See docs/validator-alerts.md.
+# their metrics. HashiSuiTxRefused needs a release later than 1.1: the 1.0
+# releases and testnet-1.1 do not export its metric. See docs/validator-alerts.md.
 groups:
   - name: hashi-validator-node-health
     rules:
@@ -93,6 +94,24 @@ groups:
         annotations:
           summary: "operator wallet below 1 SUI"
           description: "Refill the operator gas wallet."
+
+      - alert: HashiSuiTxRefused
+        expr: hashi_sui_tx_refused_total > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "refused to sign the Sui endpoint's simulated transaction"
+          description: >-
+            The Sui endpoint's simulation changed the transaction this node
+            built, or chose gas or expiry outside the node's limits, so the
+            node did not sign it, and while this continues the node cannot
+            write to Sui. The error log names the check that failed. If only
+            this node fires, switch to another Sui endpoint and restart. If
+            many nodes fire at once, the cause is shared: a hashi or Sui
+            release, a reference gas price above 10,000 MIST, or a shared
+            endpoint provider; tell the operator channel. Only a restart
+            clears this alert, and it fires again at the next refusal if the
+            cause remains.
 
       - alert: HashiBinaryBehindChain
         expr: hashi_package_version_unsupported == 1

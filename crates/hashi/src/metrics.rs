@@ -194,6 +194,7 @@ pub struct Metrics {
     pub withdrawals_finalized_total: IntCounter,
     pub presig_pool_remaining: IntGauge,
     pub sui_tx_submissions_total: IntCounterVec,
+    pub sui_tx_refused_total: IntCounter,
     pub sui_balance: IntGaugeVec,
     pub sui_address_balance_sweeps_total: IntCounter,
     pub sui_address_balance_objects_swept_total: IntCounter,
@@ -1292,6 +1293,14 @@ impl Metrics {
                 "hashi_sui_tx_submissions_total",
                 "Total Sui transaction submissions by operation and outcome",
                 &["operation", "status"],
+                registry,
+            )
+            .unwrap(),
+            sui_tx_refused_total: register_int_counter_with_registry!(
+                "hashi_sui_tx_refused_total",
+                "Sui transactions this node refused to sign because the endpoint's simulation \
+                 changed the transaction the node built, or chose gas or expiry outside the \
+                 node's limits, counted per attempt",
                 registry,
             )
             .unwrap(),

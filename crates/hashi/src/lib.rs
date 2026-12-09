@@ -1559,7 +1559,13 @@ impl Hashi {
             loop {
                 // Tokio's first interval tick completes immediately.
                 interval.tick().await;
-                match sui_tx_executor::sweep_to_address_balance(&mut client, &self.config).await {
+                match sui_tx_executor::sweep_to_address_balance(
+                    &mut client,
+                    &self.config,
+                    Some(&self.metrics),
+                )
+                .await
+                {
                     Ok(0) => {}
                     Ok(coin_objects) => {
                         self.metrics.record_sui_address_balance_sweep(coin_objects);

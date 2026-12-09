@@ -3160,21 +3160,16 @@ mod tests {
             .await
             .expect_err("a vote on an executed proposal must not build");
         let execution_error = {
+            use hashi::sui_tx_executor::SimulatedExecutionFailure;
             use hashi::sui_tx_executor::TxFailure;
-            let builder_error = match err.downcast_ref::<TxFailure>() {
+            match err.downcast_ref::<TxFailure>() {
                 Some(TxFailure::NotSubmitted(inner)) => {
-                    inner.downcast_ref::<sui_transaction_builder::Error>()
+                    inner.downcast_ref::<SimulatedExecutionFailure>()
                 }
-                _ => err
-                    .chain()
-                    .find_map(|e| e.downcast_ref::<sui_transaction_builder::Error>()),
-            };
-            match builder_error {
-                Some(sui_transaction_builder::Error::SimulationFailure(failure)) => {
-                    failure.execution_error()
-                }
-                _ => panic!("expected a simulation failure, got: {err:#}"),
+                _ => None,
             }
+            .map(SimulatedExecutionFailure::execution_error)
+            .unwrap_or_else(|| panic!("expected a simulation failure, got: {err:#}"))
         };
         let abort = execution_error
             .abort_opt()
@@ -4934,14 +4929,7 @@ mod tests {
         .expect_err("a v1-targeted update_operator_address must not build");
         let simulation = err
             .chain()
-            .find_map(
-                |e| match e.downcast_ref::<sui_transaction_builder::Error>() {
-                    Some(sui_transaction_builder::Error::SimulationFailure(failure)) => {
-                        Some(failure)
-                    }
-                    _ => None,
-                },
-            )
+            .find_map(|e| e.downcast_ref::<hashi::sui_tx_executor::SimulatedExecutionFailure>())
             .unwrap_or_else(|| panic!("expected a simulation failure, got: {err:#}"));
         let abort = simulation
             .execution_error()

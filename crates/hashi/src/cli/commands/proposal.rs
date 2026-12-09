@@ -1044,8 +1044,13 @@ pub async fn execute_upgrade(
     }
 
     let hashi_ids = *client.hashi_ids();
-    let tx =
-        build_upgrade_execution_transaction(hashi_ids, current_package_id, proposal_addr, compiled);
+    let tx = build_upgrade_execution_transaction(
+        hashi_ids,
+        client.hashi_initial_shared_version(),
+        current_package_id,
+        proposal_addr,
+        compiled,
+    );
 
     print_info(&format!(
         "Transaction: {module}::execute + Upgrade + {module}::finalize_upgrade on {}",
