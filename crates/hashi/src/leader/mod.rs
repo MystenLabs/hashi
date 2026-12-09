@@ -3,6 +3,7 @@
 
 mod deposits;
 mod garbage_collection;
+pub use garbage_collection::expired_proposals_deletion;
 mod guardian;
 mod retry;
 mod withdrawal_request_flow;

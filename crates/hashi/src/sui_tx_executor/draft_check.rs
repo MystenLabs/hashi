@@ -27,14 +27,15 @@ pub fn budget_cap(price: u64) -> u64 {
         .saturating_add(MAX_STORAGE_BUDGET)
 }
 
-pub(crate) struct Draft {
+#[derive(Clone)]
+pub struct Draft {
     kind: TransactionKind,
     kind_bcs: Vec<u8>,
     sender: Address,
 }
 
 impl Draft {
-    pub(crate) fn new(mut builder: TransactionBuilder, sender: Address) -> anyhow::Result<Self> {
+    pub fn new(mut builder: TransactionBuilder, sender: Address) -> anyhow::Result<Self> {
         builder.set_sender(sender);
         builder.set_gas_budget(0);
         builder.set_gas_price(0);
@@ -48,8 +49,15 @@ impl Draft {
         })
     }
 
-    pub(crate) fn sender(&self) -> Address {
+    pub fn sender(&self) -> Address {
         self.sender
+    }
+
+    pub fn with_sender(&self, sender: Address) -> Self {
+        Self {
+            sender,
+            ..self.clone()
+        }
     }
 }
 
@@ -131,7 +139,7 @@ pub enum Refusal {
     WindowStartsLate { start: u64, epoch: u64 },
 }
 
-pub(crate) async fn simulate(client: &mut Client, draft: &Draft) -> anyhow::Result<Transaction> {
+pub fn simulation_request(draft: &Draft) -> SimulateTransactionRequest {
     let mut request = SimulateTransactionRequest::default()
         .with_read_mask(FieldMask::from_paths([
             SimulateTransactionResponse::path_builder()
@@ -148,10 +156,13 @@ pub(crate) async fn simulate(client: &mut Client, draft: &Draft) -> anyhow::Resu
     transaction.set_sender(draft.sender);
     transaction.set_kind(draft.kind.clone());
     transaction.gas_payment_mut().set_owner(draft.sender);
+    request
+}
 
+pub(crate) async fn simulate(client: &mut Client, draft: &Draft) -> anyhow::Result<Transaction> {
     let response = client
         .execution_client()
-        .simulate_transaction(request)
+        .simulate_transaction(simulation_request(draft))
         .await?
         .into_inner();
     let status = response.transaction().effects().status();
@@ -166,7 +177,7 @@ pub(crate) async fn simulate(client: &mut Client, draft: &Draft) -> anyhow::Resu
         .map_err(|e| anyhow::anyhow!("undecodable simulated transaction: {e}"))
 }
 
-pub(crate) fn check(
+pub fn check(
     draft: &Draft,
     chain: Digest,
     checkpoint_epoch: Option<u64>,

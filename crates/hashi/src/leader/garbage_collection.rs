@@ -570,122 +570,14 @@ impl LeaderService {
         inner: Arc<crate::Hashi>,
         expired_proposals: Vec<Proposal>,
     ) -> anyhow::Result<()> {
-        use sui_sdk_types::Identifier;
-        use sui_sdk_types::StructTag;
-        use sui_sdk_types::TypeTag;
-        use sui_transaction_builder::Function;
-        use sui_transaction_builder::TransactionBuilder;
-
         let mut executor = SuiTxExecutor::from_hashi(inner.clone())?;
-
-        let mut builder = TransactionBuilder::new();
-
-        // Fully-resolved shared inputs: expired proposals may carry
-        // upgrade-introduced type args (e.g. IgnoreMember), which the
-        // fullnode's simulate-time resolver cannot inspect on sui >= 1.76
-        // unless every shared input is pre-resolved.
-        let hashi_arg = builder.object(executor.hashi_input().await?);
-        let clock_arg = builder.object(crate::sui_tx_executor::clock_input());
-
-        // Add a move call for each expired proposal
         let package_versions = inner.onchain_state().state().package_versions().clone();
-        let mut deletions = 0;
-        for proposal in &expired_proposals {
-            let proposal_id_arg = builder.pure(&proposal.id);
-
-            let Some(package_version) = proposal.proposal_type.package_version() else {
-                error!(
-                    "Cannot delete proposal {:?} with unknown type: {:?}",
-                    proposal.id, proposal.proposal_type
-                );
-                continue;
-            };
-            let Some(type_package_id) = package_versions.get(package_version) else {
-                error!(
-                    "Cannot delete proposal {:?}: defining package version {} for {} is not published",
-                    proposal.id,
-                    package_version,
-                    proposal.proposal_type.as_str()
-                );
-                continue;
-            };
-
-            // Get the type argument for the proposal
-            let type_arg = match &proposal.proposal_type {
-                ProposalType::UpdateConfig => TypeTag::Struct(Box::new(StructTag::new(
-                    type_package_id,
-                    Identifier::from_static("update_config"),
-                    Identifier::from_static("UpdateConfig"),
-                    vec![],
-                ))),
-                ProposalType::UpdateEpochConfig => TypeTag::Struct(Box::new(StructTag::new(
-                    type_package_id,
-                    Identifier::from_static("update_epoch_config"),
-                    Identifier::from_static("UpdateEpochConfig"),
-                    vec![],
-                ))),
-                ProposalType::AddConfig => TypeTag::Struct(Box::new(StructTag::new(
-                    type_package_id,
-                    Identifier::from_static("add_config"),
-                    Identifier::from_static("AddConfig"),
-                    vec![],
-                ))),
-                ProposalType::EnableVersion => TypeTag::Struct(Box::new(StructTag::new(
-                    type_package_id,
-                    Identifier::from_static("enable_version"),
-                    Identifier::from_static("EnableVersion"),
-                    vec![],
-                ))),
-                ProposalType::DisableVersion => TypeTag::Struct(Box::new(StructTag::new(
-                    type_package_id,
-                    Identifier::from_static("disable_version"),
-                    Identifier::from_static("DisableVersion"),
-                    vec![],
-                ))),
-                ProposalType::Upgrade => TypeTag::Struct(Box::new(StructTag::new(
-                    type_package_id,
-                    Identifier::from_static("upgrade"),
-                    Identifier::from_static("Upgrade"),
-                    vec![],
-                ))),
-                ProposalType::EmergencyPause => TypeTag::Struct(Box::new(StructTag::new(
-                    type_package_id,
-                    Identifier::from_static("emergency_pause"),
-                    Identifier::from_static("EmergencyPause"),
-                    vec![],
-                ))),
-                ProposalType::IgnoreMember => TypeTag::Struct(Box::new(StructTag::new(
-                    type_package_id,
-                    Identifier::from_static("ignore_member"),
-                    Identifier::from_static("IgnoreMember"),
-                    vec![],
-                ))),
-                ProposalType::Unknown(type_name) => {
-                    error!(
-                        "Cannot delete proposal {:?} with unknown type: {}",
-                        proposal.id, type_name
-                    );
-                    continue;
-                }
-            };
-
-            // Active package: the type arg may name an upgrade-introduced
-            // type, and calling the original package alongside it is a
-            // linkage conflict (see build_vote_transaction).
-            builder.move_call(
-                Function::new(
-                    executor.active_call_package_id(),
-                    Identifier::from_static("proposal"),
-                    Identifier::from_static("delete_expired"),
-                )
-                .with_type_args(vec![type_arg]),
-                vec![hashi_arg, proposal_id_arg, clock_arg],
-            );
-            deletions += 1;
-        }
-        if deletions == 0 {
+        let Some((builder, deletions)) =
+            expired_proposals_deletion(&mut executor, &package_versions, &expired_proposals)
+                .await?
+        else {
             return Ok(());
-        }
+        };
 
         let response = executor.execute(builder).await?;
         if !response.transaction().effects().status().success() {
@@ -987,6 +879,118 @@ fn find_tob_buckets_to_prune(
     }
     targets.truncate(MAX_TOB_PRUNES_PER_GC);
     targets
+}
+
+pub async fn expired_proposals_deletion(
+    executor: &mut SuiTxExecutor,
+    package_versions: &hashi_types::move_types::PackageVersions,
+    expired_proposals: &[Proposal],
+) -> anyhow::Result<Option<(sui_transaction_builder::TransactionBuilder, usize)>> {
+    use sui_sdk_types::Identifier;
+    use sui_sdk_types::StructTag;
+    use sui_sdk_types::TypeTag;
+    use sui_transaction_builder::Function;
+    use sui_transaction_builder::TransactionBuilder;
+
+    let mut builder = TransactionBuilder::new();
+
+    let hashi_arg = builder.object(executor.hashi_input().await?);
+    let clock_arg = builder.object(crate::sui_tx_executor::clock_input());
+
+    let mut deletions = 0;
+    for proposal in expired_proposals {
+        let proposal_id_arg = builder.pure(&proposal.id);
+
+        let Some(package_version) = proposal.proposal_type.package_version() else {
+            error!(
+                "Cannot delete proposal {:?} with unknown type: {:?}",
+                proposal.id, proposal.proposal_type
+            );
+            continue;
+        };
+        let Some(type_package_id) = package_versions.get(package_version) else {
+            error!(
+                "Cannot delete proposal {:?}: defining package version {} for {} is not published",
+                proposal.id,
+                package_version,
+                proposal.proposal_type.as_str()
+            );
+            continue;
+        };
+
+        let type_arg = match &proposal.proposal_type {
+            ProposalType::UpdateConfig => TypeTag::Struct(Box::new(StructTag::new(
+                type_package_id,
+                Identifier::from_static("update_config"),
+                Identifier::from_static("UpdateConfig"),
+                vec![],
+            ))),
+            ProposalType::UpdateEpochConfig => TypeTag::Struct(Box::new(StructTag::new(
+                type_package_id,
+                Identifier::from_static("update_epoch_config"),
+                Identifier::from_static("UpdateEpochConfig"),
+                vec![],
+            ))),
+            ProposalType::AddConfig => TypeTag::Struct(Box::new(StructTag::new(
+                type_package_id,
+                Identifier::from_static("add_config"),
+                Identifier::from_static("AddConfig"),
+                vec![],
+            ))),
+            ProposalType::EnableVersion => TypeTag::Struct(Box::new(StructTag::new(
+                type_package_id,
+                Identifier::from_static("enable_version"),
+                Identifier::from_static("EnableVersion"),
+                vec![],
+            ))),
+            ProposalType::DisableVersion => TypeTag::Struct(Box::new(StructTag::new(
+                type_package_id,
+                Identifier::from_static("disable_version"),
+                Identifier::from_static("DisableVersion"),
+                vec![],
+            ))),
+            ProposalType::Upgrade => TypeTag::Struct(Box::new(StructTag::new(
+                type_package_id,
+                Identifier::from_static("upgrade"),
+                Identifier::from_static("Upgrade"),
+                vec![],
+            ))),
+            ProposalType::EmergencyPause => TypeTag::Struct(Box::new(StructTag::new(
+                type_package_id,
+                Identifier::from_static("emergency_pause"),
+                Identifier::from_static("EmergencyPause"),
+                vec![],
+            ))),
+            ProposalType::IgnoreMember => TypeTag::Struct(Box::new(StructTag::new(
+                type_package_id,
+                Identifier::from_static("ignore_member"),
+                Identifier::from_static("IgnoreMember"),
+                vec![],
+            ))),
+            ProposalType::Unknown(type_name) => {
+                error!(
+                    "Cannot delete proposal {:?} with unknown type: {}",
+                    proposal.id, type_name
+                );
+                continue;
+            }
+        };
+
+        builder.move_call(
+            Function::new(
+                executor.active_call_package_id(),
+                Identifier::from_static("proposal"),
+                Identifier::from_static("delete_expired"),
+            )
+            .with_type_args(vec![type_arg]),
+            vec![hashi_arg, proposal_id_arg, clock_arg],
+        );
+        deletions += 1;
+    }
+    if deletions == 0 {
+        return Ok(None);
+    }
+    Ok(Some((builder, deletions)))
 }
 
 #[cfg(test)]
