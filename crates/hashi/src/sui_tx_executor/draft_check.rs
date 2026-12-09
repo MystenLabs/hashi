@@ -124,6 +124,11 @@ pub enum Refusal {
          coin payment"
     )]
     Expiry(Box<TransactionExpiration>),
+    #[error(
+        "expiry window starts at epoch {start}, more than one epoch after the latest checkpoint \
+         epoch {epoch}"
+    )]
+    WindowStartsLate { start: u64, epoch: u64 },
 }
 
 pub(crate) async fn simulate(client: &mut Client, draft: &Draft) -> anyhow::Result<Transaction> {
@@ -161,7 +166,12 @@ pub(crate) async fn simulate(client: &mut Client, draft: &Draft) -> anyhow::Resu
         .map_err(|e| anyhow::anyhow!("undecodable simulated transaction: {e}"))
 }
 
-pub(crate) fn check(draft: &Draft, chain: Digest, simulated: &Transaction) -> Result<(), Refusal> {
+pub(crate) fn check(
+    draft: &Draft,
+    chain: Digest,
+    checkpoint_epoch: Option<u64>,
+    simulated: &Transaction,
+) -> Result<(), Refusal> {
     if simulated.kind.to_bcs().ok().as_deref() != Some(draft.kind_bcs.as_slice()) {
         return Err(Refusal::KindChanged);
     }
@@ -186,7 +196,21 @@ pub(crate) fn check(draft: &Draft, chain: Digest, simulated: &Transaction) -> Re
     if !expiry_allowed(&simulated.expiration, chain, gas) {
         return Err(Refusal::Expiry(Box::new(simulated.expiration.clone())));
     }
+    if let Some((start, epoch)) = window_start(&simulated.expiration)
+        .zip(checkpoint_epoch)
+        .filter(|(start, epoch)| *start > epoch.saturating_add(1))
+    {
+        return Err(Refusal::WindowStartsLate { start, epoch });
+    }
     Ok(())
+}
+
+fn window_start(expiration: &TransactionExpiration) -> Option<u64> {
+    match expiration {
+        TransactionExpiration::ValidDuring { min_epoch, .. }
+        | TransactionExpiration::Validity { min_epoch, .. } => *min_epoch,
+        _ => None,
+    }
 }
 
 fn expiry_allowed(expiration: &TransactionExpiration, chain: Digest, gas: &GasPayment) -> bool {
@@ -269,7 +293,7 @@ mod tests {
     #[test]
     fn check_refuses_what_the_draft_did_not_ask_for() {
         let draft = draft();
-        assert_eq!(check(&draft, CHAIN, &honest(&draft)), Ok(()));
+        assert_eq!(check(&draft, CHAIN, Some(4), &honest(&draft)), Ok(()));
 
         type Rewrite = Box<dyn Fn(&mut Transaction)>;
         let cases: Vec<(Rewrite, Option<Refusal>)> = vec![
@@ -335,13 +359,13 @@ mod tests {
             rewrite(&mut simulated);
             let expected =
                 refusal.unwrap_or_else(|| Refusal::Expiry(Box::new(simulated.expiration.clone())));
-            assert_eq!(check(&draft, CHAIN, &simulated), Err(expected));
+            assert_eq!(check(&draft, CHAIN, Some(4), &simulated), Err(expected));
         }
 
         let mut coin_paid = honest(&draft);
         coin_paid.gas_payment.objects = vec![coin()];
         coin_paid.expiration = TransactionExpiration::None;
-        assert_eq!(check(&draft, CHAIN, &coin_paid), Ok(()));
+        assert_eq!(check(&draft, CHAIN, Some(4), &coin_paid), Ok(()));
 
         let mut restricted = honest(&draft);
         restricted.expiration = TransactionExpiration::Validity {
@@ -356,7 +380,33 @@ mod tests {
                 proposers: vec![0, 3],
             }),
         };
-        assert_eq!(check(&draft, CHAIN, &restricted), Ok(()));
+        assert_eq!(check(&draft, CHAIN, Some(4), &restricted), Ok(()));
+
+        let starting_at = |start: u64| {
+            let mut simulated = honest(&draft);
+            simulated.expiration = window(start, start + 1, CHAIN);
+            simulated
+        };
+        assert_eq!(check(&draft, CHAIN, Some(4), &starting_at(5)), Ok(()));
+        assert_eq!(check(&draft, CHAIN, Some(4), &starting_at(3)), Ok(()));
+        assert_eq!(check(&draft, CHAIN, None, &starting_at(50)), Ok(()));
+        assert_eq!(
+            check(&draft, CHAIN, Some(4), &starting_at(6)),
+            Err(Refusal::WindowStartsLate { start: 6, epoch: 4 })
+        );
+        let TransactionExpiration::Validity {
+            min_epoch,
+            max_epoch,
+            ..
+        } = &mut restricted.expiration
+        else {
+            unreachable!()
+        };
+        (*min_epoch, *max_epoch) = (Some(6), Some(7));
+        assert_eq!(
+            check(&draft, CHAIN, Some(4), &restricted),
+            Err(Refusal::WindowStartsLate { start: 6, epoch: 4 })
+        );
     }
 
     #[test]

@@ -358,17 +358,7 @@ impl HashiClient {
     /// (the Hashi epoch): the two differ exactly while a reconfiguration is
     /// pending or overdue, which is what `reconfig::abort_reconfig` keys on.
     pub async fn fetch_sui_epoch(&self) -> Result<u64> {
-        use sui_rpc::proto::sui::rpc::v2::GetServiceInfoRequest;
-
-        let info = self
-            .onchain_state
-            .client()
-            .ledger_client()
-            .get_service_info(GetServiceInfoRequest::default())
-            .await
-            .context("fetching Sui's current epoch")?
-            .into_inner();
-        Ok(info.epoch())
+        crate::sui_rpc_client::fetch_sui_epoch(&mut self.onchain_state.client()).await
     }
 
     /// Fetch current epoch from on-chain state
