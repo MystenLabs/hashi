@@ -216,8 +216,17 @@ async fn cancel(config: &CliConfig, tx_opts: &TxOptions, request_id: &str) -> Re
     // v2-committed request would destroy a request its live withdrawal txn
     // still references.
     let (_onchain, call_package) = super::resolve_active_call_package(config, hashi_ids).await?;
-    let builder =
-        crate::sui_tx_executor::build_cancel_withdrawal(hashi_ids, call_package, &req_addr, sender);
+    let mut client = crate::sui_rpc_client::new_sui_rpc_client(&config.sui_rpc_url)?;
+    let hashi_initial_shared_version =
+        crate::cli::client::fetch_initial_shared_version(&mut client, hashi_ids.hashi_object_id)
+            .await?;
+    let builder = crate::sui_tx_executor::build_cancel_withdrawal(
+        hashi_ids,
+        hashi_initial_shared_version,
+        call_package,
+        &req_addr,
+        sender,
+    );
 
     match tx_opts.mode() {
         TxMode::SerializeUnsigned => print_info("Building unsigned withdrawal cancellation..."),
@@ -225,7 +234,6 @@ async fn cancel(config: &CliConfig, tx_opts: &TxOptions, request_id: &str) -> Re
         TxMode::Execute => print_info("Cancelling withdrawal..."),
     }
 
-    let mut client = crate::sui_rpc_client::new_sui_rpc_client(&config.sui_rpc_url)?;
     let outcome = crate::sui_tx_executor::finalize(
         &mut client,
         signer.as_ref(),

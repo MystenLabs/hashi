@@ -849,6 +849,7 @@ impl MpcService {
         let p2p_channel = RpcP2PChannel::new(onchain_state.clone(), target_epoch, MPC_LABEL_DKG);
         let mut tob_channel = SuiTobSessionChannel::new(
             self.inner.config.hashi_ids(),
+            self.inner.config.sui_chain_digest()?,
             onchain_state,
             target_epoch,
             None,
@@ -892,6 +893,7 @@ impl MpcService {
         let onchain_state_for_certs = onchain_state.clone();
         let mut tob_channel = SuiTobSessionChannel::new(
             self.inner.config.hashi_ids(),
+            self.inner.config.sui_chain_digest()?,
             onchain_state,
             epoch,
             Some(batch_index),
@@ -1452,6 +1454,14 @@ impl MpcService {
             }
             *next = Some((epoch, batch_index, now() + REPAIR_MIN_INTERVAL));
         }
+        let chain_id = match self.inner.config.sui_chain_digest() {
+            Ok(chain_id) => chain_id,
+            Err(e) => {
+                skip("chain_id_invalid");
+                warn!("repair_missing_batch: {e:#}");
+                return;
+            }
+        };
         let certs = match tob_certificates(
             self.inner.onchain_state(),
             epoch,
@@ -1534,6 +1544,7 @@ impl MpcService {
             RpcP2PChannel::new(onchain_state.clone(), epoch, MPC_LABEL_NONCE_GENERATION);
         let mut tob_channel = SuiTobSessionChannel::new(
             self.inner.config.hashi_ids(),
+            chain_id,
             onchain_state,
             epoch,
             Some(batch_index),
@@ -2352,6 +2363,7 @@ impl MpcService {
             RpcP2PChannel::new(onchain_state.clone(), target_epoch, MPC_LABEL_KEY_ROTATION);
         let mut tob_channel = SuiTobSessionChannel::new(
             self.inner.config.hashi_ids(),
+            self.inner.config.sui_chain_digest()?,
             onchain_state,
             target_epoch,
             None,

@@ -229,11 +229,11 @@ async fn test_upgrade_via_proposal() -> Result<()> {
     info!("version 1 disabled");
 
     let mut builder = TransactionBuilder::new();
-    let hashi_arg = builder.object(
-        ObjectInput::new(hashi_ids.hashi_object_id)
-            .as_shared()
-            .with_mutable(true),
-    );
+    let hashi_arg = builder.object(ObjectInput::shared(
+        hashi_ids.hashi_object_id,
+        hashi_isv,
+        true,
+    ));
     let txid_arg = builder.pure(&Address::ZERO);
     let vout_arg = builder.pure(&0u32);
     let utxo_id = builder.move_call(
@@ -254,11 +254,7 @@ async fn test_upgrade_via_proposal() -> Result<()> {
         ),
         vec![utxo_id, amount_arg, derivation_arg],
     );
-    let clock_arg = builder.object(
-        ObjectInput::new(hashi::sui_tx_executor::SUI_CLOCK_OBJECT_ID)
-            .as_shared()
-            .with_mutable(false),
-    );
+    let clock_arg = builder.object(hashi::sui_tx_executor::clock_input());
     builder.move_call(
         Function::new(
             hashi_ids.package_id,

@@ -18,7 +18,6 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
-use sui_sdk_types::Address;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::debug;
 use tracing::error;
@@ -575,16 +574,9 @@ impl LeaderService {
         use sui_sdk_types::StructTag;
         use sui_sdk_types::TypeTag;
         use sui_transaction_builder::Function;
-        use sui_transaction_builder::ObjectInput;
         use sui_transaction_builder::TransactionBuilder;
 
         let mut executor = SuiTxExecutor::from_hashi(inner.clone())?;
-        let hashi_ids = inner.config.hashi_ids();
-        let hashi_initial_shared_version = crate::cli::client::fetch_initial_shared_version(
-            &mut inner.onchain_state().client(),
-            hashi_ids.hashi_object_id,
-        )
-        .await?;
 
         let mut builder = TransactionBuilder::new();
 
@@ -592,23 +584,12 @@ impl LeaderService {
         // upgrade-introduced type args (e.g. IgnoreMember), which the
         // fullnode's simulate-time resolver cannot inspect on sui >= 1.76
         // unless every shared input is pre-resolved.
-        let hashi_arg = builder.object(
-            ObjectInput::new(hashi_ids.hashi_object_id)
-                .with_version(hashi_initial_shared_version)
-                .as_shared()
-                .with_mutable(true),
-        );
-
-        // Clock object (0x6) - immutable shared object
-        let clock_arg = builder.object(
-            ObjectInput::new(Address::from_static("0x6"))
-                .with_version(1)
-                .as_shared()
-                .with_mutable(false),
-        );
+        let hashi_arg = builder.object(executor.hashi_input().await?);
+        let clock_arg = builder.object(crate::sui_tx_executor::clock_input());
 
         // Add a move call for each expired proposal
         let package_versions = inner.onchain_state().state().package_versions().clone();
+        let mut deletions = 0;
         for proposal in &expired_proposals {
             let proposal_id_arg = builder.pure(&proposal.id);
 
@@ -700,16 +681,17 @@ impl LeaderService {
                 .with_type_args(vec![type_arg]),
                 vec![hashi_arg, proposal_id_arg, clock_arg],
             );
+            deletions += 1;
+        }
+        if deletions == 0 {
+            return Ok(());
         }
 
         let response = executor.execute(builder).await?;
         if !response.transaction().effects().status().success() {
             anyhow::bail!("Transaction failed to delete expired proposals");
         }
-        info!(
-            "Successfully deleted {} expired proposals",
-            expired_proposals.len()
-        );
+        info!("Successfully deleted {deletions} expired proposals");
         Ok(())
     }
 
@@ -1015,6 +997,7 @@ mod tests {
     use hashi_types::bitcoin_txid::BitcoinTxid;
     use hashi_types::move_types::CommitteeSignature;
     use hashi_types::move_types::SigningBatch;
+    use sui_sdk_types::Address;
     use sui_sdk_types::Digest;
 
     /// Helper: build a `UtxoId` from a distinguishing byte and vout.

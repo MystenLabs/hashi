@@ -406,8 +406,13 @@ pub async fn execute_full_upgrade(networks: &mut TestNetworks, exclusive: bool) 
 
     // 5. Execute upgrade + publish + finalize in one PTB
     tracing::info!("executing upgrade (execute + publish + finalize in one PTB)...");
-    let upgrade_tx =
-        build_upgrade_execution_transaction(hashi_ids, current_package_id, proposal_id, compiled);
+    let upgrade_tx = build_upgrade_execution_transaction(
+        hashi_ids,
+        hashi_initial_shared_version,
+        current_package_id,
+        proposal_id,
+        compiled,
+    );
     let upgrade_resp = executors[0].execute(upgrade_tx).await?;
     anyhow::ensure!(
         upgrade_resp.transaction().effects().status().success(),

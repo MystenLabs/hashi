@@ -193,8 +193,13 @@ async fn request(
     // is disabled.
     let (_onchain, call_package) = super::resolve_active_call_package(config, hashi_ids).await?;
 
+    let mut client = crate::sui_rpc_client::new_sui_rpc_client(&config.sui_rpc_url)?;
+    let hashi_initial_shared_version =
+        crate::cli::client::fetch_initial_shared_version(&mut client, hashi_ids.hashi_object_id)
+            .await?;
     let builder = crate::sui_tx_executor::build_create_deposit_request(
         hashi_ids,
+        hashi_initial_shared_version,
         call_package,
         txid_address,
         vout,
@@ -208,7 +213,6 @@ async fn request(
         TxMode::Execute => print_info("Submitting deposit request on Sui..."),
     }
 
-    let mut client = crate::sui_rpc_client::new_sui_rpc_client(&config.sui_rpc_url)?;
     let outcome = crate::sui_tx_executor::finalize(
         &mut client,
         signer.as_ref(),

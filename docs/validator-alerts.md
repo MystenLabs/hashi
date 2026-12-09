@@ -3,19 +3,24 @@
 Recommended Prometheus alerts for hashi validator operators. A ready-to-use
 rules file lives at [`monitoring/validator-alerts.example.yml`](../monitoring/validator-alerts.example.yml).
 [`monitoring/validator-alerts.test.yml`](../monitoring/validator-alerts.test.yml) has `promtool`
-tests for the peer, pause, MPC work, MPC refusal and nonce batch alerts.
+tests for the peer, pause, MPC work, MPC refusal, nonce batch and Sui transaction refusal
+alerts.
 
 > **On the 1.0 releases.** `mainnet-1.0` and `testnet-1.0` do not export the
-> metrics behind 9 of these rules, so on 1.0 they never fire:
+> metrics behind 10 of these rules, so on 1.0 they never fire:
 > `HashiWithdrawalFailsBitcoinScripts`, `HashiWithdrawalCheckBlind`,
 > `HashiSigningRequestedWhilePaused`, `HashiMpcPeerRefused`,
 > `HashiMpcPeersRefusedAtOnce`, `HashiMpcStoredRowsRefused`,
-> `HashiMpcWorkUnguarded`, `HashiTobWritesUntracked` and
+> `HashiMpcWorkUnguarded`, `HashiSuiTxRefused`, `HashiTobWritesUntracked` and
 > `HashiTobBucketIdMismatch`. `HashiPeerShed` and `HashiPeersShedAtOnce` see
 > only `hashi_peer_requests_shed_total` on 1.0. Loading the rules is safe, but
 > don't count on these alerts until you run a later release. See
 > [Monitoring](../design/docs/validators/monitoring.mdx) for the matching
 > metric notes.
+
+> **`HashiSuiTxRefused` needs a release later than 1.1.** `testnet-1.1` does not
+> export `hashi_sui_tx_refused_total` either. Check that your node's metrics
+> include it before relying on this alert.
 
 Two principles shape this list:
 
@@ -38,6 +43,7 @@ Two principles shape this list:
 | Task wedged             | `time() - hashi_task_last_iteration_timestamp_seconds > 600`          | Each labeled task loop (`state_watcher`, `leader_loop`, `mpc_service`) records a heartbeat at least every 15s when idle, and `mpc_service` also records them while it waits for presignature certificates. A stale heartbeat catches a task that is deadlocked, blocked on a call that never returns, or stuck retrying a failed DKG or key rotation, inside an otherwise-alive process. |
 | Reconfig not tracking   | `hashi_epoch < hashi_sui_epoch` for 30m | Hashi reconfigures at every Sui epoch change and a reconfiguration normally finishes within minutes, so the threshold holds whatever the network's epoch length. The rule also fires, as intended, before genesis and while governance holds reconfiguration (`hashi_reconfig_hold` at 1). With nothing pending (`hashi_reconfig_in_progress` at 0), for example after a hold is cleared, Hashi waits for the next Sui epoch unless someone runs `hashi committee start-reconfig` (see [Stuck reconfigurations](../design/docs/validators/epoch-changes.mdx#stuck-reconfigurations)). Otherwise check the operator channel before assuming local fault. |
 | Low gas                 | `hashi_sui_balance < 1e9`                                             | Below 1 SUI the operator wallet is close to unable to submit. Refill.                                                                                                                                                     |
+| Sui transaction refused | `hashi_sui_tx_refused_total > 0` | Your node refused to sign a Sui transaction because its endpoint's simulation changed the transaction the node built, or chose gas or expiry outside the node's limits, and it cannot write to Sui while this continues. The error log names the check that failed. If only your node fires, switch to another Sui endpoint and restart. If many nodes fire at once, the cause is shared: a hashi or Sui release, a reference gas price above 10,000 MIST, or a shared endpoint provider; tell the operator channel. Only a restart clears this alert, and it fires again at the next refusal if the cause remains. |
 | Binary behind chain     | `hashi_package_version_unsupported == 1`                              | The chain moved to a package version this binary does not implement; autonomous writes are halted. Upgrade the binary immediately.                                                                                        |
 | Database poisoned       | `hashi_db_poisoned == 1`                                              | fjall refuses every write after a failed flush or fsync (usually a full disk) until the process restarts, while reads and signing carry on looking healthy. Free the disk, then restart.                                  |
 | Crash looping           | `changes(process_start_time_seconds{job="<your-node>"}[1h]) > 3`      | Uses the standard process exporter if you run one; any restart-count source works.                                                                                                                                        |
@@ -160,7 +166,7 @@ Dashboard-worthy but **not** alerts:
 | `hashi_kyoto_*` | node |
 | `hashi_deposit_outpoint_confirmations` | node |
 | `hashi_latest_checkpoint_*`, `hashi_task_last_iteration_timestamp_seconds` | node |
-| `hashi_sui_balance`, `hashi_package_version_*`, `hashi_is_leader`, `hashi_leader_checkpoints_total`, `hashi_force_run_as_leader` | node |
+| `hashi_sui_balance`, `hashi_sui_tx_refused_total`, `hashi_package_version_*`, `hashi_is_leader`, `hashi_leader_checkpoints_total`, `hashi_force_run_as_leader` | node |
 | `hashi_withdrawal_commitment_left_out_total` | node (counts only while leading) |
 | `hashi_db_*` | node |
 | `hashi_withdrawal_bitcoin_check_*` | node |

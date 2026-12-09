@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use hashi_types::move_types::ProtocolType;
 use sui_crypto::simple::SimpleKeypair;
 use sui_sdk_types::Address;
+use sui_sdk_types::Digest;
 use thiserror::Error;
 
 use super::ChannelError;
@@ -69,6 +70,7 @@ impl From<TobError> for ChannelError {
 
 pub struct SuiTobSessionChannel {
     hashi_ids: HashiIds,
+    chain_id: Digest,
     onchain_state: OnchainState,
     epoch: u64,
     batch_index: Option<u32>,
@@ -85,6 +87,7 @@ pub struct SuiTobSessionChannel {
 impl SuiTobSessionChannel {
     pub fn new(
         hashi_ids: HashiIds,
+        chain_id: Digest,
         onchain_state: OnchainState,
         epoch: u64,
         batch_index: Option<u32>,
@@ -93,6 +96,7 @@ impl SuiTobSessionChannel {
     ) -> Self {
         Self {
             hashi_ids,
+            chain_id,
             onchain_state,
             epoch,
             batch_index,
@@ -118,6 +122,7 @@ impl SuiTobSessionChannel {
         )
         .with_timeout(TX_CONFIRMATION_TIMEOUT)
         .with_onchain_state(&self.onchain_state)
+        .with_chain_id(self.chain_id)
     }
 }
 

@@ -480,6 +480,71 @@ tests:
         alertname: HashiNonceBatchSkipped
         exp_alerts: []
 
+  - name: a-refused-sui-transaction-alerts-until-a-restart
+    interval: 1m
+    input_series:
+      - series: 'hashi_sui_tx_refused_total{instance="n1",job="hashi"}'
+        values: '0x59 1x180'
+    alert_rule_test:
+      - eval_time: 59m
+        alertname: HashiSuiTxRefused
+        exp_alerts: []
+      - eval_time: 65m
+        alertname: HashiSuiTxRefused
+        exp_alerts:
+          - exp_labels: {instance: n1, job: hashi, severity: critical}
+            exp_annotations:
+              summary: refused to sign the Sui endpoint's simulated transaction
+              description: &sui_tx_refused >-
+                The Sui endpoint's simulation changed the transaction this node
+                built, or chose gas or expiry outside the node's limits, so the
+                node did not sign it, and while this continues the node cannot
+                write to Sui. The error log names the check that failed. If only
+                this node fires, switch to another Sui endpoint and restart. If
+                many nodes fire at once, the cause is shared: a hashi or Sui
+                release, a reference gas price above 10,000 MIST, or a shared
+                endpoint provider; tell the operator channel. Only a restart
+                clears this alert, and it fires again at the next refusal if the
+                cause remains.
+      - eval_time: 200m
+        alertname: HashiSuiTxRefused
+        exp_alerts:
+          - exp_labels: {instance: n1, job: hashi, severity: critical}
+            exp_annotations:
+              summary: refused to sign the Sui endpoint's simulated transaction
+              description: *sui_tx_refused
+
+  - name: a-sui-transaction-refused-before-the-first-scrape-alerts-at-once
+    interval: 1m
+    input_series:
+      - series: 'hashi_sui_tx_refused_total{instance="n1",job="hashi"}'
+        values: '1x30'
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: HashiSuiTxRefused
+        exp_alerts:
+          - exp_labels: {instance: n1, job: hashi, severity: critical}
+            exp_annotations:
+              summary: refused to sign the Sui endpoint's simulated transaction
+              description: *sui_tx_refused
+
+  - name: a-restart-clears-the-sui-transaction-refusal-alert
+    interval: 1m
+    input_series:
+      - series: 'hashi_sui_tx_refused_total{instance="n1",job="hashi"}'
+        values: '5x99 _x3 0x29'
+    alert_rule_test:
+      - eval_time: 99m
+        alertname: HashiSuiTxRefused
+        exp_alerts:
+          - exp_labels: {instance: n1, job: hashi, severity: critical}
+            exp_annotations:
+              summary: refused to sign the Sui endpoint's simulated transaction
+              description: *sui_tx_refused
+      - eval_time: 110m
+        alertname: HashiSuiTxRefused
+        exp_alerts: []
+
   - name: mpc-peer-refused-in-its-first-sample
     interval: 1m
     input_series:

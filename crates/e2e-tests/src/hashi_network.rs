@@ -15,7 +15,6 @@ use sui_rpc::proto::sui::rpc::v2::GetServiceInfoRequest;
 use sui_sdk_types::Address;
 use sui_sdk_types::Identifier;
 use sui_transaction_builder::Function;
-use sui_transaction_builder::ObjectInput;
 use sui_transaction_builder::TransactionBuilder;
 use tracing::debug;
 
@@ -796,11 +795,7 @@ pub async fn update_tls_public_key(
 
     let mut builder = TransactionBuilder::new();
 
-    let hashi_arg = builder.object(
-        ObjectInput::new(hashi_ids.hashi_object_id)
-            .as_shared()
-            .with_mutable(true),
-    );
+    let hashi_arg = builder.object(executor.hashi_input().await?);
     let validator_address_arg = builder.pure(&validator_address);
     let tls_key_arg = builder.pure(&tls_key.as_bytes().to_vec());
 

@@ -29,6 +29,11 @@
 //! let response = executor.execute(builder).await?;
 //! ```
 
+mod draft_check;
+
+pub use draft_check::Refusal;
+pub use draft_check::SimulatedExecutionFailure;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -236,7 +241,9 @@ use sui_rpc::proto::sui::rpc::v2::GetObjectRequest;
 use sui_rpc::proto::sui::rpc::v2::GetServiceInfoRequest;
 use sui_rpc::proto::sui::rpc::v2::Object;
 use sui_rpc::proto::sui::rpc::v2::changed_object::IdOperation;
+use sui_rpc::proto::sui::rpc::v2::owner::OwnerKind;
 use sui_sdk_types::Address;
+use sui_sdk_types::Digest;
 use sui_sdk_types::Identifier;
 use sui_sdk_types::StructTag;
 use sui_sdk_types::Transaction;
@@ -247,11 +254,11 @@ use sui_transaction_builder::Function;
 use sui_transaction_builder::ObjectInput;
 use sui_transaction_builder::TransactionBuilder;
 use sui_transaction_builder::intent::Balance as BalanceIntent;
-use sui_transaction_builder::intent::CoinWithBalance;
 
 use crate::Hashi;
 use crate::config::Config;
 use crate::config::HashiIds;
+use crate::metrics::Metrics;
 use crate::mpc::types::CertificateV1;
 use crate::onchain;
 use crate::onchain::OnchainState;
@@ -269,6 +276,14 @@ const MOVE_STDLIB_ADDRESS: Address = Address::from_static("0x1");
 pub const SUI_CLOCK_OBJECT_ID: Address = Address::from_static("0x6");
 pub const SUI_SYSTEM_STATE_OBJECT_ID: Address = Address::from_static("0x5");
 const SUI_RANDOM_OBJECT_ID: Address = Address::from_static("0x8");
+
+pub fn clock_input() -> ObjectInput {
+    ObjectInput::shared(SUI_CLOCK_OBJECT_ID, 1, false)
+}
+
+fn system_state_input() -> ObjectInput {
+    ObjectInput::shared(SUI_SYSTEM_STATE_OBJECT_ID, 1, false)
+}
 
 /// How a built transaction should be finalized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,16 +409,26 @@ impl TransactionExecutionError {
 }
 
 /// The SDK build error behind `e`, if `e` is a [`TxFailure::NotSubmitted`]
-/// wrapping one. [`sign_and_submit`] wraps its build, and the
-/// validator-registration path wraps its own; an unwrapped build error
-/// (such as `finalize`'s serialize-unsigned and dry-run modes produce) is
-/// invisible here.
+/// wrapping one. `finalize`'s execute mode,
+/// [`SuiTxExecutor::execute_unchecked`], and the offline drafts of
+/// [`SuiTxExecutor::execute`] and validator registration wrap their builds;
+/// an unwrapped build error (such as `finalize`'s serialize-unsigned and
+/// dry-run modes produce) is invisible here.
 fn builder_error(e: &anyhow::Error) -> Option<&sui_transaction_builder::Error> {
     match e.downcast_ref::<TxFailure>()? {
         TxFailure::NotSubmitted(inner) => inner.downcast_ref(),
         TxFailure::Submit(_) | TxFailure::Rejected { .. } => None,
     }
 }
+
+fn simulated_execution_failure(e: &anyhow::Error) -> Option<&SimulatedExecutionFailure> {
+    match e.downcast_ref::<TxFailure>() {
+        Some(TxFailure::NotSubmitted(inner)) => inner.downcast_ref(),
+        Some(TxFailure::Submit(_) | TxFailure::Rejected { .. }) => None,
+        None => e.downcast_ref(),
+    }
+}
+
 /// Return the structured execution error from either transaction simulation or
 /// an executed transaction's failed status.
 pub(crate) fn transaction_execution_error(
@@ -414,6 +439,9 @@ pub(crate) fn transaction_execution_error(
     }
     if let Some(TxFailure::Rejected { status, .. }) = err.downcast_ref::<TxFailure>() {
         return status.error_opt();
+    }
+    if let Some(failure) = simulated_execution_failure(err) {
+        return Some(failure.execution_error());
     }
     match builder_error(err) {
         Some(sui_transaction_builder::Error::SimulationFailure(failure)) => {
@@ -463,9 +491,9 @@ pub(crate) fn move_abort_name(err: &anyhow::Error) -> Option<String> {
     }
 }
 
-/// Whether `e` is a failure of transaction *execution* (a failed simulation
-/// inside the SDK build, or a failed on-chain status) rather than of building
-/// or submitting the transaction. [`SuiTxExecutor::execute_destroy_tob_certs`]
+/// Whether `e` is a failure of transaction *execution* (a failed simulation,
+/// or a failed on-chain status) rather than of building or submitting the
+/// transaction. [`SuiTxExecutor::execute_destroy_tob_certs`]
 /// splits a failing chunk only on these: only execution can reject a chunk
 /// for its size, so a build or transport failure is propagated as is.
 fn is_execution_failure(e: &anyhow::Error) -> bool {
@@ -474,6 +502,7 @@ fn is_execution_failure(e: &anyhow::Error) -> bool {
             e.downcast_ref::<TxFailure>(),
             Some(TxFailure::Rejected { .. })
         )
+        || simulated_execution_failure(e).is_some()
         || matches!(
             builder_error(e),
             Some(sui_transaction_builder::Error::SimulationFailure(_))
@@ -542,25 +571,54 @@ pub async fn finalize(
                     "cannot execute transaction: no keypair configured"
                 ))
             })?;
-            let response = sign_and_submit(client, signer, builder, timeout).await?;
+            let transaction = builder
+                .build(client)
+                .await
+                .map_err(|e| TxFailure::NotSubmitted(e.into()))?;
+            let response = sign_and_submit(client, signer, transaction, timeout).await?;
             ensure_success(&response)?;
             Ok(TxOutcome::Executed(Box::new(response)))
         }
     }
 }
 
-/// Build, sign and submit `builder`, waiting for the checkpoint. Returns the
+async fn checked_transaction(
+    client: &mut Client,
+    draft: &draft_check::Draft,
+    chain: Digest,
+    metrics: Option<&Metrics>,
+) -> anyhow::Result<Transaction> {
+    let transaction = draft_check::simulate(client, draft).await?;
+    if let Err(refusal) = draft_check::check(draft, chain, &transaction) {
+        if let Some(metrics) = metrics {
+            metrics.sui_tx_refused_total.inc();
+        }
+        let simulated_kind = matches!(refusal, Refusal::KindChanged).then(|| {
+            format!("{:?}", transaction.kind)
+                .chars()
+                .take(4096)
+                .collect::<String>()
+        });
+        tracing::error!(
+            %refusal,
+            sender = %draft.sender(),
+            digest = %transaction.digest(),
+            ?simulated_kind,
+            "refusing to sign a simulated transaction"
+        );
+        return Err(refusal.into());
+    }
+    Ok(transaction)
+}
+
+/// Sign and submit `transaction`, waiting for the checkpoint. Returns the
 /// response even if execution failed: the executor's callers classify that.
 async fn sign_and_submit(
     client: &mut Client,
     signer: &SimpleKeypair,
-    builder: TransactionBuilder,
+    transaction: Transaction,
     timeout: Duration,
 ) -> anyhow::Result<ExecuteTransactionResponse> {
-    let transaction = builder
-        .build(client)
-        .await
-        .map_err(|e| TxFailure::NotSubmitted(e.into()))?;
     let signature = signer
         .sign_transaction(&transaction)
         .map_err(|e| TxFailure::NotSubmitted(e.into()))?;
@@ -590,10 +648,6 @@ fn ensure_success(response: &ExecuteTransactionResponse) -> Result<(), TxFailure
 }
 
 /// A reusable executor for submitting Sui transactions.
-///
-/// Uses `TransactionBuilder::build()` with the Sui RPC client to handle
-/// dry-running, gas selection, budget calculation, and object version resolution
-/// automatically.
 pub struct SuiTxExecutor {
     client: Client,
     signer: SimpleKeypair,
@@ -609,6 +663,9 @@ pub struct SuiTxExecutor {
     /// version-gated and call `hashi_ids.package_id`, the *original* package,
     /// so on an upgraded chain they run v1 bytecode.
     onchain_state: Option<OnchainState>,
+    chain_id: Option<Digest>,
+    hashi_initial_shared_version: Option<u64>,
+    random_initial_shared_version: Option<u64>,
 }
 
 impl SuiTxExecutor {
@@ -620,6 +677,9 @@ impl SuiTxExecutor {
             hashi_ids,
             timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
             onchain_state: None,
+            chain_id: None,
+            hashi_initial_shared_version: None,
+            random_initial_shared_version: None,
         }
     }
 
@@ -631,7 +691,8 @@ impl SuiTxExecutor {
     /// version.
     pub fn from_config(config: &Config, onchain_state: &OnchainState) -> anyhow::Result<Self> {
         let signer = config.operator_private_key()?;
-        let mut executor = Self::new(onchain_state.client(), signer, config.hashi_ids());
+        let mut executor = Self::new(onchain_state.client(), signer, config.hashi_ids())
+            .with_chain_id(config.sui_chain_digest()?);
         executor.onchain_state = Some(onchain_state.clone());
         Ok(executor)
     }
@@ -661,6 +722,62 @@ impl SuiTxExecutor {
         self
     }
 
+    pub fn with_chain_id(mut self, chain_id: Digest) -> Self {
+        self.chain_id = Some(chain_id);
+        self
+    }
+
+    async fn chain_id(&mut self) -> anyhow::Result<Digest> {
+        if let Some(chain_id) = self.chain_id {
+            return Ok(chain_id);
+        }
+        let chain_id = self
+            .client
+            .ledger_client()
+            .get_service_info(GetServiceInfoRequest::default())
+            .await?
+            .into_inner()
+            .chain_id()
+            .parse()?;
+        self.chain_id = Some(chain_id);
+        Ok(chain_id)
+    }
+
+    async fn hashi_initial_shared_version(&mut self) -> anyhow::Result<u64> {
+        if let Some(version) = self.hashi_initial_shared_version {
+            return Ok(version);
+        }
+        let version = crate::cli::client::fetch_initial_shared_version(
+            &mut self.client,
+            self.hashi_ids.hashi_object_id,
+        )
+        .await?;
+        Ok(*self.hashi_initial_shared_version.insert(version))
+    }
+
+    pub async fn hashi_input(&mut self) -> anyhow::Result<ObjectInput> {
+        let version = self.hashi_initial_shared_version().await?;
+        Ok(ObjectInput::shared(
+            self.hashi_ids.hashi_object_id,
+            version,
+            true,
+        ))
+    }
+
+    async fn random_input(&mut self) -> anyhow::Result<ObjectInput> {
+        let version = match self.random_initial_shared_version {
+            Some(version) => version,
+            None => *self.random_initial_shared_version.insert(
+                crate::cli::client::fetch_initial_shared_version(
+                    &mut self.client,
+                    SUI_RANDOM_OBJECT_ID,
+                )
+                .await?,
+            ),
+        };
+        Ok(ObjectInput::shared(SUI_RANDOM_OBJECT_ID, version, false))
+    }
+
     /// Get the sender address (derived from the signer's public key).
     pub fn sender(&self) -> Address {
         self.signer.verifying_key().derive_address()
@@ -676,13 +793,9 @@ impl SuiTxExecutor {
     // Generic execution methods
     // ========================================================================
 
-    /// Execute a transaction built with `TransactionBuilder`.
-    ///
-    /// This method sets the sender on the builder and uses `build()` with the client,
-    /// which handles dry-running the transaction, setting a budget, doing coin selection,
-    /// and resolving object versions/digests automatically.
-    ///
-    /// Note: The builder is consumed because `TransactionBuilder::build()` takes ownership.
+    /// Execute a transaction built with `TransactionBuilder`, whose inputs
+    /// must all be resolved. The endpoint's simulation chooses gas and expiry,
+    /// and is signed only if it passes [`Refusal`]'s checks against the draft.
     #[tracing::instrument(
         level = "debug",
         skip_all,
@@ -690,8 +803,46 @@ impl SuiTxExecutor {
     )]
     pub async fn execute(
         &mut self,
+        builder: TransactionBuilder,
+    ) -> anyhow::Result<ExecuteTransactionResponse> {
+        self.ensure_supported_version()?;
+        let draft =
+            draft_check::Draft::new(builder, self.sender()).map_err(TxFailure::NotSubmitted)?;
+        let chain_id = self.chain_id().await.map_err(TxFailure::NotSubmitted)?;
+        let metrics = self.metrics();
+        let transaction =
+            checked_transaction(&mut self.client, &draft, chain_id, metrics.as_deref())
+                .await
+                .map_err(TxFailure::NotSubmitted)?;
+        self.sign_and_submit(transaction).await
+    }
+
+    #[tracing::instrument(
+        level = "debug",
+        skip_all,
+        fields(sui_digest = tracing::field::Empty),
+    )]
+    pub async fn execute_unchecked(
+        &mut self,
         mut builder: TransactionBuilder,
     ) -> anyhow::Result<ExecuteTransactionResponse> {
+        self.ensure_supported_version()?;
+        builder.set_sender(self.sender());
+        let transaction = builder
+            .build(&mut self.client)
+            .await
+            .map_err(|e| TxFailure::NotSubmitted(e.into()))?;
+        self.sign_and_submit(transaction).await
+    }
+
+    fn metrics(&self) -> Option<Arc<Metrics>> {
+        self.onchain_state
+            .as_ref()
+            .and_then(OnchainState::metrics)
+            .cloned()
+    }
+
+    fn ensure_supported_version(&self) -> anyhow::Result<()> {
         // Node-internal executors refuse to submit when the chain is running
         // package versions this binary doesn't support — fail fast rather than
         // burn a doomed transaction (the on-chain `assert_version_enabled` would
@@ -706,10 +857,15 @@ impl SuiTxExecutor {
                 );
             }
         }
+        Ok(())
+    }
 
-        builder.set_sender(self.sender());
+    async fn sign_and_submit(
+        &mut self,
+        transaction: Transaction,
+    ) -> anyhow::Result<ExecuteTransactionResponse> {
         let response =
-            sign_and_submit(&mut self.client, &self.signer, builder, self.timeout).await?;
+            sign_and_submit(&mut self.client, &self.signer, transaction, self.timeout).await?;
 
         tracing::Span::current().record(
             "sui_digest",
@@ -741,22 +897,14 @@ impl SuiTxExecutor {
         let mut builder = TransactionBuilder::new();
         let package_id = self.active_call_package_id();
 
-        let hashi_arg = builder.object(
-            ObjectInput::new(self.hashi_ids.hashi_object_id)
-                .as_shared()
-                .with_mutable(true),
-        );
+        let hashi_arg = builder.object(self.hashi_input().await?);
         let request_id_arg = builder.pure(&deposit_request.id);
         let cert_arg = build_committee_signature_arg(
             &mut builder,
             package_id,
             signed_message.committee_signature(),
         );
-        let clock_arg = builder.object(
-            ObjectInput::new(SUI_CLOCK_OBJECT_ID)
-                .as_shared()
-                .with_mutable(false),
-        );
+        let clock_arg = builder.object(clock_input());
 
         builder.move_call(
             Function::new(
@@ -794,17 +942,9 @@ impl SuiTxExecutor {
     pub async fn execute_confirm_deposit(&mut self, request_id: Address) -> anyhow::Result<u64> {
         let mut builder = TransactionBuilder::new();
 
-        let hashi_arg = builder.object(
-            ObjectInput::new(self.hashi_ids.hashi_object_id)
-                .as_shared()
-                .with_mutable(true),
-        );
+        let hashi_arg = builder.object(self.hashi_input().await?);
         let request_id_arg = builder.pure(&request_id);
-        let clock_arg = builder.object(
-            ObjectInput::new(SUI_CLOCK_OBJECT_ID)
-                .as_shared()
-                .with_mutable(false),
-        );
+        let clock_arg = builder.object(clock_input());
 
         builder.move_call(
             Function::new(
@@ -845,16 +985,8 @@ impl SuiTxExecutor {
         let mut builder = TransactionBuilder::new();
         let package_id = self.active_call_package_id();
 
-        let hashi_arg = builder.object(
-            ObjectInput::new(self.hashi_ids.hashi_object_id)
-                .as_shared()
-                .with_mutable(true),
-        );
-        let clock_arg = builder.object(
-            ObjectInput::new(SUI_CLOCK_OBJECT_ID)
-                .as_shared()
-                .with_mutable(false),
-        );
+        let hashi_arg = builder.object(self.hashi_input().await?);
+        let clock_arg = builder.object(clock_input());
 
         // Add a move call for each expired deposit request
         for deposit_request in expired_requests {
@@ -900,8 +1032,10 @@ impl SuiTxExecutor {
         amount_sats: u64,
         derivation_path: Option<Address>,
     ) -> anyhow::Result<Address> {
+        let hashi_initial_shared_version = self.hashi_initial_shared_version().await?;
         let builder = build_create_deposit_request(
             self.hashi_ids,
+            hashi_initial_shared_version,
             self.active_call_package_id(),
             txid,
             vout,
@@ -945,16 +1079,8 @@ impl SuiTxExecutor {
         let mut builder = TransactionBuilder::new();
         let package_id = self.active_call_package_id();
 
-        let hashi_arg = builder.object(
-            ObjectInput::new(self.hashi_ids.hashi_object_id)
-                .as_shared()
-                .with_mutable(true),
-        );
-        let clock_arg = builder.object(
-            ObjectInput::new(SUI_CLOCK_OBJECT_ID)
-                .as_shared()
-                .with_mutable(false),
-        );
+        let hashi_arg = builder.object(self.hashi_input().await?);
+        let clock_arg = builder.object(clock_input());
 
         for &(vout, amount_sats) in utxos {
             let txid_arg = builder.pure(&txid);
@@ -1046,16 +1172,8 @@ impl SuiTxExecutor {
         let mut builder = TransactionBuilder::new();
         let package_id = self.active_call_package_id();
 
-        let hashi_arg = builder.object(
-            ObjectInput::new(self.hashi_ids.hashi_object_id)
-                .as_shared()
-                .with_mutable(true),
-        );
-        let clock_arg = builder.object(
-            ObjectInput::new(SUI_CLOCK_OBJECT_ID)
-                .as_shared()
-                .with_mutable(false),
-        );
+        let hashi_arg = builder.object(self.hashi_input().await?);
+        let clock_arg = builder.object(clock_input());
 
         for &(txid, vout, amount_sats) in deposits {
             let txid_arg = builder.pure(&txid);
@@ -1143,7 +1261,7 @@ impl SuiTxExecutor {
             destination_bytes,
         );
 
-        let response = self.execute(builder).await?;
+        let response = self.execute_unchecked(builder).await?;
 
         if !response.transaction().effects().status().success() {
             anyhow::bail!(
@@ -1177,16 +1295,8 @@ impl SuiTxExecutor {
         let mut builder = TransactionBuilder::new();
         let package_id = self.active_call_package_id();
 
-        let hashi_arg = builder.object(
-            ObjectInput::new(self.hashi_ids.hashi_object_id)
-                .as_shared()
-                .with_mutable(true),
-        );
-        let clock_arg = builder.object(
-            ObjectInput::new(SUI_CLOCK_OBJECT_ID)
-                .as_shared()
-                .with_mutable(false),
-        );
+        let hashi_arg = builder.object(self.hashi_input().await?);
+        let clock_arg = builder.object(clock_input());
 
         let btc_type = StructTag::new(
             self.hashi_ids.package_id,
@@ -1227,7 +1337,7 @@ impl SuiTxExecutor {
             );
         }
 
-        let response = self.execute(builder).await?;
+        let response = self.execute_unchecked(builder).await?;
 
         if !response.transaction().effects().status().success() {
             anyhow::bail!(
@@ -1270,16 +1380,8 @@ impl SuiTxExecutor {
     #[tracing::instrument(level = "info", skip_all)]
     pub async fn execute_start_reconfig(&mut self) -> anyhow::Result<()> {
         let mut builder = TransactionBuilder::new();
-        let hashi_arg = builder.object(
-            ObjectInput::new(self.hashi_ids.hashi_object_id)
-                .as_shared()
-                .with_mutable(true),
-        );
-        let sui_system_arg = builder.object(
-            ObjectInput::new(SUI_SYSTEM_STATE_OBJECT_ID)
-                .as_shared()
-                .with_mutable(false),
-        );
+        let hashi_arg = builder.object(self.hashi_input().await?);
+        let sui_system_arg = builder.object(system_state_input());
         builder.move_call(
             Function::new(
                 self.active_call_package_id(),
@@ -1306,11 +1408,7 @@ impl SuiTxExecutor {
     #[tracing::instrument(level = "info", skip_all, fields(epoch))]
     pub async fn execute_abort_reconfig(&mut self, epoch: u64) -> anyhow::Result<()> {
         let mut builder = TransactionBuilder::new();
-        let hashi_arg = builder.object(
-            ObjectInput::new(self.hashi_ids.hashi_object_id)
-                .as_shared()
-                .with_mutable(true),
-        );
+        let hashi_arg = builder.object(self.hashi_input().await?);
         let epoch_arg = builder.pure(&epoch);
         builder.move_call(
             Function::new(
@@ -1343,11 +1441,7 @@ impl SuiTxExecutor {
     ) -> anyhow::Result<()> {
         let mut builder = TransactionBuilder::new();
         let package_id = self.active_call_package_id();
-        let hashi_arg = builder.object(
-            ObjectInput::new(self.hashi_ids.hashi_object_id)
-                .as_shared()
-                .with_mutable(true),
-        );
+        let hashi_arg = builder.object(self.hashi_input().await?);
         // The handoff declares its target so a stale submission fails with a
         // named reconfig abort the classifier understands rather than a bare
         // signature failure (the signed message binds the target already).
@@ -1395,17 +1489,9 @@ impl SuiTxExecutor {
         withdrawal_id: &Address,
     ) -> anyhow::Result<()> {
         let mut builder = TransactionBuilder::new();
-        let hashi_arg = builder.object(
-            ObjectInput::new(self.hashi_ids.hashi_object_id)
-                .as_shared()
-                .with_mutable(true),
-        );
+        let hashi_arg = builder.object(self.hashi_input().await?);
         let withdrawal_id_arg = builder.pure(withdrawal_id);
-        let random_arg = builder.object(
-            ObjectInput::new(SUI_RANDOM_OBJECT_ID)
-                .as_shared()
-                .with_mutable(false),
-        );
+        let random_arg = builder.object(self.random_input().await?);
         builder.move_call(
             Function::new(
                 self.active_call_package_id(),
@@ -1435,6 +1521,7 @@ impl SuiTxExecutor {
     ) -> anyhow::Result<Option<u64>> {
         let sender = self.signer.verifying_key().derive_address();
         let call_package = self.active_call_package_id();
+        let metrics = self.metrics();
         let transaction = build_validator_tx(
             &mut self.client,
             &self.hashi_ids,
@@ -1445,6 +1532,7 @@ impl SuiTxExecutor {
             next_epoch_encryption_public_key,
             next_epoch_signing_key,
             allow_first_registration,
+            metrics.as_deref(),
         )
         .await
         .map_err(TxFailure::NotSubmitted)?;
@@ -1512,11 +1600,10 @@ impl SuiTxExecutor {
 
         let mut builder = TransactionBuilder::new();
 
-        // Build inputs for the move call - server will resolve shared object version
         let hashi_arg = builder.object(
-            ObjectInput::new(self.hashi_ids.hashi_object_id)
-                .as_shared()
-                .with_mutable(true),
+            self.hashi_input()
+                .await
+                .map_err(SubmitCertError::NotSubmitted)?,
         );
         let epoch_arg = builder.pure(&epoch);
         let mut args = vec![hashi_arg, epoch_arg];
@@ -1527,11 +1614,7 @@ impl SuiTxExecutor {
         let message_hash_arg = builder.pure(&message_hash);
         let package_id = self.active_call_package_id();
         let cert_arg = build_committee_signature_arg(&mut builder, package_id, committee_sig);
-        let clock_arg = builder.object(
-            ObjectInput::new(SUI_CLOCK_OBJECT_ID)
-                .as_shared()
-                .with_mutable(false),
-        );
+        let clock_arg = builder.object(clock_input());
         args.extend([dealer_arg, message_hash_arg, cert_arg, clock_arg]);
         builder.move_call(
             Function::new(
@@ -1572,18 +1655,10 @@ impl SuiTxExecutor {
         let mut builder = TransactionBuilder::new();
         let package_id = self.active_call_package_id();
 
-        let hashi_arg = builder.object(
-            ObjectInput::new(self.hashi_ids.hashi_object_id)
-                .as_shared()
-                .with_mutable(true),
-        );
+        let hashi_arg = builder.object(self.hashi_input().await?);
         let request_id_arg = builder.pure(&request_id);
         let cert_arg = build_committee_signature_arg(&mut builder, package_id, cert);
-        let clock_arg = builder.object(
-            ObjectInput::new(SUI_CLOCK_OBJECT_ID)
-                .as_shared()
-                .with_mutable(false),
-        );
+        let clock_arg = builder.object(clock_input());
 
         builder.move_call(
             Function::new(
@@ -1625,11 +1700,7 @@ impl SuiTxExecutor {
         let mut builder = TransactionBuilder::new();
         let package_id = self.active_call_package_id();
 
-        let hashi_arg = builder.object(
-            ObjectInput::new(self.hashi_ids.hashi_object_id)
-                .as_shared()
-                .with_mutable(true),
-        );
+        let hashi_arg = builder.object(self.hashi_input().await?);
 
         let requests_arg = builder.pure(&approval.request_ids);
 
@@ -1686,16 +1757,8 @@ impl SuiTxExecutor {
         let txid_arg = builder.pure(&approval.txid);
         let cert_arg = build_committee_signature_arg(&mut builder, package_id, cert);
 
-        let clock_arg = builder.object(
-            ObjectInput::new(SUI_CLOCK_OBJECT_ID)
-                .as_shared()
-                .with_mutable(false),
-        );
-        let random_arg = builder.object(
-            ObjectInput::new(SUI_RANDOM_OBJECT_ID)
-                .as_shared()
-                .with_mutable(false),
-        );
+        let clock_arg = builder.object(clock_input());
+        let random_arg = builder.object(self.random_input().await?);
 
         builder.move_call(
             Function::new(
@@ -1737,19 +1800,11 @@ impl SuiTxExecutor {
     ) -> anyhow::Result<()> {
         let mut builder = TransactionBuilder::new();
         let package_id = self.active_call_package_id();
-        let hashi_arg = builder.object(
-            ObjectInput::new(self.hashi_ids.hashi_object_id)
-                .as_shared()
-                .with_mutable(true),
-        );
+        let hashi_arg = builder.object(self.hashi_input().await?);
         let batch_index_arg = builder.pure(&message.batch_index);
         let digest_arg = builder.pure(&message.dealer_set_digest);
         let cert_arg = build_committee_signature_arg(&mut builder, package_id, cert);
-        let random_arg = builder.object(
-            ObjectInput::new(SUI_RANDOM_OBJECT_ID)
-                .as_shared()
-                .with_mutable(false),
-        );
+        let random_arg = builder.object(self.random_input().await?);
         builder.move_call(
             Function::new(
                 package_id,
@@ -1790,11 +1845,7 @@ impl SuiTxExecutor {
         let mut builder = TransactionBuilder::new();
         let package_id = self.active_call_package_id();
 
-        let hashi_arg = builder.object(
-            ObjectInput::new(self.hashi_ids.hashi_object_id)
-                .as_shared()
-                .with_mutable(true),
-        );
+        let hashi_arg = builder.object(self.hashi_input().await?);
         let withdrawal_id_arg = builder.pure(withdrawal_id);
         let indices_vec = indices.to_vec();
         let indices_arg = builder.pure(&indices_vec);
@@ -1847,20 +1898,12 @@ impl SuiTxExecutor {
         let mut builder = TransactionBuilder::new();
         let package_id = self.active_call_package_id();
 
-        let hashi_arg = builder.object(
-            ObjectInput::new(self.hashi_ids.hashi_object_id)
-                .as_shared()
-                .with_mutable(true),
-        );
+        let hashi_arg = builder.object(self.hashi_input().await?);
         let withdrawal_id_arg = builder.pure(withdrawal_id);
         let guardian_signatures_arg =
             build_chunked_vec_vec_u8_arg(&mut builder, guardian_signatures);
         let cert_arg = build_committee_signature_arg(&mut builder, package_id, cert);
-        let clock_arg = builder.object(
-            ObjectInput::new(SUI_CLOCK_OBJECT_ID)
-                .as_shared()
-                .with_mutable(false),
-        );
+        let clock_arg = builder.object(clock_input());
 
         builder.move_call(
             Function::new(
@@ -1904,8 +1947,10 @@ impl SuiTxExecutor {
         &mut self,
         withdrawal_id: &Address,
     ) -> anyhow::Result<()> {
+        let hashi_initial_shared_version = self.hashi_initial_shared_version().await?;
         let builder = build_cancel_withdrawal(
             self.hashi_ids,
+            hashi_initial_shared_version,
             self.active_call_package_id(),
             withdrawal_id,
             self.sender(),
@@ -1942,18 +1987,10 @@ impl SuiTxExecutor {
         let mut builder = TransactionBuilder::new();
         let package_id = self.active_call_package_id();
 
-        let hashi_arg = builder.object(
-            ObjectInput::new(self.hashi_ids.hashi_object_id)
-                .as_shared()
-                .with_mutable(true),
-        );
+        let hashi_arg = builder.object(self.hashi_input().await?);
         let withdrawal_id_arg = builder.pure(withdrawal_id);
         let cert_arg = build_committee_signature_arg(&mut builder, package_id, cert);
-        let clock_arg = builder.object(
-            ObjectInput::new(SUI_CLOCK_OBJECT_ID)
-                .as_shared()
-                .with_mutable(false),
-        );
+        let clock_arg = builder.object(clock_input());
 
         builder.move_call(
             Function::new(
@@ -2000,11 +2037,7 @@ impl SuiTxExecutor {
         for chunk in utxo_ids.chunks(MAX_PER_TX) {
             let mut builder = TransactionBuilder::new();
             let package_id = self.active_call_package_id();
-            let hashi_arg = builder.object(
-                ObjectInput::new(self.hashi_ids.hashi_object_id)
-                    .as_shared()
-                    .with_mutable(true),
-            );
+            let hashi_arg = builder.object(self.hashi_input().await?);
 
             // Build the vector<UtxoId> argument
             let utxo_id_type = StructTag::new(
@@ -2087,11 +2120,7 @@ impl SuiTxExecutor {
         let mut max_checkpoint = 0;
         for call in plan_archive_calls(victims) {
             let mut builder = TransactionBuilder::new();
-            let hashi_arg = builder.object(
-                ObjectInput::new(self.hashi_ids.hashi_object_id)
-                    .as_shared()
-                    .with_mutable(true),
-            );
+            let hashi_arg = builder.object(self.hashi_input().await?);
             let (function, args) = match &call {
                 ArchiveCall::Atomic(txn_ids) => {
                     let ids_arg = builder.pure(txn_ids);
@@ -2143,11 +2172,7 @@ impl SuiTxExecutor {
         targets: &[onchain::TobPruneTarget],
     ) -> anyhow::Result<Vec<onchain::TobPruneTarget>> {
         let call_package_id = self.active_call_package_id();
-        let hashi_initial_shared_version = crate::cli::client::fetch_initial_shared_version(
-            &mut self.client,
-            self.hashi_ids.hashi_object_id,
-        )
-        .await?;
+        let hashi_initial_shared_version = self.hashi_initial_shared_version().await?;
         let mut queue: std::collections::VecDeque<&[onchain::TobPruneTarget]> =
             targets.chunks(Self::TOB_DESTROYS_PER_TX).collect();
         let mut skipped = Vec::new();
@@ -2459,6 +2484,7 @@ mod archive_planning_tests {
 /// unsigned via [`finalize`].
 pub fn build_create_deposit_request(
     hashi_ids: HashiIds,
+    hashi_initial_shared_version: u64,
     call_package: Address,
     txid: Address,
     vout: u32,
@@ -2467,16 +2493,12 @@ pub fn build_create_deposit_request(
 ) -> TransactionBuilder {
     let mut builder = TransactionBuilder::new();
 
-    let hashi_arg = builder.object(
-        ObjectInput::new(hashi_ids.hashi_object_id)
-            .as_shared()
-            .with_mutable(true),
-    );
-    let clock_arg = builder.object(
-        ObjectInput::new(SUI_CLOCK_OBJECT_ID)
-            .as_shared()
-            .with_mutable(false),
-    );
+    let hashi_arg = builder.object(ObjectInput::shared(
+        hashi_ids.hashi_object_id,
+        hashi_initial_shared_version,
+        true,
+    ));
+    let clock_arg = builder.object(clock_input());
 
     let txid_arg = builder.pure(&txid);
     let vout_arg = builder.pure(&vout);
@@ -2597,23 +2619,20 @@ pub fn withdrawal_request_id_from_response(
 /// withdrawal txn still references.
 pub fn build_cancel_withdrawal(
     hashi_ids: HashiIds,
+    hashi_initial_shared_version: u64,
     call_package: Address,
     withdrawal_id: &Address,
     sender: Address,
 ) -> TransactionBuilder {
     let mut builder = TransactionBuilder::new();
 
-    let hashi_arg = builder.object(
-        ObjectInput::new(hashi_ids.hashi_object_id)
-            .as_shared()
-            .with_mutable(true),
-    );
+    let hashi_arg = builder.object(ObjectInput::shared(
+        hashi_ids.hashi_object_id,
+        hashi_initial_shared_version,
+        true,
+    ));
     let request_id_arg = builder.pure(withdrawal_id);
-    let clock_arg = builder.object(
-        ObjectInput::new(SUI_CLOCK_OBJECT_ID)
-            .as_shared()
-            .with_mutable(false),
-    );
+    let clock_arg = builder.object(clock_input());
 
     let refunded_balance = builder.move_call(
         Function::new(
@@ -2666,6 +2685,7 @@ pub async fn build_register_or_update_validator_tx(
         next_epoch_encryption_public_key,
         next_epoch_signing_key,
         true,
+        None,
     )
     .await
 }
@@ -2681,6 +2701,7 @@ pub(crate) async fn build_validator_tx(
     next_epoch_encryption_public_key: Option<&EncryptionPublicKey>,
     next_epoch_signing_key: Option<&Bls12381PrivateKey>,
     allow_first_registration: bool,
+    metrics: Option<&Metrics>,
 ) -> anyhow::Result<Option<Transaction>> {
     let validator_address = config.validator_address()?;
 
@@ -2692,11 +2713,19 @@ pub(crate) async fn build_validator_tx(
                 FieldMask::from_paths([
                     Object::path_builder().contents().finish(),
                     Object::path_builder().object_id(),
+                    Object::path_builder().owner().finish(),
                 ]),
             ),
         )
         .await?
         .into_inner();
+    let hashi_owner = hashi_object.object().owner();
+    anyhow::ensure!(
+        hashi_owner.kind() == OwnerKind::Shared,
+        "object {} is not shared",
+        hashi_ids.hashi_object_id
+    );
+    let hashi_initial_shared_version = hashi_owner.version();
     let hashi_move: hashi_types::move_types::Hashi =
         hashi_object.object().contents().deserialize()?;
     let members_id = hashi_move.committees.members.id;
@@ -2726,20 +2755,16 @@ pub(crate) async fn build_validator_tx(
     let mut builder = TransactionBuilder::new();
     let mut has_calls = false;
 
-    let hashi_arg = builder.object(
-        ObjectInput::new(hashi_ids.hashi_object_id)
-            .as_shared()
-            .with_mutable(true),
-    );
+    let hashi_arg = builder.object(ObjectInput::shared(
+        hashi_ids.hashi_object_id,
+        hashi_initial_shared_version,
+        true,
+    ));
     let validator_address_arg = builder.pure(&validator_address);
 
     // 1. Register if not already registered.
     if registering {
-        let sui_system_arg = builder.object(
-            ObjectInput::new(SUI_SYSTEM_STATE_OBJECT_ID)
-                .as_shared()
-                .with_mutable(false),
-        );
+        let sui_system_arg = builder.object(system_state_input());
         builder.move_call(
             Function::new(
                 call_package,
@@ -2902,9 +2927,10 @@ pub(crate) async fn build_validator_tx(
     } else {
         sender.unwrap_or(validator_address)
     };
-    builder.set_sender(effective_sender);
 
-    let transaction = builder.build(client).await?;
+    let draft = draft_check::Draft::new(builder, effective_sender)?;
+    let transaction =
+        checked_transaction(client, &draft, config.sui_chain_digest()?, metrics).await?;
     Ok(Some(transaction))
 }
 
@@ -2912,9 +2938,11 @@ pub(crate) async fn build_validator_tx(
 pub async fn sweep_to_address_balance(
     client: &mut Client,
     config: &Config,
+    metrics: Option<&Metrics>,
 ) -> anyhow::Result<usize> {
     let signer = config.operator_private_key()?;
     let sender = signer.verifying_key().derive_address();
+    let chain_id = config.sui_chain_digest()?;
 
     // First we need to sweep any SUI into the account's AB so that subsequent txn can all be done
     // in parallel, using its AB to pay for gas fees.
@@ -2938,9 +2966,10 @@ pub async fn sweep_to_address_balance(
     // Bootstrap by ensuring sender has at least 1 SUI in its AB
     if balance.address_balance() < 1_000_000_000 {
         let mut builder = TransactionBuilder::new();
-        builder.set_sender(sender);
         let sender_arg = builder.pure(&sender);
-        let coin = builder.intent(CoinWithBalance::sui(1_000_000_000));
+        let amount = builder.pure(&1_000_000_000u64);
+        let gas = builder.gas();
+        let coin = builder.split_coins(gas, vec![amount]);
         builder.move_call(
             Function::new(
                 Address::TWO,
@@ -2948,28 +2977,10 @@ pub async fn sweep_to_address_balance(
                 Identifier::from_static("send_funds"),
             )
             .with_type_args(vec![StructTag::sui().into()]),
-            vec![coin, sender_arg],
+            vec![coin[0], sender_arg],
         );
-
-        let transaction = builder.build(client).await?;
-
-        let signature = signer.sign_transaction(&transaction)?;
-
-        let response = client
-            .execute_transaction_and_wait_for_checkpoint(
-                ExecuteTransactionRequest::new(transaction.into())
-                    .with_signatures(vec![signature.into()])
-                    .with_read_mask(FieldMask::from_str("effects.status,effects.gas_used")),
-                Duration::from_secs(DEFAULT_TIMEOUT_SECS),
-            )
-            .await?
-            .into_inner();
-
-        if !response.transaction().effects().status().success() {
-            return Err(anyhow::anyhow!(
-                "txn failed {:?}",
-                response.transaction().effects().status()
-            ));
+        if let Err(e) = execute_sweep(client, &signer, builder, chain_id, metrics).await {
+            tracing::warn!("SUI sweep bootstrap failed; merging coins anyway: {e:#}");
         }
     }
 
@@ -2989,11 +3000,10 @@ pub async fn sweep_to_address_balance(
     let mut coins: Vec<ObjectInput> = client
         .list_owned_objects(list_request)
         .try_filter_map(|o| async move {
-            if let Ok(object_id) = o.object_id().parse() {
-                Ok(Some(ObjectInput::new(object_id)))
-            } else {
-                Ok(None)
-            }
+            Ok((o.owner().kind() == OwnerKind::Address)
+                .then(|| o.object_id().parse().ok().zip(o.digest().parse().ok()))
+                .flatten()
+                .map(|(object_id, digest)| ObjectInput::owned(object_id, o.version(), digest)))
         })
         .try_collect()
         .await?;
@@ -3001,7 +3011,6 @@ pub async fn sweep_to_address_balance(
 
     while !coins.is_empty() {
         let mut builder = TransactionBuilder::new();
-        builder.set_sender(sender);
         let sender_arg = builder.pure(&sender);
 
         let to_merge = coins.split_off(coins.len().saturating_sub(2000));
@@ -3026,30 +3035,34 @@ pub async fn sweep_to_address_balance(
                 vec![*first, sender_arg],
             );
         }
-
-        let transaction = builder.build(client).await?;
-
-        let signature = signer.sign_transaction(&transaction)?;
-
-        let response = client
-            .execute_transaction_and_wait_for_checkpoint(
-                ExecuteTransactionRequest::new(transaction.into())
-                    .with_signatures(vec![signature.into()])
-                    .with_read_mask(FieldMask::from_str("effects.status,effects.gas_used")),
-                Duration::from_secs(DEFAULT_TIMEOUT_SECS),
-            )
-            .await?
-            .into_inner();
-
-        if !response.transaction().effects().status().success() {
-            return Err(anyhow::anyhow!(
-                "txn failed {:?}",
-                response.transaction().effects().status()
-            ));
-        }
+        execute_sweep(client, &signer, builder, chain_id, metrics).await?;
     }
 
     Ok(coin_objects)
+}
+
+async fn execute_sweep(
+    client: &mut Client,
+    signer: &SimpleKeypair,
+    builder: TransactionBuilder,
+    chain_id: Digest,
+    metrics: Option<&Metrics>,
+) -> anyhow::Result<()> {
+    let draft = draft_check::Draft::new(builder, signer.verifying_key().derive_address())?;
+    let transaction = checked_transaction(client, &draft, chain_id, metrics).await?;
+    let signature = signer.sign_transaction(&transaction)?;
+    let response = client
+        .execute_transaction_and_wait_for_checkpoint(
+            ExecuteTransactionRequest::new(transaction.into())
+                .with_signatures(vec![signature.into()])
+                .with_read_mask(FieldMask::from_str("effects.status,effects.gas_used")),
+            Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+        )
+        .await?
+        .into_inner();
+    let status = response.transaction().effects().status();
+    anyhow::ensure!(status.success(), "txn failed {status:?}");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3268,11 +3281,10 @@ mod tests {
 
         // The simulate RPC failing (as opposed to the simulated execution
         // failing) is a build failure, not a size signal. Wrapped exactly as
-        // `sign_and_submit` wraps SDK build errors, and the intermediate downcast
+        // `finalize` wraps SDK build errors, and the intermediate downcast
         // is asserted separately: `SimulationFailure` cannot be constructed
         // outside the SDK, so this is what proves the classifier can reach
-        // the SDK error at all (a silently failing downcast would mean
-        // "never split", wedging the sweep on a genuinely over-limit chunk).
+        // the SDK error at all.
         let simulate_rpc: anyhow::Error = TxFailure::NotSubmitted(
             sui_transaction_builder::Error::Input(
                 "error simulating transaction: connection refused".to_owned(),
@@ -3285,6 +3297,14 @@ mod tests {
             Some(sui_transaction_builder::Error::Input(_))
         ));
         assert!(!is_execution_failure(&simulate_rpc));
+
+        let error = sui_rpc::proto::sui::rpc::v2::ExecutionError::default();
+        let simulated: anyhow::Error =
+            TxFailure::NotSubmitted(SimulatedExecutionFailure(error.clone()).into()).into();
+        assert!(is_execution_failure(&simulated));
+        assert_eq!(transaction_execution_error(&simulated), Some(&error));
+        let refused: anyhow::Error = TxFailure::NotSubmitted(Refusal::KindChanged.into()).into();
+        assert!(!is_execution_failure(&refused));
 
         // Neither is a post-submit transport failure or an untyped error
         // from before the build (e.g. the shared-version fetch).
@@ -3598,8 +3618,9 @@ mod tests {
             }
         }
 
+        let signer = SimpleKeypair::from(sui_crypto::ed25519::Ed25519PrivateKey::new([7; 32]));
         let mut builder = TransactionBuilder::new();
-        builder.set_sender(Address::ZERO);
+        builder.set_sender(signer.verifying_key().derive_address());
         builder.set_gas_budget(1);
         builder.set_gas_price(1);
         builder.add_gas_objects([ObjectInput::owned(
@@ -3627,7 +3648,6 @@ mod tests {
                 .serve_with_incoming(incoming),
         );
         let mut client = Client::new(format!("http://{addr}").as_str()).unwrap();
-        let signer = SimpleKeypair::from(sui_crypto::ed25519::Ed25519PrivateKey::new([7; 32]));
 
         let Err(err) = finalize(
             &mut client,
@@ -3655,9 +3675,187 @@ mod tests {
             hashi_object_id: Address::ZERO,
         };
         let response = SuiTxExecutor::new(client, signer, hashi_ids)
+            .with_chain_id(sui_sdk_types::Digest::ZERO)
             .execute(TransactionBuilder::new())
             .await
             .unwrap();
         assert!(!response.transaction().effects().status().success());
+    }
+
+    #[tokio::test]
+    async fn execute_refuses_a_simulation_that_rewrites_the_draft() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::Ordering;
+        use sui_rpc::proto::sui::rpc::v2::ExecutedTransaction;
+        use sui_rpc::proto::sui::rpc::v2::GetServiceInfoResponse;
+        use sui_rpc::proto::sui::rpc::v2::GetTransactionRequest;
+        use sui_rpc::proto::sui::rpc::v2::GetTransactionResponse;
+        use sui_rpc::proto::sui::rpc::v2::SimulateTransactionRequest;
+        use sui_rpc::proto::sui::rpc::v2::SimulateTransactionResponse;
+        use sui_rpc::proto::sui::rpc::v2::TransactionEffects;
+        use sui_rpc::proto::sui::rpc::v2::ledger_service_server::LedgerService;
+        use sui_rpc::proto::sui::rpc::v2::ledger_service_server::LedgerServiceServer;
+        use sui_rpc::proto::sui::rpc::v2::transaction_execution_service_server::TransactionExecutionService;
+        use sui_rpc::proto::sui::rpc::v2::transaction_execution_service_server::TransactionExecutionServiceServer;
+        use sui_sdk_types::Input;
+        use sui_sdk_types::TransactionKind;
+
+        #[derive(Clone)]
+        struct Fullnode {
+            simulated: Transaction,
+            executed: Arc<AtomicBool>,
+        }
+
+        #[tonic::async_trait]
+        impl LedgerService for Fullnode {
+            async fn get_service_info(
+                &self,
+                _request: tonic::Request<GetServiceInfoRequest>,
+            ) -> Result<tonic::Response<GetServiceInfoResponse>, tonic::Status> {
+                let mut response = GetServiceInfoResponse::default();
+                response.checkpoint_height = Some(1);
+                Ok(tonic::Response::new(response))
+            }
+
+            async fn get_transaction(
+                &self,
+                _request: tonic::Request<GetTransactionRequest>,
+            ) -> Result<tonic::Response<GetTransactionResponse>, tonic::Status> {
+                Err(tonic::Status::not_found("transaction not found"))
+            }
+        }
+
+        #[tonic::async_trait]
+        impl TransactionExecutionService for Fullnode {
+            async fn simulate_transaction(
+                &self,
+                _request: tonic::Request<SimulateTransactionRequest>,
+            ) -> Result<tonic::Response<SimulateTransactionResponse>, tonic::Status> {
+                let simulated = ExecutedTransaction::default()
+                    .with_transaction(self.simulated.clone())
+                    .with_effects(
+                        TransactionEffects::default()
+                            .with_status(ExecutionStatus::default().with_success(true)),
+                    );
+                Ok(tonic::Response::new(
+                    SimulateTransactionResponse::default().with_transaction(simulated),
+                ))
+            }
+
+            async fn execute_transaction(
+                &self,
+                _request: tonic::Request<ExecuteTransactionRequest>,
+            ) -> Result<tonic::Response<ExecuteTransactionResponse>, tonic::Status> {
+                self.executed.store(true, Ordering::SeqCst);
+                Err(tonic::Status::unavailable("not executing in this test"))
+            }
+        }
+
+        fn abort_reconfig() -> TransactionBuilder {
+            let mut builder = TransactionBuilder::new();
+            let hashi = builder.object(ObjectInput::shared(Address::from_static("0x77"), 3, true));
+            let epoch = builder.pure(&7u64);
+            builder.move_call(
+                Function::new(
+                    Address::from_static("0x99"),
+                    Identifier::from_static("reconfig"),
+                    Identifier::from_static("abort_reconfig"),
+                ),
+                vec![hashi, epoch],
+            );
+            builder
+        }
+
+        fn ptb(transaction: &mut Transaction) -> &mut sui_sdk_types::ProgrammableTransaction {
+            match &mut transaction.kind {
+                TransactionKind::ProgrammableTransaction(ptb) => ptb,
+                kind => panic!("not a programmable transaction: {kind:?}"),
+            }
+        }
+
+        let signer = SimpleKeypair::from(sui_crypto::ed25519::Ed25519PrivateKey::new([7; 32]));
+        let mut honest = abort_reconfig();
+        honest.set_sender(signer.verifying_key().derive_address());
+        honest.set_gas_budget(5_000_000);
+        honest.set_gas_price(1_000);
+        honest.add_gas_objects([ObjectInput::owned(
+            Address::from_static("0xc0"),
+            2,
+            Digest::ZERO,
+        )]);
+        let honest = honest.try_build().unwrap();
+
+        type Rewrite = fn(&mut Transaction);
+        let rewrites: [(Rewrite, bool); 5] = [
+            (|_| {}, true),
+            (|tx| ptb(tx).inputs.push(Input::Pure(vec![1])), false),
+            (
+                |tx| {
+                    let ptb = ptb(tx);
+                    ptb.commands.push(ptb.commands[0].clone());
+                },
+                false,
+            ),
+            (
+                |tx| tx.gas_payment.price = draft_check::MAX_GAS_PRICE + 1,
+                false,
+            ),
+            (
+                |tx| tx.gas_payment.budget = draft_check::budget_cap(tx.gas_payment.price) + 1,
+                false,
+            ),
+        ];
+        let metrics = Metrics::new(&prometheus::Registry::new());
+        for (rewrite, signs) in rewrites {
+            let mut simulated = honest.clone();
+            rewrite(&mut simulated);
+            let fullnode = Fullnode {
+                simulated,
+                executed: Arc::new(AtomicBool::new(false)),
+            };
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let incoming = futures::stream::unfold(listener, |listener| async move {
+                let result = listener.accept().await.map(|(stream, _)| stream);
+                Some((result, listener))
+            });
+            tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(TransactionExecutionServiceServer::new(fullnode.clone()))
+                    .add_service(LedgerServiceServer::new(fullnode.clone()))
+                    .serve_with_incoming(incoming),
+            );
+            let client = Client::new(format!("http://{addr}").as_str()).unwrap();
+            let hashi_ids = HashiIds {
+                package_id: Address::ZERO,
+                hashi_object_id: Address::ZERO,
+            };
+
+            let err = SuiTxExecutor::new(client, signer.clone(), hashi_ids)
+                .with_chain_id(Digest::ZERO)
+                .execute(abort_reconfig())
+                .await
+                .unwrap_err();
+            let refused = matches!(
+                err.downcast_ref::<TxFailure>(),
+                Some(TxFailure::NotSubmitted(inner)) if inner.downcast_ref::<Refusal>().is_some()
+            );
+            assert_eq!(refused, !signs, "{err:#}");
+            assert_eq!(fullnode.executed.load(Ordering::SeqCst), signs, "{err:#}");
+
+            let refusals_before = metrics.sui_tx_refused_total.get();
+            let draft =
+                draft_check::Draft::new(abort_reconfig(), signer.verifying_key().derive_address())
+                    .unwrap();
+            let mut client = Client::new(format!("http://{addr}").as_str()).unwrap();
+            let checked =
+                checked_transaction(&mut client, &draft, Digest::ZERO, Some(&metrics)).await;
+            assert_eq!(checked.is_ok(), signs);
+            assert_eq!(
+                metrics.sui_tx_refused_total.get() - refusals_before,
+                u64::from(!signs)
+            );
+        }
     }
 }
