@@ -3140,6 +3140,126 @@ mod tests {
     }
 
     #[test]
+    fn selected_inputs_aggregate_ancestor_boundary() {
+        let mut withdrawal_txns = BTreeMap::new();
+        let mut utxo_records = BTreeMap::new();
+        let tip_a = append_change_chain(1, 12, &mut withdrawal_txns, &mut utxo_records);
+        let tip_b = append_change_chain(2, 12, &mut withdrawal_txns, &mut utxo_records);
+
+        // 12 + 12 + 1 = 25 fits the package limit exactly.
+        let InputCheck::Passed { utxos, .. } =
+            check_selected_inputs(&[tip_a, tip_b], &utxo_records, &withdrawal_txns, vec![])
+        else {
+            panic!("24 unique ancestors plus the new transaction must pass");
+        };
+        assert_eq!(utxos.len(), 2);
+
+        // 12 + 13 + 1 = 26 exceeds the package limit by 1.
+        let tip_c = append_change_chain(3, 13, &mut withdrawal_txns, &mut utxo_records);
+        let InputCheck::TooManyAncestors { count } =
+            check_selected_inputs(&[tip_a, tip_c], &utxo_records, &withdrawal_txns, vec![])
+        else {
+            panic!("25 unique ancestors plus the new transaction must be rejected");
+        };
+        assert_eq!(count, 25);
+    }
+
+    #[test]
+    fn selected_inputs_deduplicate_shared_ancestors() {
+        let mut withdrawal_txns = BTreeMap::new();
+        let mut utxo_records = BTreeMap::new();
+        // 12-tx shared base chain, then two 2-tx branches spending outputs of level 12:
+        // each tip has depth 14, but their union has only 12 + 2 + 2 = 16 unique ancestors.
+        let base_tip = append_change_chain(1, 12, &mut withdrawal_txns, &mut utxo_records);
+        let base_wid = utxo_records[&base_tip].produced_by.unwrap();
+        let second_base_output = UtxoId {
+            txid: base_tip.txid,
+            vout: 2,
+        };
+        utxo_records.insert(
+            second_base_output,
+            test_utxo_record(second_base_output, Some(base_wid), None),
+        );
+
+        let append_branch =
+            |branch_id: u8,
+             parent: UtxoId,
+             txns: &mut BTreeMap<Address, WithdrawalTransaction>,
+             records: &mut BTreeMap<UtxoId, UtxoRecord>| {
+                let mut prev = parent;
+                for step in 1..=2u8 {
+                    let mut b = [0u8; 32];
+                    b[0] = branch_id;
+                    b[1] = step;
+                    let wid = Address::new(b);
+                    let mut txn = make_txn(vec![10_000], vec![1_000], vec![8_000]);
+                    txn.id = wid;
+                    txn.txid = BitcoinTxid::new(b);
+                    txn.inputs[0].id = prev;
+                    txns.insert(wid, txn);
+                    let change = UtxoId {
+                        txid: BitcoinTxid::new(b),
+                        vout: 1,
+                    };
+                    records.insert(change, test_utxo_record(change, Some(wid), None));
+                    prev = change;
+                }
+                prev
+            };
+
+        let tip_a = append_branch(2, base_tip, &mut withdrawal_txns, &mut utxo_records);
+        let tip_b = append_branch(
+            3,
+            second_base_output,
+            &mut withdrawal_txns,
+            &mut utxo_records,
+        );
+
+        let InputCheck::Passed { utxos, ancestors } =
+            check_selected_inputs(&[tip_a, tip_b], &utxo_records, &withdrawal_txns, vec![])
+        else {
+            panic!("shared ancestors must be deduplicated");
+        };
+        assert_eq!(utxos.len(), 2);
+        // 16 unique ancestors × 1_000 sat fee each.
+        assert_eq!(ancestors.1, 16_000);
+    }
+
+    #[test]
+    fn selected_inputs_reject_single_input_branching_dag_over_limit() {
+        let mut withdrawal_txns = BTreeMap::new();
+        let mut utxo_records = BTreeMap::new();
+        let tip_a = append_change_chain(1, 12, &mut withdrawal_txns, &mut utxo_records);
+        let tip_b = append_change_chain(2, 12, &mut withdrawal_txns, &mut utxo_records);
+
+        // Single merge tx spending both chains: longest path is 13 (< 25),
+        // but total unique ancestors is 12 + 12 + 1 = 25 (25 + 1 = 26 > 25).
+        let merge_bytes = [3u8; 32];
+        let merge_wid = Address::new(merge_bytes);
+        let mut merge_txn = make_txn(vec![10_000, 10_000], vec![1_000], vec![18_000]);
+        merge_txn.id = merge_wid;
+        merge_txn.txid = BitcoinTxid::new(merge_bytes);
+        merge_txn.inputs[0].id = tip_a;
+        merge_txn.inputs[1].id = tip_b;
+        withdrawal_txns.insert(merge_wid, merge_txn);
+        let merge_change = UtxoId {
+            txid: BitcoinTxid::new(merge_bytes),
+            vout: 1,
+        };
+        utxo_records.insert(
+            merge_change,
+            test_utxo_record(merge_change, Some(merge_wid), None),
+        );
+
+        let InputCheck::TooManyAncestors { count } =
+            check_selected_inputs(&[merge_change], &utxo_records, &withdrawal_txns, vec![])
+        else {
+            panic!("single input with 25 unique ancestors in a branching DAG must be rejected");
+        };
+        assert_eq!(count, 25);
+    }
+
+    #[test]
     fn pending_txn_weight_matches_the_built_transaction() {
         for inputs in [1, 252, 253, 400] {
             for (withdrawals, change) in [(1, 0), (1, 2), (251, 1), (251, 2), (252, 2)] {
