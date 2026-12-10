@@ -21,9 +21,12 @@
 //! mirror to the guardian seq (`hashi/src/guardian_limiter.rs`). The cost is
 //! one limiter under-count for one withdrawal.
 //!
-//! `GetGuardianInfo` is answered from [`crate::guardian_info`].
+//! `GetGuardianInfo` and `GetAttestedGuardianInfo` are answered from
+//! [`crate::guardian_info`].
 
-use crate::guardian_info::GuardianInfoCache;
+use crate::guardian_info::TtlCache;
+use crate::guardian_info::ATTESTED_INFO_TTL;
+use crate::guardian_info::INFO_TTL;
 use crate::log_store::LogStore;
 use crate::metrics;
 use crate::metrics::ProxyMetrics;
@@ -55,7 +58,8 @@ pub struct CachingGuardianGrpc<S, L> {
     metrics: Arc<ProxyMetrics>,
     /// Invalidated by each forwarded withdrawal. A leader that reads after
     /// its finalize must see the new seq.
-    info_cache: GuardianInfoCache<S>,
+    info_cache: TtlCache<proto::GetGuardianInfoResponse>,
+    attested_info_cache: TtlCache<proto::GetAttestedGuardianInfoResponse>,
 }
 
 impl<S, L> CachingGuardianGrpc<S, L> {
@@ -65,13 +69,12 @@ impl<S, L> CachingGuardianGrpc<S, L> {
     }
 
     pub fn new(inner: S, widlog: Arc<WidLogIndex<L>>, metrics: Arc<ProxyMetrics>) -> Self {
-        let inner = Arc::new(inner);
-        let info_cache = GuardianInfoCache::new(inner.clone());
         Self {
-            inner,
+            inner: Arc::new(inner),
             widlog,
             metrics,
-            info_cache,
+            info_cache: TtlCache::new(INFO_TTL),
+            attested_info_cache: TtlCache::new(ATTESTED_INFO_TTL),
         }
     }
 }
@@ -96,14 +99,34 @@ where
         &self,
         _request: Request<proto::GetGuardianInfoRequest>,
     ) -> Result<Response<proto::GetGuardianInfoResponse>, Status> {
-        self.info_cache.get().await.map(Response::new)
+        let inner = self.inner.clone();
+        self.info_cache
+            .get_or_fetch(async move {
+                Ok(inner
+                    .get_guardian_info(Request::new(proto::GetGuardianInfoRequest {}))
+                    .await?
+                    .into_inner())
+            })
+            .await
+            .map(Response::new)
     }
 
     async fn get_attested_guardian_info(
         &self,
-        request: Request<proto::GetAttestedGuardianInfoRequest>,
+        _request: Request<proto::GetAttestedGuardianInfoRequest>,
     ) -> Result<Response<proto::GetAttestedGuardianInfoResponse>, Status> {
-        self.inner.get_attested_guardian_info(request).await
+        let inner = self.inner.clone();
+        self.attested_info_cache
+            .get_or_fetch(async move {
+                Ok(inner
+                    .get_attested_guardian_info(Request::new(
+                        proto::GetAttestedGuardianInfoRequest {},
+                    ))
+                    .await?
+                    .into_inner())
+            })
+            .await
+            .map(Response::new)
     }
 
     async fn setup_new_key(
@@ -181,6 +204,7 @@ where
         let response_inner = self.inner.standard_withdrawal(request).await?.into_inner();
 
         self.info_cache.invalidate();
+        self.attested_info_cache.invalidate();
         info!(%wid, seq, "Forwarded the StandardWithdrawal to the enclave.");
 
         Ok(Response::new(response_inner))

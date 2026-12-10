@@ -22,6 +22,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::guardian_info::TtlCache;
+use crate::guardian_info::ATTESTED_INFO_TTL;
 use crate::kp;
 use crate::kp::roster::RosterCache;
 use crate::log_store::LogStore;
@@ -100,6 +102,7 @@ pub struct Relay<L> {
     client: GuardianServiceClient<Channel>,
     accumulator: Arc<Mutex<Accumulator>>,
     roster: Arc<RosterCache<L>>,
+    attested_info_cache: Arc<TtlCache<proto::GetAttestedGuardianInfoResponse>>,
 }
 
 impl<L: LogStore> Relay<L> {
@@ -108,6 +111,7 @@ impl<L: LogStore> Relay<L> {
             client: GuardianServiceClient::new(channel),
             accumulator: Arc::new(Mutex::new(Accumulator::default())),
             roster,
+            attested_info_cache: Arc::new(TtlCache::new(ATTESTED_INFO_TTL)),
         }
     }
 
@@ -238,20 +242,21 @@ fn check_share_id(id: u32, num_shares: usize) -> Result<(), Status> {
 
 #[tonic::async_trait]
 impl<L: LogStore> GuardianRelayService for Relay<L> {
-    /// Fresh attested info from the provisioning backend, without caching.
+    /// Attested info from the provisioning backend, cached briefly (single-flight).
     async fn get_provisioning_target_info(
         &self,
-        request: Request<proto::GetProvisioningTargetInfoRequest>,
+        _request: Request<proto::GetProvisioningTargetInfoRequest>,
     ) -> Result<Response<proto::GetAttestedGuardianInfoResponse>, Status> {
-        let (metadata, extensions, _) = request.into_parts();
-        self.client
-            .clone()
-            .get_attested_guardian_info(Request::from_parts(
-                metadata,
-                extensions,
-                proto::GetAttestedGuardianInfoRequest {},
-            ))
+        let mut client = self.client.clone();
+        self.attested_info_cache
+            .get_or_fetch(async move {
+                Ok(client
+                    .get_attested_guardian_info(proto::GetAttestedGuardianInfoRequest {})
+                    .await?
+                    .into_inner())
+            })
             .await
+            .map(Response::new)
     }
 
     async fn single_provisioner_init(
@@ -306,6 +311,7 @@ impl<L: LogStore> GuardianRelayService for Relay<L> {
         {
             Ok(_) => {
                 acc.completed = true;
+                self.attested_info_cache.invalidate();
                 info!(
                     session = %status.session_id,
                     shares = have,
@@ -327,6 +333,7 @@ impl<L: LogStore> GuardianRelayService for Relay<L> {
                         ) =>
                     {
                         acc.completed = true;
+                        self.attested_info_cache.invalidate();
                         Ok(done())
                     }
                     _ => {
@@ -671,9 +678,8 @@ mod tests {
         assert_eq!(info.attestation.unwrap().as_ref(), &[0xB; 32]);
     }
 
-    /// Every provisioning info request must generate a fresh attestation.
     #[tokio::test]
-    async fn get_provisioning_target_info_never_caches_attestations() {
+    async fn get_provisioning_target_info_caches_attestations() {
         let guardian = TaggedGuardian::new(0xC);
         let calls = guardian.calls.clone();
         let relay = relay_fronting(guardian).await;
@@ -688,7 +694,7 @@ mod tests {
                 .into_inner();
             assert_eq!(info.attestation.unwrap().as_ref(), &[0xC; 32]);
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

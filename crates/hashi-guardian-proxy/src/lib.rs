@@ -4,8 +4,8 @@
 //! Out-of-enclave gRPC proxy for the hashi guardian. It fronts the enclave with
 //! a stable, hardenable surface. [`forward`] forwards the `GuardianService` RPCs
 //! to the enclave, rejecting operator/ceremony RPCs, and [`guardian_info`]
-//! caches ordinary `GetGuardianInfo` for every caller. `GetAttestedGuardianInfo`
-//! always forwards to the enclave without caching. The rest is grouped by who calls it:
+//! caches `GetGuardianInfo` (30s) and attested info queries (5s) for every caller.
+//! The rest is grouped by who calls it:
 //!
 //! - [`node`]: [`node::cache`] makes `StandardWithdrawal` responses idempotent
 //!   by `wid`. It answers from an index over the guardian's own S3 withdrawal
@@ -153,16 +153,6 @@ mod tests {
 
     fn member_key() -> ed25519_dalek::SigningKey {
         ed25519_dalek::SigningKey::from_bytes(&[1; 32])
-    }
-
-    /// The stub answers attested info only with the metadata it checks was
-    /// forwarded.
-    fn attested<T>(message: T) -> tonic::Request<T> {
-        let mut request = tonic::Request::new(message);
-        request
-            .metadata_mut()
-            .insert("x-attestation-test", "forwarded".parse().unwrap());
-        request
     }
 
     struct Proxy {
@@ -339,13 +329,13 @@ mod tests {
         assert!(confirm.message().contains("guardian_url"), "{confirm:?}");
 
         let attested_info = GuardianServiceClient::new(channel.clone())
-            .get_attested_guardian_info(attested(proto::GetAttestedGuardianInfoRequest {}))
+            .get_attested_guardian_info(proto::GetAttestedGuardianInfoRequest {})
             .await
             .unwrap_err();
         assert_eq!(attested_info.code(), Code::PermissionDenied);
 
         let relay = GuardianRelayServiceClient::new(channel.clone())
-            .get_provisioning_target_info(attested(proto::GetProvisioningTargetInfoRequest {}))
+            .get_provisioning_target_info(proto::GetProvisioningTargetInfoRequest {})
             .await
             .unwrap_err();
         assert_eq!(relay.code(), Code::PermissionDenied);
@@ -412,11 +402,11 @@ mod tests {
         assert_eq!(unsigned.code(), Code::InvalidArgument);
 
         client
-            .get_attested_guardian_info(attested(proto::GetAttestedGuardianInfoRequest {}))
+            .get_attested_guardian_info(proto::GetAttestedGuardianInfoRequest {})
             .await
             .unwrap();
         GuardianRelayServiceClient::new(channel.clone())
-            .get_provisioning_target_info(attested(proto::GetProvisioningTargetInfoRequest {}))
+            .get_provisioning_target_info(proto::GetProvisioningTargetInfoRequest {})
             .await
             .unwrap();
         assert_eq!(
