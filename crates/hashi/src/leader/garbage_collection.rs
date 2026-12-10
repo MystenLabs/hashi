@@ -894,9 +894,14 @@ pub async fn expired_proposals_deletion(
 
     let mut builder = TransactionBuilder::new();
 
+    // Fully-resolved shared inputs: expired proposals may carry
+    // upgrade-introduced type args (e.g. IgnoreMember), which the
+    // fullnode's simulate-time resolver cannot inspect on sui >= 1.76
+    // unless every shared input is pre-resolved.
     let hashi_arg = builder.object(executor.hashi_input().await?);
     let clock_arg = builder.object(crate::sui_tx_executor::clock_input());
 
+    // Add a move call for each expired proposal
     let mut deletions = 0;
     for proposal in expired_proposals {
         let proposal_id_arg = builder.pure(&proposal.id);
@@ -918,6 +923,7 @@ pub async fn expired_proposals_deletion(
             continue;
         };
 
+        // Get the type argument for the proposal
         let type_arg = match &proposal.proposal_type {
             ProposalType::UpdateConfig => TypeTag::Struct(Box::new(StructTag::new(
                 type_package_id,
@@ -976,6 +982,9 @@ pub async fn expired_proposals_deletion(
             }
         };
 
+        // Active package: the type arg may name an upgrade-introduced
+        // type, and calling the original package alongside it is a
+        // linkage conflict (see build_vote_transaction).
         builder.move_call(
             Function::new(
                 executor.active_call_package_id(),
