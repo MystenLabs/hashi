@@ -77,12 +77,15 @@ it uses:
 A node does not vote for a deposit or withdrawal when:
 
 - TRM attributes a screened address itself (risk type `OWNERSHIP`) to a
-  category scored High or Severe. Exposure only through counterparties or
-  intermediaries does not count.
+  category scored High or Severe. The node matches the fixed risk type
+  `OWNERSHIP`, and no config setting changes it. Exposure only through
+  counterparties or intermediaries does not count, because anyone can send
+  dust from a flagged source to any address.
 - The deposit's transfer raises an alert at High or Severe.
 - TRM cannot screen the transfer, or rejects the request.
 
-The node logs why. The leader asking for its vote learns only that the node's
+The node logs why. For a rejected address, the log names the address, the
+matching TRM categories, and a link to the address in the TRM app. The leader asking for its vote learns only that the node's
 sanctions check has not approved the request.
 
 Transaction Monitoring is asynchronous. A node waits up to 10 seconds for TRM
@@ -93,11 +96,13 @@ node does not vote in the meantime. TRM can still alert on a transfer after
 the committee approves the deposit; hashi does not revisit an approval.
 
 A node reuses TRM's answer for the same set of addresses for 5 minutes by
-default (`trm-verdict-reuse-ms`, at most an hour) instead of asking TRM again,
-so a vote can rest on a verdict that old. Each committee member, and the node
+default (`trm-verdict-reuse-ms`, at most an hour, `0` turns reuse off) instead
+of asking TRM again, so a vote can rest on a verdict that old. Each committee member, and the node
 itself, may also spend only a limited number of TRM calls at a node
 (`trm-per-caller-burst`, `trm-per-caller-refill-per-sec`); past that limit the
-node declines for now and the request is retried, as during a TRM outage.
+node declines for now and the request is retried, as during a TRM outage. The
+burst defaults to 200 calls, which is also the minimum, and the refill rate
+defaults to 1 call per second.
 Verdict reuse and per-caller budgets are not in the 1.0 releases: a 1.0 node
 asks TRM again for every screening and has none of these 3 settings. A 1.0 node
 refuses to start if its config sets any of them.
@@ -131,3 +136,7 @@ one validator preferred to not accept, or a previous committee accepted a
 deposit that the current committee would have rejected. In either case, after
 Hashi accepts a UTXO into its pool, the protocol treats it as its own, and
 it must be available during coin selection to process withdraw requests.
+
+## Invalid TRM API key
+
+An invalid or unauthorized API key does not let requests through, and it does not mark addresses as sanctioned. When TRM answers with `401 Unauthorized` or `403 Forbidden`, the node treats the failure as transient. It logs a warning such as `TRM is unavailable to screen deposit` or `TRM is unavailable to screen withdrawal request` and does not vote. The leader retries a deposit on the next Bitcoin block, so the node keeps abstaining until you fix the key. To find a misconfigured key, search the node logs for `TRM returned 401 Unauthorized` or `TRM returned 403 Forbidden`.

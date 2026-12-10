@@ -50,7 +50,7 @@ The command must print `hashi-linux-amd64: OK`. Do not run the binary if the che
 sha256sum hashi-linux-amd64
 ```
 
-After the hash matches, verify that GitHub Actions produced the binary and make it executable:
+After the hash matches, verify that GitHub Actions produced the binary and make it executable. The `gh attestation verify` command requires the GitHub CLI (`gh`). It checks the binary's attestation, which confirms that a GitHub Actions workflow in the `MystenLabs/hashi` repository produced the binary:
 
 ```bash
 gh attestation verify hashi-linux-amd64 --repo MystenLabs/hashi
@@ -65,7 +65,7 @@ The matching public image uses the same release tag:
 docker pull mysten/hashi:<network>-X.Y   # for example mysten/hashi:mainnet-1.0
 ```
 
-The release notes include the image's immutable OCI digest. Pin that digest when a deployment must remain on the exact image regardless of tags:
+The release notes include the image's immutable OCI digest. Pin that digest when a deployment must remain on the exact image regardless of tags. The following is an image reference, not a command. Use it as the image value in your deployment configuration:
 
 ```text
 mysten/hashi@sha256:<digest>

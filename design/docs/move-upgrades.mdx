@@ -114,8 +114,9 @@ Use this sequence for every upgrade:
    **weight**, not merely two thirds of node count.
 5. Reach proposal quorum, then separately execute and publish the upgrade with
    `hashi proposal execute-upgrade <proposal-id> --package-path <dir>`, built
-   from the same commit and `sui` binary as the proposal's digest. Votes never
-   auto-publish a package.
+   from the same commit and `sui` binary as the proposal's digest. The
+   `<proposal-id>` value is the ID of the upgrade proposal you created in
+   step 1. Votes never auto-publish a package.
 6. Verify the package-upgrade checkpoint, enabled-version set, active routing,
    and validator health before resuming ordinary rollout work.
 
@@ -182,3 +183,11 @@ v2-style afterward.
 The pre-Mainnet tree ships this way already: the legacy module is gone,
 the atomic proposal type carries the name `upgrade`, and it is the only upgrade path.
 Mainnet begins with it from genesis.
+
+## How is quorum weight calculated?
+
+Hashi computes quorum in basis points of the current committee's total weight. An `Upgrade` proposal needs 6667 bps, more than two thirds of total weight, which matches the Sui system's quorum threshold and the threshold for committee certificates. The threshold weight uses ceiling division, so the required weight is never below the true fractional threshold. A proposal reaches quorum when the summed weight of its voters in the current committee is greater than or equal to this rounded-up threshold weight. When you check upgraded validator weight before voting, compare it against the rounded-up value, not against an exact two-thirds fraction.
+
+## How do you confirm the build matches the proposal digest?
+
+`hashi proposal execute-upgrade` builds the package with `sui move build` and prints the result as `Built digest:` followed by the `0x`-prefixed hex digest. Compare this value with the digest the proposal records, which proposal creation prints as `Digest:`. The package must be byte-identical to the build whose digest went into the proposal: same commit and same `sui` binary. The chain enforces the match when it processes the `Upgrade` command, so a mismatched build cannot publish. Before building, the command also verifies that the package's `PACKAGE_VERSION` constant is exactly 1 more than the currently published version.

@@ -402,6 +402,25 @@ For remote restore commands and an on-page recovery checklist, see
 [Restore and infrastructure limits](#restore-and-infrastructure-limits) and
 [Machine-loss recovery](#machine-loss-recovery) below.
 
+### Restore from a local archive
+
+To restore from a local file, pass the archive path as the first argument to
+`hashi backup restore` and choose a destination with `--output-dir` (default
+`.`). The archive name must end in `.tar` or `.tar.asc`. To decrypt a
+`.tar.asc` archive, add `--backup-pgp-secret-key` with the path to your secret
+key file, or `--use-gpg-agent` to decrypt through GnuPG:
+
+```bash
+hashi backup restore ARCHIVE_PATH --backup-pgp-secret-key SECRET_KEY_PATH --output-dir OUTPUT_DIR
+```
+
+Hashi extracts the files into a directory under the output directory whose
+name is the archive name without the suffix. For example,
+`<backup-prefix>-20260409T230419Z.tar.asc` restores into
+`<backup-prefix>-20260409T230419Z`. `--region`, `--version-id`, and
+`--generation` apply only to remote restores, and Hashi rejects them for local
+files.
+
 ## Remote backups
 
 > **Remote backups are not in the 1.0 releases.** `mainnet-1.0` and `testnet-1.0` save backups locally only and cannot restore from an `s3://` or `gs://` URI. They reject a config that sets `[backup-remote]`. The upload and remote-restore steps in this section, including [Restore and infrastructure limits](#restore-and-infrastructure-limits) and step 1 of [Machine-loss recovery](#machine-loss-recovery), apply only to later releases. The rest of [Machine-loss recovery](#machine-loss-recovery) and [Suspected node compromise](#suspected-node-compromise) apply to 1.0 too.

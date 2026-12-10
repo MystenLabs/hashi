@@ -161,3 +161,16 @@ sequenceDiagram
 For step-by-step instructions with the CLI or the SDK, see
 [Withdraw BTC](hbtc/withdraw.mdx) and [Cancel a Withdrawal](hbtc/cancel.mdx).
 For a detailed breakdown of each phase, see [Withdraw](withdraw.mdx).
+
+### hBTC during a withdrawal
+
+When you submit a withdrawal request, Hashi holds your `hBTC` with the request
+and does not burn it yet. The committee approves the request, and the leader
+then batches 1 or more approved requests into a withdrawal transaction. When
+the leader commits that transaction onchain, Hashi burns the `hBTC` of each
+request in it and locks the Bitcoin inputs that the transaction spends.
+
+Until the leader commits your request into a withdrawal transaction, you can
+cancel it after the `withdrawal_cancellation_cooldown_ms` cooldown, and Hashi
+refunds your `hBTC`. Only the original requester can cancel. After the commit,
+you can no longer cancel. See [Cancel a Withdrawal](hbtc/cancel.mdx).

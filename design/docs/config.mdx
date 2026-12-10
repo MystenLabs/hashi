@@ -245,7 +245,9 @@ creates a proposal and again when it executes. It checks the rule that
 `mpc_weight_reduction_allowed_delta` stays below
 `mpc_max_faulty_in_basis_points` only at execution, on the
 resulting store, so move both keys in one proposal when one would cross the
-other. The epoch config also refuses the retired keys
+other. A proposal that breaks the rule still passes creation and can collect
+votes, then aborts at execution with `EInconsistentMpcConfig`. The order of
+entries in the proposal does not matter. The epoch config also refuses the retired keys
 `mpc_threshold_in_basis_points` and `mpc_nonce_generation_protocol`.
 
 At execution, the proposal checks this invariant on the resulting epoch config:
@@ -325,9 +327,34 @@ through the `UpdateConfig` proposal.
 The guardian's x-only BTC public key (32 bytes), pinned at launch
 (`finish_publish`). Every 2-of-2 deposit address derives from it, so it
 is write-once and not updatable through the `UpdateConfig` proposal. The
-guardian's URLs remain governable: `guardian_url`, its public endpoint, and
-`guardian_node_url`, the endpoint nodes call. A node resolves
-`guardian_node_url` once, so it picks up a change only after a restart.
+guardian's URLs, [`guardian_url`](#guardian_url) and
+[`guardian_node_url`](#guardian_node_url), remain governable.
+
+### `guardian_url`
+
+| | |
+|---|---|
+| **Key** | `guardian_url` |
+| **Type** | `string` |
+| **Default** | Set at launch (`finish_publish`) |
+
+The guardian's public endpoint: `/info`, the key-provisioner relay, and every
+other guardian call that is not a node RPC. Nodes don't dial it. Unlike
+`guardian_btc_public_key`, this key remains governable through the
+`UpdateConfig` proposal.
+
+### `guardian_node_url`
+
+| | |
+|---|---|
+| **Key** | `guardian_node_url` |
+| **Type** | `string` |
+| **Default** | Set at launch (`finish_publish`) |
+
+The guardian endpoint that nodes call, presenting their registered TLS key.
+This key remains governable through the `UpdateConfig` proposal. A node
+resolves `guardian_node_url` once, so it picks up a change only after a
+restart.
 
 ## Derived values
 
@@ -355,10 +382,26 @@ threshold. With defaults: `30,000 - 546 = 29,454 sats` per request.
 
 ## Adding a parameter without a package upgrade
 
-The Move package reads only the keys documented on this page; any other key
-is opaque to it, and the node software consumes it. To make a node-side
-setting governable, pass an `AddConfig` proposal naming the key, its initial
-value (which fixes the key's type for later updates), and the store: the epoch
-config when every node must agree on the value for the whole epoch, the
-instant config otherwise. A node reads an absent key as its built-in default,
-so you can add the key before or after the node release that consumes it.
+The Move package reads only the keys documented in the preceding sections; any
+other key is opaque to it, and the node software consumes it. To make a
+node-side setting governable, pass an `AddConfig` proposal naming the key, its
+initial value (which fixes the key's type for later updates), and the store: the
+epoch config when every node must agree on the value for the whole epoch, the
+instant config otherwise. A node reads an absent key as its built-in default, so
+you can add the key before or after the node release that consumes it.
+
+## Proposal thresholds
+
+The approval threshold for every proposal type except `EmergencyPause` is not
+a key in either config store. Each proposal module defines it as a constant in
+basis points of committee weight and passes it to `proposal::create`:
+
+```move
+const THRESHOLD_BPS: u64 = 6667;
+```
+
+You cannot read or change these thresholds through the config stores. The
+`EmergencyPause` thresholds are config keys:
+[`governance_emergency_pause_threshold_bps`](#governance_emergency_pause_threshold_bps)
+and
+[`governance_emergency_unpause_threshold_bps`](#governance_emergency_unpause_threshold_bps).
