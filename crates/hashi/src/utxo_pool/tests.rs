@@ -2163,30 +2163,6 @@ fn test_aggregate_ancestor_count_two_deep_chains_rejected() {
 }
 
 #[test]
-fn test_aggregate_ancestor_count_retries_fewest_ancestors_when_largest_exhausts_budget() {
-    // Largest UTXO (1M sat) has 24 confirmed-but-Sui-pending ancestors, which
-    // alone exhausts the 25-tx package budget and forces skipping both smaller
-    // UTXOs under largest-first. The fallback pass must select B + C instead.
-    let deep = pending_utxo_mixed(1, 1_000_000, &[(1, 1_000, 10_000); 24]);
-    let b = pending_utxo_deep(2, 900_000, 1, 10_000);
-    let c = pending_utxo_deep(3, 800_000, 1, 10_000);
-    let requests = vec![make_request(1, 1_500_000, 0)];
-
-    let result = select_coins(
-        &[deep, b, c],
-        &requests,
-        &default_params(),
-        default_fee_rate(),
-    )
-    .expect("fallback fewest-ancestors pass should fund the request with B + C");
-    assert_eq!(result.inputs.len(), 2);
-    assert!(result.inputs.iter().all(|u| u.id != make_utxo_id(1)));
-    assert!(result.inputs.iter().any(|u| u.id == make_utxo_id(2)));
-    assert!(result.inputs.iter().any(|u| u.id == make_utxo_id(3)));
-    assert_conservation(&result);
-}
-
-#[test]
 fn test_aggregate_ancestor_count_exact_boundary() {
     let requests = vec![make_request(1, 1_300_000, 0)];
 

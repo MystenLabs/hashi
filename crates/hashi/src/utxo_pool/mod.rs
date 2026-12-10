@@ -747,51 +747,6 @@ fn fee_for_weight(fee_rate: FeeRate, weight: Weight) -> u64 {
         .expect("fee computation overflow: fee rate or weight is unreasonably large")
 }
 
-struct FundingAttempt<'a> {
-    inputs: Vec<&'a UtxoCandidate>,
-    input_total: u64,
-    pending_ancestors: usize,
-    overflow_package_txs: Option<usize>,
-}
-
-fn select_funding_inputs<'a>(
-    candidates: &[&'a UtxoCandidate],
-    max_inputs: usize,
-    total_requested: u64,
-) -> FundingAttempt<'a> {
-    let mut inputs = Vec::new();
-    let mut input_total = 0u64;
-    let mut selected_ancestors = std::collections::HashSet::<Address>::new();
-    let mut overflow_package_txs: Option<usize> = None;
-
-    for &utxo in candidates {
-        if inputs.len() >= max_inputs || input_total >= total_requested {
-            break;
-        }
-        if let UtxoStatus::Pending { chain } = &utxo.status {
-            let new_ancestors = chain
-                .iter()
-                .filter(|a| !selected_ancestors.contains(&a.id))
-                .count();
-            let combined = selected_ancestors.len() + new_ancestors;
-            if !fits_pending_package_limit(combined) {
-                overflow_package_txs.get_or_insert(combined.saturating_add(1));
-                continue;
-            }
-            selected_ancestors.extend(chain.iter().map(|a| a.id));
-        }
-        inputs.push(utxo);
-        input_total += utxo.amount;
-    }
-
-    FundingAttempt {
-        inputs,
-        input_total,
-        pending_ancestors: selected_ancestors.len(),
-        overflow_package_txs,
-    }
-}
-
 /// Select UTXOs and plan a batched withdrawal transaction.
 ///
 /// Uses a `TransactionBuilder` to construct the transaction
@@ -896,42 +851,51 @@ pub fn select_coins(
         .collect();
     pool.sort_by(|a, b| b.amount.cmp(&a.amount).then_with(|| a.id.cmp(&b.id)));
 
-    let mut attempt = select_funding_inputs(&pool, params.max_inputs, total_requested);
-    if attempt.input_total < total_requested {
-        let reachable: u64 = pool.iter().take(params.max_inputs).map(|u| u.amount).sum();
-        let Some(attempted_package_txs) = attempt
-            .overflow_package_txs
-            .filter(|_| reachable >= total_requested)
-        else {
-            return Err(CoinSelectionError::InsufficientFunds {
-                available: pool.iter().map(|u| u.amount).sum(),
-                selected: attempt.input_total,
-                required: total_requested,
-                selected_inputs: attempt.inputs.len(),
-                max_inputs: params.max_inputs,
-            });
-        };
+    let mut input_total = 0u64;
+    let mut selected_ancestors = std::collections::HashSet::<Address>::new();
+    let mut overflow_package_txs: Option<usize> = None;
 
-        // Largest-first can spend the package budget on one deep input; retry fewest ancestors first
-        pool.sort_by_key(|u| (u.status.chain_depth(), std::cmp::Reverse(u.amount), u.id));
-        let retry = select_funding_inputs(&pool, params.max_inputs, total_requested);
-        if retry.input_total < total_requested {
-            let pending_inputs = attempt
-                .inputs
+    for utxo in &pool {
+        if builder.inputs.len() >= params.max_inputs || input_total >= total_requested {
+            break;
+        }
+        if let UtxoStatus::Pending { chain } = &utxo.status {
+            let new_ancestors = chain
                 .iter()
-                .filter(|u| matches!(u.status, UtxoStatus::Pending { .. }))
+                .filter(|a| !selected_ancestors.contains(&a.id))
                 .count();
+            let combined = selected_ancestors.len() + new_ancestors;
+            if !fits_pending_package_limit(combined) {
+                overflow_package_txs.get_or_insert(combined.saturating_add(1));
+                continue;
+            }
+            selected_ancestors.extend(chain.iter().map(|a| a.id));
+        }
+        builder.inputs.push(utxo);
+        input_total += utxo.amount;
+    }
+
+    if input_total < total_requested {
+        let reachable: u64 = pool.iter().take(params.max_inputs).map(|u| u.amount).sum();
+        if let Some(attempted_package_txs) = overflow_package_txs
+            && reachable >= total_requested
+        {
             return Err(CoinSelectionError::ExceedsMaxAncestorCount {
                 max_package_txs: MAX_PENDING_PACKAGE_TXS,
-                selected_inputs: attempt.inputs.len(),
-                pending_inputs,
-                pending_ancestors: attempt.pending_ancestors,
+                selected_inputs: builder.inputs.len(),
+                pending_inputs: builder.pending_input_count(),
+                pending_ancestors: selected_ancestors.len(),
                 attempted_package_txs,
             });
         }
-        attempt = retry;
+        return Err(CoinSelectionError::InsufficientFunds {
+            available: pool.iter().map(|u| u.amount).sum(),
+            selected: input_total,
+            required: total_requested,
+            selected_inputs: builder.inputs.len(),
+            max_inputs: params.max_inputs,
+        });
     }
-    builder.inputs = attempt.inputs;
 
     let raw_change = builder.compute_raw_change();
 
