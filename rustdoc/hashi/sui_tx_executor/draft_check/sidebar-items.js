@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_GAS_PRICE"],"enum":["Refusal"],"fn":["budget_cap","check","simulation_request"],"struct":["Draft","SimulatedExecutionFailure"]};
