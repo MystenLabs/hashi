@@ -921,6 +921,11 @@ impl SuiTxExecutor {
         Ok(builder)
     }
 
+    /// Execute the first phase of deposit confirmation: record the
+    /// committee certificate against the deposit request via
+    /// `deposit::approve_deposit`. The deposit is not yet final — it
+    /// must still pass `confirm_deposit` after the configured time-delay
+    /// window has elapsed. Returns the checkpoint containing the transaction.
     #[tracing::instrument(
         level = "info",
         skip_all,
@@ -1023,6 +1028,10 @@ impl SuiTxExecutor {
         Ok(builder)
     }
 
+    /// Execute a batch deletion of expired deposit requests.
+    ///
+    /// This builds and executes a PTB that calls `deposit::delete_expired_deposit`
+    /// for each expired request in the batch.
     #[tracing::instrument(
         level = "info",
         skip_all,
@@ -1155,6 +1164,14 @@ impl SuiTxExecutor {
         Ok(builder)
     }
 
+    /// Execute a batch deposit request transaction.
+    ///
+    /// Creates multiple deposit requests on-chain in a single PTB by repeating
+    /// the deposit sequence for each UTXO output:
+    /// 1. Creating a UTXO object (txid, vout, amount, derivation_path)
+    /// 2. Calling deposit(hashi, utxo, clock) which creates the DepositRequest on-chain
+    ///
+    /// Returns the deposit request IDs on success.
     #[tracing::instrument(
         level = "info",
         skip_all,
@@ -1249,6 +1266,14 @@ impl SuiTxExecutor {
         Ok(builder)
     }
 
+    /// Execute a batch deposit request transaction from multiple Bitcoin txids.
+    ///
+    /// Each entry is `(txid, vout, amount)`. All deposits share the same
+    /// optional `derivation_path`. This packs multiple deposits into a single
+    /// PTB, reducing round-trips compared to individual calls.
+    ///
+    /// Callers must ensure the batch size stays within the PTB command limit
+    /// (roughly 300 deposits per PTB due to the 1024-command cap).
     #[tracing::instrument(
         level = "info",
         skip_all,
@@ -1473,6 +1498,11 @@ impl SuiTxExecutor {
         Ok(builder)
     }
 
+    /// Tear down a reconfiguration that has overrun its Sui epoch
+    /// (`reconfig::abort_reconfig`). Permissionless on chain; `epoch` names
+    /// the pending target so a stale submission cannot abort a newer one.
+    /// A failed status surfaces as `TransactionExecutionError` so the
+    /// caller can tell a lost abort race from a real failure.
     #[tracing::instrument(level = "info", skip_all, fields(epoch))]
     pub async fn execute_abort_reconfig(&mut self, epoch: u64) -> anyhow::Result<()> {
         let builder = self.build_abort_reconfig(epoch).await?;
@@ -1520,6 +1550,8 @@ impl SuiTxExecutor {
         Ok(builder)
     }
 
+    /// Submit the outgoing committee handoff and activate its successor in one
+    /// PTB, so the handoff certificate is never committed before activation.
     #[tracing::instrument(level = "info", skip_all)]
     pub async fn execute_end_reconfig(
         &mut self,
@@ -1691,6 +1723,12 @@ impl SuiTxExecutor {
         Ok(builder)
     }
 
+    /// Execute a certificate submission transaction.
+    ///
+    /// This submits a DKG, rotation, or nonce generation certificate to the on-chain
+    /// certificate store. The certificate contains the dealer's message hash and
+    /// committee signature. Every submit entry takes the Sui `Clock` and stamps
+    /// the submission with chain time, so the argument is unconditional.
     #[tracing::instrument(
         level = "info",
         skip_all,
@@ -1741,6 +1779,11 @@ impl SuiTxExecutor {
         Ok(builder)
     }
 
+    /// Execute `withdraw::approve_request` to approve one withdrawal request
+    /// on-chain. One request per transaction (matching `execute_approve_deposit`)
+    /// so a duplicate approval aborting on-chain cannot take unrelated
+    /// approvals down with it. Returns the checkpoint the transaction landed
+    /// in, for the caller's object-mirror wait.
     #[tracing::instrument(
         level = "info",
         skip_all,
@@ -1856,6 +1899,8 @@ impl SuiTxExecutor {
         Ok(builder)
     }
 
+    /// Execute `withdraw::commit_withdrawal_tx` to commit to a withdrawal on-chain.
+    /// - `r: &Random`
     #[tracing::instrument(
         level = "info",
         skip_all,
@@ -1959,6 +2004,13 @@ impl SuiTxExecutor {
         Ok(builder)
     }
 
+    /// Execute `withdraw::commit_input_signatures` to durably record one chunk of
+    /// out-of-order per-input MPC signatures on-chain. Cert is over
+    /// `MpcInputSignaturesMessage { withdrawal_id, indices, signatures }`.
+    ///
+    /// Sui limits each pure argument to 16 KiB; the `Vec<Vec<u8>>` of signatures
+    /// is split into chunks that each fit the pure-arg budget and stitched back
+    /// via `0x1::vector::append` in the PTB.
     #[tracing::instrument(
         level = "info",
         skip_all,
@@ -2021,6 +2073,10 @@ impl SuiTxExecutor {
         Ok(builder)
     }
 
+    /// Execute `withdraw::finalize_withdrawal` to attach the one-shot guardian
+    /// signatures and flip the broadcast gate once every input is MPC-signed.
+    /// Cert is over `WithdrawalSignedMessage { withdrawal_id, signatures (read
+    /// from the batch on-chain), guardian_signatures }`.
     #[tracing::instrument(
         level = "info",
         skip_all,
@@ -2190,6 +2246,8 @@ impl SuiTxExecutor {
         let mut builder = TransactionBuilder::new();
         let package_id = self.active_call_package_id();
         let hashi_arg = builder.object(self.hashi_input().await?);
+
+        // Build the vector<UtxoId> argument
         let utxo_id_type = StructTag::new(
             self.hashi_ids.package_id,
             Identifier::from_static("utxo"),
