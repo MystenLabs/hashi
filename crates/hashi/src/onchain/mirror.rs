@@ -217,8 +217,13 @@ async fn ensure_bootstrapped(
     state.replace_package_versions(package_versions);
     state.replace_hashi_state(hashi);
     state.reconcile_deposit_tracker();
-    if let Some((version, package)) = latest_package {
-        state.add_package_version(version, package);
+    match latest_package {
+        Some((1, package)) if package != state.package_id_original() => tracing::warn!(
+            %package,
+            "the scraped root's upgrade cap names another package as version 1; keeping the configured id"
+        ),
+        Some((version, package)) => state.add_package_version(version, package),
+        None => {}
     }
     // A reset, not an advance: the scrape replaced the state wholesale,
     // so the watermark must say exactly what the scrape covers — even
@@ -526,6 +531,17 @@ fn handle_effects(state: &OnchainState, timestamp_ms: u64, effects: Vec<apply::E
                     metrics.reconfig_aborted_total.inc();
                 }
                 state.notify(Notification::ReconfigAborted(epoch));
+            }
+            apply::Effect::PackageUpgraded {
+                package,
+                version: 1,
+            } => {
+                if package != state.package_id_original() {
+                    tracing::warn!(
+                        %package,
+                        "the root's upgrade cap names another package as version 1; keeping the configured id"
+                    );
+                }
             }
             apply::Effect::PackageUpgraded { package, version } => {
                 // The apply layer already extended the version map

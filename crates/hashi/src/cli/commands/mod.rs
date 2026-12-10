@@ -63,19 +63,5 @@ pub async fn resolve_latest_enabled_package(
     )
     .await
     .context("failed to read on-chain governance state to resolve the enabled package")?;
-    let state = state.state();
-    let published: Vec<u64> = state
-        .package_versions()
-        .versions()
-        .keys()
-        .copied()
-        .collect();
-    let version = state
-        .version_support(&published)
-        .active_version()
-        .context("no on-chain package version is both enabled and published")?;
-    state
-        .package_versions()
-        .get(version)
-        .with_context(|| format!("package id for enabled version {version} is not known"))
+    state.state().latest_enabled_package()
 }
