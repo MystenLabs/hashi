@@ -172,13 +172,12 @@ async fn push_once(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::rngs::OsRng;
 
     #[test]
     fn build_identity_pem_produces_parseable_reqwest_identity() {
         // If reqwest rejects the PEM bundle we generate, the production push task
         // can never authenticate.
-        let key = ed25519_dalek::SigningKey::generate(&mut OsRng);
+        let key = ed25519_dalek::SigningKey::from_bytes(&rand::random());
         let pem = build_identity_pem(&key).expect("identity PEM construction");
         reqwest::tls::Identity::from_pem(pem.as_bytes())
             .expect("reqwest accepts the identity PEM we produce");
@@ -186,7 +185,7 @@ mod tests {
 
     #[test]
     fn build_client_succeeds_for_valid_identity() {
-        let key = ed25519_dalek::SigningKey::generate(&mut OsRng);
+        let key = ed25519_dalek::SigningKey::from_bytes(&rand::random());
         let pem = build_identity_pem(&key).expect("identity PEM");
         let _client = build_client(&pem).expect("client build");
     }

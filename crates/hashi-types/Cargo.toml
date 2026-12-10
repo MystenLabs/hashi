@@ -31,6 +31,7 @@ base64ct.workspace = true
 hpke.workspace = true
 rand.workspace = true
 rand_core.workspace = true
+rand_core_compat = { version = "0.1.1", default-features = false, features = ["rand_core_0_6", "rand_core_0_10"] }
 k256.workspace = true
 bitcoin.workspace = true
 blake2 = "0.10"
