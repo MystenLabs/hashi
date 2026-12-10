@@ -25,7 +25,8 @@ use sui_sdk_types::Address;
 use thiserror::Error;
 
 use crate::onchain::types::UtxoId;
-use crate::withdrawals::MAX_ANCESTOR_DEPTH;
+use crate::withdrawals::MAX_PENDING_PACKAGE_TXS;
+use crate::withdrawals::fits_pending_package_limit;
 
 #[cfg(test)]
 mod tests;
@@ -637,6 +638,27 @@ pub enum CoinSelectionError {
         unconfirmed_ancestors: usize,
     },
 
+    /// The transaction plus its unique pending ancestors across all selected
+    /// inputs would exceed Bitcoin Core's ancestor limit
+    /// (`MAX_PENDING_PACKAGE_TXS`).
+    #[error(
+        "could not fund batch without exceeding the {max_package_txs}-tx pending package limit \
+         (accepted {selected_inputs} inputs, {pending_inputs} pending, {pending_ancestors} unique \
+         pending ancestors; next candidate would reach {attempted_package_txs} txs)"
+    )]
+    ExceedsMaxAncestorCount {
+        /// Maximum transactions allowed in the pending ancestor package (including this tx).
+        max_package_txs: usize,
+        /// Number of inputs accepted before skipping overflowing candidates.
+        selected_inputs: usize,
+        /// Number of accepted inputs created by pending transactions.
+        pending_inputs: usize,
+        /// Number of unique pending ancestor transactions across accepted inputs.
+        pending_ancestors: usize,
+        /// Pending package size (including this tx) that the first overflowing candidate would have reached.
+        attempted_package_txs: usize,
+    },
+
     /// A selected request's amount is smaller than the per-request fee share,
     /// which would produce a zero-value or negative output.
     ///
@@ -667,6 +689,7 @@ impl CoinSelectionError {
             Self::InsufficientFunds { .. } => "insufficient_funds",
             Self::ExceedsMaxWeight { .. } => "exceeds_max_weight",
             Self::ExceedsMaxAncestorPackageWeight { .. } => "exceeds_max_ancestor_package_weight",
+            Self::ExceedsMaxAncestorCount { .. } => "exceeds_max_ancestor_count",
             Self::RequestAmountTooSmall { .. } => "request_amount_too_small",
         }
     }
@@ -737,8 +760,8 @@ fn fee_for_weight(fee_rate: FeeRate, weight: Weight) -> u64 {
 ///
 /// 2. **Input selection** — UTXOs are sorted largest-first, then selected
 ///    greedily until `input_total >= total_requested`. Both confirmed and
-///    pending UTXOs are eligible, subject to the `max_mempool_chain_depth`
-///    filter. Confirmation age never affects funding order.
+///    pending UTXOs are eligible, subject to `max_mempool_chain_depth` and
+///    `MAX_PENDING_PACKAGE_TXS`. Confirmation age never affects funding order.
 ///
 /// 3. **Consolidation** — if there is change (excess input value) and
 ///    the fee rate is favourable, extra *confirmed* UTXOs are pulled in to
@@ -813,9 +836,7 @@ pub fn select_coins(
         .iter()
         .filter(|u| {
             u.status.mempool_chain_depth() <= params.max_mempool_chain_depth
-                // Also ensure that if this UTXO were to be selected, the resulting unconfirmed
-                // chain depth would be less than the max relay limit
-                && u.status.mempool_chain_depth() < MAX_ANCESTOR_DEPTH
+                && fits_pending_package_limit(u.status.chain_depth())
                 // Unspendable: its ancestors plus the lower-bound transaction
                 // weight containing this input exceed the package budget. Skipped rather
                 // than left to fail the selection, since largest-first would pick it
@@ -831,20 +852,42 @@ pub fn select_coins(
     pool.sort_by(|a, b| b.amount.cmp(&a.amount).then_with(|| a.id.cmp(&b.id)));
 
     let mut input_total = 0u64;
+    let mut selected_ancestors = std::collections::HashSet::<Address>::new();
+    let mut overflow_package_txs: Option<usize> = None;
 
     for utxo in &pool {
-        if builder.inputs.len() >= params.max_inputs {
+        if builder.inputs.len() >= params.max_inputs || input_total >= total_requested {
             break;
         }
-        if input_total >= total_requested {
-            break;
+        if let UtxoStatus::Pending { chain } = &utxo.status {
+            let new_ancestors = chain
+                .iter()
+                .filter(|a| !selected_ancestors.contains(&a.id))
+                .count();
+            let combined = selected_ancestors.len() + new_ancestors;
+            if !fits_pending_package_limit(combined) {
+                overflow_package_txs.get_or_insert(combined.saturating_add(1));
+                continue;
+            }
+            selected_ancestors.extend(chain.iter().map(|a| a.id));
         }
-
         builder.inputs.push(utxo);
         input_total += utxo.amount;
     }
 
     if input_total < total_requested {
+        let reachable: u64 = pool.iter().take(params.max_inputs).map(|u| u.amount).sum();
+        if let Some(attempted_package_txs) = overflow_package_txs
+            && reachable >= total_requested
+        {
+            return Err(CoinSelectionError::ExceedsMaxAncestorCount {
+                max_package_txs: MAX_PENDING_PACKAGE_TXS,
+                selected_inputs: builder.inputs.len(),
+                pending_inputs: builder.pending_input_count(),
+                pending_ancestors: selected_ancestors.len(),
+                attempted_package_txs,
+            });
+        }
         return Err(CoinSelectionError::InsufficientFunds {
             available: pool.iter().map(|u| u.amount).sum(),
             selected: input_total,
