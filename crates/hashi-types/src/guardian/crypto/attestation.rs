@@ -134,7 +134,8 @@ impl NitroAttestation {
     }
 }
 
-/// Live RPCs generate an uncached attestation; allow for latency and clock skew.
+/// Live RPCs may serve an attestation from the proxy's 5-second cache; allow for
+/// that, latency and clock skew.
 /// Historical S3 attestations deliberately do not use this check.
 /// The document must be at most 60 seconds old or 5 seconds in the future.
 ///

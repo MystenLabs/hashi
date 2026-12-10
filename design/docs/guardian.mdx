@@ -159,14 +159,17 @@ drops the cache after each signed withdrawal; the public HTTP `/info` view
 keeps its own cache (`INFO_CACHE_TTL_MS`, 30 seconds by default).
 
 KPs and operators use `GetAttestedGuardianInfo` to receive signed guardian state
-alongside a fresh Nitro attestation. Attested responses are never cached.
-`GetProvisioningTargetInfo` forwards to that RPC on the provisioning guardian
-(the standby when configured, otherwise the active guardian), also without caching.
+alongside a Nitro attestation, and `GetProvisioningTargetInfo` forwards to that
+RPC on the provisioning guardian (the standby when configured, otherwise the
+active guardian). Direct calls always generate a fresh attestation; the proxy
+caches both responses for 5 seconds (single-flight)
+so bursts cannot contend with withdrawals on the enclave lock, while staying
+well inside the 60-second live attestation window.
 
-The distinct RPC paths allow deployments to restrict attestation queries while
-leaving ordinary info public. The proxy does not itself add authentication for
-these queries: an access policy must cover both `GetAttestedGuardianInfo` and
-`GetProvisioningTargetInfo`.
+The distinct RPC paths still allow deployments to restrict attestation queries
+at the edge while leaving ordinary info public. The proxy does not itself add
+authentication for these queries: an access policy must cover both
+`GetAttestedGuardianInfo` and `GetProvisioningTargetInfo`.
 
 Clients that previously set `include_attestation` on `GetGuardianInfo` must switch
 to `GetAttestedGuardianInfo`. Ordinary info no longer returns an attestation or a signature. Upgrade the guardian and proxy before

@@ -1504,8 +1504,8 @@ pub mod guardian_relay_service_client {
         /// backend when one is configured, else the active guardian (first deploy).
         /// KP tooling pins its session from this instead of the node-facing
         /// GetGuardianInfo, which always answers for the ACTIVE guardian.
-        /// Always includes a fresh attestation for KP verification; never cached.
-        /// Apply the same access policy as GuardianService/GetAttestedGuardianInfo.
+        /// Includes a freshly generated attestation; the proxy caches it for up to 5s.
+        /// Apply the same external access policy as GuardianService/GetAttestedGuardianInfo.
         pub async fn get_provisioning_target_info(
             &mut self,
             request: impl tonic::IntoRequest<super::GetProvisioningTargetInfoRequest>,
@@ -1561,8 +1561,8 @@ pub mod guardian_relay_service_server {
         /// backend when one is configured, else the active guardian (first deploy).
         /// KP tooling pins its session from this instead of the node-facing
         /// GetGuardianInfo, which always answers for the ACTIVE guardian.
-        /// Always includes a fresh attestation for KP verification; never cached.
-        /// Apply the same access policy as GuardianService/GetAttestedGuardianInfo.
+        /// Includes a freshly generated attestation; the proxy caches it for up to 5s.
+        /// Apply the same external access policy as GuardianService/GetAttestedGuardianInfo.
         async fn get_provisioning_target_info(
             &self,
             request: tonic::Request<super::GetProvisioningTargetInfoRequest>,
@@ -2612,7 +2612,8 @@ pub mod guardian_service_client {
             self.inner.unary(req, path, codec).await
         }
         /// KP/operator query: generate a fresh attestation alongside signed guardian info.
-        /// Never cached. Access can be restricted independently of GetGuardianInfo.
+        /// The guardian proxy caches responses for up to 5s (single-flight).
+        /// Access must be restricted externally, independently of GetGuardianInfo.
         pub async fn get_attested_guardian_info(
             &mut self,
             request: impl tonic::IntoRequest<super::GetAttestedGuardianInfoRequest>,
@@ -2963,7 +2964,8 @@ pub mod guardian_service_server {
             tonic::Status,
         >;
         /// KP/operator query: generate a fresh attestation alongside signed guardian info.
-        /// Never cached. Access can be restricted independently of GetGuardianInfo.
+        /// The guardian proxy caches responses for up to 5s (single-flight).
+        /// Access must be restricted externally, independently of GetGuardianInfo.
         async fn get_attested_guardian_info(
             &self,
             request: tonic::Request<super::GetAttestedGuardianInfoRequest>,
