@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use fastcrypto::groups::secp256k1::schnorr::SIGNATURE_SIZE_IN_BYTES;
 use fastcrypto::traits::ToFromBytes;
 use futures::StreamExt;
 use hashi::config::Config;
@@ -39,6 +40,7 @@ use hashi::sui_tx_executor::sweep_bootstrap;
 use hashi::sui_tx_executor::sweep_merge;
 use hashi::sui_tx_executor::sweepable_coins;
 use hashi::sui_tx_executor::validator_tx_draft;
+use hashi::utxo_pool::CoinSelectionParams;
 use hashi::withdrawals::WITHDRAWAL_ARCHIVE_RUNTIME_OBJECT_BUDGET;
 use hashi::withdrawals::WITHDRAWAL_ARCHIVE_RUNTIME_OBJECTS_PER_REQUEST;
 use hashi::withdrawals::WithdrawalTxCommitment;
@@ -54,7 +56,10 @@ use sui_rpc::field::FieldMask;
 use sui_rpc::field::FieldMaskUtil;
 use sui_rpc::proto::sui::rpc::v2::ExecuteTransactionRequest;
 use sui_rpc::proto::sui::rpc::v2::ExecuteTransactionResponse;
+use sui_rpc::proto::sui::rpc::v2::ExecutionError;
+use sui_rpc::proto::sui::rpc::v2::ExecutionStatus;
 use sui_rpc::proto::sui::rpc::v2::GetBalanceRequest;
+use sui_rpc::proto::sui::rpc::v2::execution_error::ExecutionErrorKind;
 use sui_sdk_types::Address;
 use sui_sdk_types::Digest;
 use sui_sdk_types::Identifier;
@@ -97,16 +102,21 @@ const CONCURRENCY: usize = 4;
 const CHECK_STACK_BYTES: usize = 64 * 1024 * 1024;
 const RUN_DEADLINE: Duration = Duration::from_secs(9 * 60);
 const RUN_GRACE: Duration = Duration::from_secs(2 * 60);
+const ADVISORY_DISCOVERY: Duration = Duration::from_secs(2 * 60);
 const RECORD_ATTEMPTS: usize = 3;
 const MIN_FUNDING_MIST: u64 = 50_000_000;
 const REPRESENTATIVES_PER_FUNDING: usize = 2;
 const COIN_HOLDER_CHECKPOINTS: usize = 20;
 const COIN_HOLDER_MAX_COINS: u32 = 200;
+const FIXTURE_ABORTS: &[ExecutionErrorKind] = &[ExecutionErrorKind::MoveAbort];
+const BOOTSTRAP_ABORTS: &[ExecutionErrorKind] = &[ExecutionErrorKind::InsufficientCoinBalance];
+const MERGE_ABORTS: &[ExecutionErrorKind] = &[ExecutionErrorKind::InputObjectDeleted];
 const PROBE_PATH: &str = "confirm_deposit";
 const SWEEP_BOOTSTRAP: &str = "sweep_bootstrap";
 const SWEEP_MERGE: &str = "sweep_merge";
 const SWEEP_BOOTSTRAP_AS_COIN_HOLDER: &str = "sweep_bootstrap_as_coin_holder";
 const REGISTER_FROM_THE_CLI: &str = "register_from_the_cli";
+const FIRST_REGISTRATION_FROM_THE_CLI: &str = "first_registration_from_the_cli";
 const REGISTER_FROM_THE_CLI_AS_VALIDATOR: &str = "register_from_the_cli_as_validator";
 
 #[test]
@@ -168,7 +178,7 @@ struct PastDeadline;
 
 impl std::fmt::Display for PastDeadline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("past the run deadline")
+        f.write_str("past the deadline")
     }
 }
 
@@ -192,6 +202,15 @@ async fn retry<T, Fut: Future<Output = anyhow::Result<T>>>(
             result => return result,
         }
     }
+}
+
+async fn before<T>(
+    deadline: Instant,
+    work: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    tokio::time::timeout_at(deadline.into(), work)
+        .await
+        .unwrap_or_else(|_| Err(PastDeadline.into()))
 }
 
 type Recorded = (&'static str, Result<draft_check::Draft, String>);
@@ -235,6 +254,14 @@ fn validator_drafted(
     )
 }
 
+fn fixture_config(network: &Network, validator: Address) -> Config {
+    let mut config = Config::new_for_testing();
+    config.validator_address = Some(validator);
+    config.hashi_ids = Some(network.ids);
+    config.sui_chain_id = Some(network.chain_id.to_owned());
+    config
+}
+
 async fn cli_registration_as(
     network: &Network,
     client: &Client,
@@ -242,15 +269,11 @@ async fn cli_registration_as(
 ) -> anyhow::Result<draft_check::Draft> {
     let call_package =
         hashi::cli::commands::resolve_latest_enabled_package(network.rpc, network.ids).await?;
-    let mut config = Config::new_for_testing();
-    config.validator_address = Some(validator);
-    config.hashi_ids = Some(network.ids);
-    config.sui_chain_id = Some(network.chain_id.to_owned());
     validator_tx_draft(
         &mut client.clone(),
         &network.ids,
         call_package,
-        &config,
+        &fixture_config(network, validator),
         Some(Address::from_static("0x0e")),
         None,
         None,
@@ -269,6 +292,16 @@ fn signed<T: hashi_types::intent::IntentMessage>(epoch: u64, message: T) -> Sign
         &[1],
     )
     .unwrap()
+}
+
+fn distinct_signatures(count: usize) -> Vec<Vec<u8>> {
+    (0..count as u64)
+        .map(|index| {
+            let mut signature = vec![0; SIGNATURE_SIZE_IN_BYTES];
+            signature[..8].copy_from_slice(&index.to_le_bytes());
+            signature
+        })
+        .collect()
 }
 
 fn certificate(epoch: u64) -> CommitteeSignature {
@@ -328,10 +361,11 @@ async fn record_node_drafts(
         confirmed_timestamp_ms: None,
     };
     let cert = certificate(epoch);
-    let mut config = Config::new_for_testing();
-    config.validator_address = Some(validator);
-    config.hashi_ids = Some(network.ids);
-    config.sui_chain_id = Some(network.chain_id.to_owned());
+    let config = fixture_config(network, validator);
+    let newcomer = fixture_config(network, Address::from_static("0xf1"));
+    let signatures = distinct_signatures(config.mpc_signing_chunk_size());
+    let guardian_signatures = distinct_signatures(CoinSelectionParams::DEFAULT_MAX_INPUTS);
+    let indices = (0..signatures.len() as u64).collect::<Vec<_>>();
     let encryption_key = EncryptionPrivateKey::new(&mut rand::thread_rng()).public_key();
     let signing_key = Bls12381PrivateKey::generate(&mut rand::thread_rng());
     let large_archive = WITHDRAWAL_ARCHIVE_RUNTIME_OBJECT_BUDGET
@@ -448,6 +482,24 @@ async fn record_node_drafts(
             ),
             Err(e) => (REGISTER_FROM_THE_CLI, Err(format!("{e:#}"))),
         },
+        match &cli_package {
+            Ok(cli_package) => validator_drafted(
+                FIRST_REGISTRATION_FROM_THE_CLI,
+                validator_tx_draft(
+                    &mut cli_client,
+                    &network.ids,
+                    *cli_package,
+                    &newcomer,
+                    Some(Address::from_static("0x0e")),
+                    Some(sender),
+                    None,
+                    None,
+                    true,
+                )
+                .await,
+            ),
+            Err(e) => (FIRST_REGISTRATION_FROM_THE_CLI, Err(format!("{e:#}"))),
+        },
         drafted(
             "submit_dkg_cert",
             sender,
@@ -485,7 +537,12 @@ async fn record_node_drafts(
                 .build_commit_withdrawal_tx(
                     &WithdrawalTxCommitment {
                         request_ids: vec![id],
-                        selected_utxos: vec![utxo_id],
+                        selected_utxos: (0..CoinSelectionParams::DEFAULT_MAX_INPUTS as u32)
+                            .map(|vout| UtxoId {
+                                txid: txid.into(),
+                                vout,
+                            })
+                            .collect(),
                         outputs: vec![OutputUtxo {
                             amount: 10_000,
                             bitcoin_address: vec![0; 22],
@@ -514,14 +571,14 @@ async fn record_node_drafts(
             "commit_input_signatures",
             sender,
             executor
-                .build_commit_input_signatures(&id, &[0], &[vec![0; 64]], &cert)
+                .build_commit_input_signatures(&id, &indices, &signatures, &cert)
                 .await,
         ),
         drafted(
             "finalize_withdrawal",
             sender,
             executor
-                .build_finalize_withdrawal(&id, &[vec![0; 64]], &cert)
+                .build_finalize_withdrawal(&id, &guardian_signatures, &cert)
                 .await,
         ),
         drafted(
@@ -634,9 +691,13 @@ async fn record_node_drafts(
 
 #[derive(Debug)]
 enum Outcome {
-    Passed { aborted: bool, payment: String },
+    Passed {
+        aborted: Option<ExecutionErrorKind>,
+        payment: String,
+    },
     Refused(draft_check::Refusal),
     Undecodable(String),
+    UnexpectedStatus(String),
     Failed(String),
     NotRun,
 }
@@ -658,6 +719,7 @@ fn describe_payment(transaction: &Transaction) -> String {
 async fn simulate_and_check(
     client: Client,
     draft: draft_check::Draft,
+    aborts: &[ExecutionErrorKind],
     chain: Digest,
     epoch: u64,
     deadline: Instant,
@@ -679,6 +741,10 @@ async fn simulate_and_check(
         Err(e) if e.is::<PastDeadline>() => return Outcome::NotRun,
         Err(e) => return Outcome::Failed(format!("{e:#}")),
     };
+    let status = response.transaction().effects().status();
+    let Some(success) = status.success_opt() else {
+        return Outcome::UnexpectedStatus("no execution status".to_owned());
+    };
     let transaction = match response
         .transaction()
         .transaction()
@@ -688,12 +754,25 @@ async fn simulate_and_check(
         Ok(transaction) => transaction,
         Err(e) => return Outcome::Undecodable(e.to_string()),
     };
-    match draft_check::check(&draft, chain, Some(epoch), &transaction) {
-        Ok(()) => Outcome::Passed {
-            aborted: !response.transaction().effects().status().success(),
-            payment: describe_payment(&transaction),
-        },
-        Err(refusal) => Outcome::Refused(refusal),
+    if let Err(refusal) = draft_check::check(&draft, chain, Some(epoch), &transaction) {
+        return Outcome::Refused(refusal);
+    }
+    let raw_kind = status.error().kind;
+    let kind = raw_kind.and_then(|kind| ExecutionErrorKind::try_from(kind).ok());
+    if !success && !kind.is_some_and(|kind| aborts.contains(&kind)) {
+        let kind = match (kind, raw_kind) {
+            (Some(kind), _) => kind.as_str_name().to_owned(),
+            (None, Some(raw_kind)) => format!("unknown kind {raw_kind}"),
+            (None, None) => "no error kind".to_owned(),
+        };
+        return Outcome::UnexpectedStatus(format!(
+            "aborted with {kind}: {}",
+            status.error().description_opt().unwrap_or_default()
+        ));
+    }
+    Outcome::Passed {
+        aborted: kind.filter(|_| !success),
+        payment: describe_payment(&transaction),
     }
 }
 
@@ -721,6 +800,10 @@ async fn balances(
     })
     .await?;
     Ok((balance.address_balance(), balance.coin_balance()))
+}
+
+fn bootstraps_with_coins_alone((address_balance, coin_balance): (u64, u64)) -> bool {
+    address_balance == 0 && coin_balance >= 2 * SWEEP_BOOTSTRAP_MIST
 }
 
 async fn coin_holder(client: &Client, deadline: Instant) -> anyhow::Result<Option<Address>> {
@@ -757,8 +840,7 @@ async fn coin_holder(client: &Client, deadline: Instant) -> anyhow::Result<Optio
             if payment.objects.is_empty() || !seen.insert(owner) {
                 continue;
             }
-            let (address_balance, coin_balance) = balances(client, owner, deadline).await?;
-            if address_balance != 0 || coin_balance < 2 * SWEEP_BOOTSTRAP_MIST {
+            if !bootstraps_with_coins_alone(balances(client, owner, deadline).await?) {
                 continue;
             }
             let page = retry(deadline, || {
@@ -803,28 +885,33 @@ struct Job {
     signer: Address,
     funding: Funding,
     grading: Grading,
+    aborts: &'static [ExecutionErrorKind],
     draft: draft_check::Draft,
 }
 
-async fn sweep_job(
+fn sweep_job(
+    path: &'static str,
+    owner: Address,
+    funding: Funding,
+    aborts: &'static [ExecutionErrorKind],
+    builder: TransactionBuilder,
+) -> anyhow::Result<Job> {
+    Ok(Job {
+        path,
+        signer: owner,
+        funding,
+        grading: Grading::Warns,
+        aborts,
+        draft: draft_check::Draft::new(builder, owner)?,
+    })
+}
+
+async fn merge_job(
     client: &Client,
     owner: Address,
     funding: Funding,
-    address_balance: u64,
     deadline: Instant,
 ) -> anyhow::Result<Option<Job>> {
-    let job = |path, builder| -> anyhow::Result<Option<Job>> {
-        Ok(Some(Job {
-            path,
-            signer: owner,
-            funding,
-            grading: Grading::Warns,
-            draft: draft_check::Draft::new(builder, owner)?,
-        }))
-    };
-    if address_balance < SWEEP_BOOTSTRAP_MIST {
-        return job(SWEEP_BOOTSTRAP, sweep_bootstrap(owner));
-    }
     let coins = retry(deadline, || {
         let mut client = client.clone();
         async move { sweepable_coins(&mut client, owner).await }
@@ -834,7 +921,14 @@ async fn sweep_job(
         return Ok(None);
     }
     let chunk = coins.into_iter().take(SWEEP_MERGE_MAX_COINS).collect();
-    job(SWEEP_MERGE, sweep_merge(owner, chunk))
+    sweep_job(
+        SWEEP_MERGE,
+        owner,
+        funding,
+        MERGE_ABORTS,
+        sweep_merge(owner, chunk),
+    )
+    .map(Some)
 }
 
 type Simulated = (&'static str, Address, Funding, Grading, Outcome);
@@ -857,7 +951,9 @@ fn grade(outcomes: &[Simulated]) -> Graded {
         }
         match outcome {
             Outcome::Passed { aborted, payment } => {
-                let execution = if *aborted { "aborted" } else { "executed" };
+                let execution = aborted.map_or("executed".to_owned(), |kind| {
+                    format!("aborted with {}", kind.as_str_name())
+                });
                 *graded
                     .payments
                     .entry((*path, format!("{payment}, {execution}")))
@@ -869,6 +965,9 @@ fn grade(outcomes: &[Simulated]) -> Graded {
             Outcome::Undecodable(error) => graded.failures.push(format!(
                 "{path} as {signer}: undecodable simulated transaction: {error}"
             )),
+            Outcome::UnexpectedStatus(status) => graded
+                .failures
+                .push(format!("{path} as {signer}: {status}")),
             Outcome::Failed(error) => errors
                 .entry((*path, *funding))
                 .or_default()
@@ -997,14 +1096,54 @@ async fn check_every_signing_path(network: &Network) {
     };
 
     let mut advisory = vec![];
-    for (address, (address_balance, coin_balance)) in &balance_of {
-        let funding = funding_of((*address_balance, *coin_balance));
-        if funding.coins {
-            match sweep_job(&client, *address, funding, *address_balance, deadline).await {
-                Ok(job) => advisory.extend(job),
-                Err(e) => warnings.push(format!("sweep of {address} not drafted: {e:#}")),
+    let mut coin_only_bootstrap = false;
+    for (address, &balance) in &balance_of {
+        let funding = funding_of(balance);
+        if funding.coins && balance.0 < SWEEP_BOOTSTRAP_MIST {
+            match sweep_job(
+                SWEEP_BOOTSTRAP,
+                *address,
+                funding,
+                BOOTSTRAP_ABORTS,
+                sweep_bootstrap(*address),
+            ) {
+                Ok(job) => {
+                    coin_only_bootstrap |= bootstraps_with_coins_alone(balance);
+                    advisory.push(job);
+                }
+                Err(e) => warnings.push(format!("sweep bootstrap of {address} not drafted: {e:#}")),
             }
         }
+    }
+    let advisory_deadline = deadline.min(Instant::now() + ADVISORY_DISCOVERY);
+    let mergeable = balance_of
+        .iter()
+        .filter(|(_, (address_balance, coin_balance))| {
+            *address_balance >= MIN_FUNDING_MIST && *coin_balance > 0
+        })
+        .collect::<Vec<_>>();
+    for (index, (address, &balance)) in mergeable.iter().copied().enumerate() {
+        if Instant::now() >= advisory_deadline {
+            warnings.push(format!(
+                "stopped drafting merges with {} member addresses left: past the advisory deadline",
+                mergeable.len() - index
+            ));
+            break;
+        }
+        match before(
+            advisory_deadline,
+            merge_job(&client, *address, funding_of(balance), advisory_deadline),
+        )
+        .await
+        {
+            Ok(job) => advisory.extend(job),
+            Err(e) => warnings.push(format!("coin merge of {address} not drafted: {e:#}")),
+        }
+    }
+    if !advisory.iter().any(|job| job.path == SWEEP_MERGE) {
+        warnings.push(format!(
+            "no {SWEEP_MERGE} was drafted, so it went unchecked"
+        ));
     }
 
     let mut jobs = vec![];
@@ -1036,6 +1175,7 @@ async fn check_every_signing_path(network: &Network) {
                         signer: *operator,
                         funding: *funding,
                         grading: Grading::FailsWhenOverAThirdOfAClassFails,
+                        aborts: FIXTURE_ABORTS,
                         draft: draft.with_sender(*operator),
                     });
                 }
@@ -1065,9 +1205,12 @@ async fn check_every_signing_path(network: &Network) {
         })
         .max();
     match coin_paid_validator {
-        Some((_, cli_signer)) => match retry(deadline, || {
-            cli_registration_as(network, &client, cli_signer)
-        })
+        Some((_, cli_signer)) => match before(
+            advisory_deadline,
+            retry(advisory_deadline, || {
+                cli_registration_as(network, &client, cli_signer)
+            }),
+        )
         .await
         {
             Ok(draft) => advisory.push(Job {
@@ -1075,6 +1218,7 @@ async fn check_every_signing_path(network: &Network) {
                 signer: cli_signer,
                 funding: funding_of(balance_of[&cli_signer]),
                 grading: Grading::Warns,
+                aborts: FIXTURE_ABORTS,
                 draft,
             }),
             Err(e) => warnings.push(format!(
@@ -1086,8 +1230,8 @@ async fn check_every_signing_path(network: &Network) {
              in its address balance, so the CLI's validator-signed registration went unchecked"
         )),
     }
-    if !advisory.iter().any(|job| job.path == SWEEP_BOOTSTRAP) {
-        match coin_holder(&client, deadline).await {
+    if !coin_only_bootstrap {
+        match before(advisory_deadline, coin_holder(&client, advisory_deadline)).await {
             Ok(Some(holder)) => advisory.push(Job {
                 path: SWEEP_BOOTSTRAP_AS_COIN_HOLDER,
                 signer: holder,
@@ -1096,12 +1240,13 @@ async fn check_every_signing_path(network: &Network) {
                     coins: true,
                 },
                 grading: Grading::Warns,
+                aborts: BOOTSTRAP_ABORTS,
                 draft: draft_check::Draft::new(sweep_bootstrap(holder), holder).unwrap(),
             }),
             Ok(None) => warnings.push(format!(
-                "no funded member address needed a sweep bootstrap and no coin-paid sender in \
-                 the last {COIN_HOLDER_CHECKPOINTS} checkpoints qualified, so the coin-paid \
-                 bootstrap went unchecked"
+                "no member was sure to bootstrap with coins alone and no coin-paying gas owner \
+                 in the last {COIN_HOLDER_CHECKPOINTS} checkpoints qualified, so the coin-only \
+                 bootstrap may have gone unchecked"
             )),
             Err(e) => warnings.push(format!("no coin holder to sweep as: {e:#}")),
         }
@@ -1112,7 +1257,8 @@ async fn check_every_signing_path(network: &Network) {
         .map(|job| {
             let client = client.clone();
             async move {
-                let outcome = simulate_and_check(client, job.draft, chain, epoch, deadline).await;
+                let outcome =
+                    simulate_and_check(client, job.draft, job.aborts, chain, epoch, deadline).await;
                 (job.path, job.signer, job.funding, job.grading, outcome)
             }
         })
@@ -1153,13 +1299,14 @@ async fn check_every_signing_path(network: &Network) {
 }
 
 #[derive(Clone)]
-struct AbortingFullnode {
+struct FakeFullnode {
     simulated: Transaction,
+    status: Option<ExecutionStatus>,
 }
 
 #[tonic::async_trait]
 impl sui_rpc::proto::sui::rpc::v2::transaction_execution_service_server::TransactionExecutionService
-    for AbortingFullnode
+    for FakeFullnode
 {
     async fn simulate_transaction(
         &self,
@@ -1169,16 +1316,14 @@ impl sui_rpc::proto::sui::rpc::v2::transaction_execution_service_server::Transac
         tonic::Status,
     > {
         use sui_rpc::proto::sui::rpc::v2::ExecutedTransaction;
-        use sui_rpc::proto::sui::rpc::v2::ExecutionStatus;
         use sui_rpc::proto::sui::rpc::v2::SimulateTransactionResponse;
         use sui_rpc::proto::sui::rpc::v2::TransactionEffects;
 
+        let mut effects = TransactionEffects::default();
+        effects.status = self.status.clone();
         let simulated = ExecutedTransaction::default()
             .with_transaction(self.simulated.clone())
-            .with_effects(
-                TransactionEffects::default()
-                    .with_status(ExecutionStatus::default().with_success(false)),
-            );
+            .with_effects(effects);
         Ok(tonic::Response::new(
             SimulateTransactionResponse::default().with_transaction(simulated),
         ))
@@ -1192,7 +1337,7 @@ impl sui_rpc::proto::sui::rpc::v2::transaction_execution_service_server::Transac
     }
 }
 
-async fn serve(simulated: Transaction) -> Client {
+async fn serve(simulated: Transaction, status: Option<ExecutionStatus>) -> Client {
     use sui_rpc::proto::sui::rpc::v2::transaction_execution_service_server::TransactionExecutionServiceServer;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1203,8 +1348,9 @@ async fn serve(simulated: Transaction) -> Client {
     });
     tokio::spawn(
         tonic::transport::Server::builder()
-            .add_service(TransactionExecutionServiceServer::new(AbortingFullnode {
+            .add_service(TransactionExecutionServiceServer::new(FakeFullnode {
                 simulated,
+                status,
             }))
             .serve_with_incoming(incoming),
     );
@@ -1226,50 +1372,105 @@ fn abort_reconfig() -> TransactionBuilder {
     builder
 }
 
+fn simulated(mut builder: TransactionBuilder, sender: Address, chain: Digest) -> Transaction {
+    builder.set_sender(sender);
+    builder.set_gas_budget(5_000_000);
+    builder.set_gas_price(1_000);
+    builder.add_gas_objects([ObjectInput::owned(
+        Address::from_static("0xc0"),
+        2,
+        Digest::ZERO,
+    )]);
+    let mut transaction = builder.try_build().unwrap();
+    transaction.gas_payment.objects = vec![];
+    transaction.gas_payment.owner = sender;
+    transaction.expiration = TransactionExpiration::ValidDuring {
+        min_epoch: Some(4),
+        max_epoch: Some(5),
+        min_timestamp: None,
+        max_timestamp: None,
+        chain,
+        nonce: 9,
+    };
+    transaction
+}
+
+fn aborted_with(kind: ExecutionErrorKind) -> Option<ExecutionStatus> {
+    Some(
+        ExecutionStatus::default()
+            .with_success(false)
+            .with_error(ExecutionError::default().with_kind(kind)),
+    )
+}
+
 #[tokio::test]
 async fn an_aborted_simulation_is_still_checked() {
     let sender = Address::from_static("0x5e");
     let chain = Digest::new([1; 32]);
     let deadline = Instant::now() + Duration::from_secs(30);
-    let simulated = |mut builder: TransactionBuilder| {
-        builder.set_sender(sender);
-        builder.set_gas_budget(5_000_000);
-        builder.set_gas_price(1_000);
-        builder.add_gas_objects([ObjectInput::owned(
-            Address::from_static("0xc0"),
-            2,
-            Digest::ZERO,
-        )]);
-        let mut transaction = builder.try_build().unwrap();
-        transaction.gas_payment.objects = vec![];
-        transaction.gas_payment.owner = sender;
-        transaction.expiration = TransactionExpiration::ValidDuring {
-            min_epoch: Some(4),
-            max_epoch: Some(5),
-            min_timestamp: None,
-            max_timestamp: None,
-            chain,
-            nonce: 9,
-        };
-        transaction
-    };
     let draft = draft_check::Draft::new(abort_reconfig(), sender).unwrap();
+    let move_abort = aborted_with(ExecutionErrorKind::MoveAbort);
 
-    let client = serve(simulated(abort_reconfig())).await;
-    let outcome = simulate_and_check(client, draft.clone(), chain, 4, deadline).await;
+    let client = serve(
+        simulated(abort_reconfig(), sender, chain),
+        move_abort.clone(),
+    )
+    .await;
+    let outcome =
+        simulate_and_check(client, draft.clone(), FIXTURE_ABORTS, chain, 4, deadline).await;
     assert!(
-        matches!(outcome, Outcome::Passed { aborted: true, .. }),
+        matches!(
+            outcome,
+            Outcome::Passed {
+                aborted: Some(ExecutionErrorKind::MoveAbort),
+                ..
+            }
+        ),
         "{outcome:?}"
     );
 
     let mut rewritten = abort_reconfig();
     rewritten.pure(&1u8);
-    let client = serve(simulated(rewritten)).await;
-    let outcome = simulate_and_check(client, draft, chain, 4, deadline).await;
+    let client = serve(simulated(rewritten, sender, chain), move_abort).await;
+    let outcome = simulate_and_check(client, draft, FIXTURE_ABORTS, chain, 4, deadline).await;
     assert!(
         matches!(outcome, Outcome::Refused(draft_check::Refusal::KindChanged)),
         "{outcome:?}"
     );
+}
+
+#[tokio::test]
+async fn a_simulation_without_a_status_or_with_an_unexpected_abort_fails() {
+    let sender = Address::from_static("0x5e");
+    let chain = Digest::new([1; 32]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let draft = draft_check::Draft::new(abort_reconfig(), sender).unwrap();
+
+    for (status, aborts, expected) in [
+        (None, FIXTURE_ABORTS, "no execution status"),
+        (
+            Some(ExecutionStatus::default().with_success(false)),
+            FIXTURE_ABORTS,
+            "aborted with no error kind",
+        ),
+        (
+            aborted_with(ExecutionErrorKind::FunctionNotFound),
+            FIXTURE_ABORTS,
+            "aborted with FUNCTION_NOT_FOUND",
+        ),
+        (
+            aborted_with(ExecutionErrorKind::MoveAbort),
+            &[],
+            "aborted with MOVE_ABORT",
+        ),
+    ] {
+        let client = serve(simulated(abort_reconfig(), sender, chain), status).await;
+        let outcome = simulate_and_check(client, draft.clone(), aborts, chain, 4, deadline).await;
+        assert!(
+            matches!(&outcome, Outcome::UnexpectedStatus(message) if message.starts_with(expected)),
+            "{outcome:?}"
+        );
+    }
 }
 
 #[test]
@@ -1283,7 +1484,7 @@ fn a_path_fails_when_over_a_third_of_one_funding_class_errors() {
         coins: true,
     };
     let passed = || Outcome::Passed {
-        aborted: true,
+        aborted: Some(ExecutionErrorKind::MoveAbort),
         payment: "1 coins, Validity".to_owned(),
     };
     let failed = || Outcome::Failed("Unavailable".to_owned());
@@ -1362,7 +1563,7 @@ fn a_simulation_not_run_before_the_deadline_fails_the_run() {
         coins: false,
     };
     let passed = || Outcome::Passed {
-        aborted: true,
+        aborted: Some(ExecutionErrorKind::MoveAbort),
         payment: "address balance, Validity".to_owned(),
     };
     let signer = Address::from_static;
