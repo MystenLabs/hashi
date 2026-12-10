@@ -545,6 +545,9 @@ pub(crate) fn check_commitment_shape(approval: &WithdrawalTxCommitment) -> anyho
 
 enum InputCheck {
     Refused(Vec<RefusedItem>),
+    TooManyAncestors {
+        count: usize,
+    },
     Passed {
         utxos: Vec<Utxo>,
         ancestors: (Weight, u64),
@@ -577,13 +580,13 @@ fn check_selected_inputs(
             continue;
         }
         let depth = ancestry.depth(record);
-        if depth >= MAX_ANCESTOR_DEPTH {
+        if depth >= MAX_PENDING_PACKAGE_TXS {
             refused.push(refuse(
                 "input_ancestor_depth",
                 format!(
                     "UTXO {id:?} has an unconfirmed ancestor chain of depth {depth} \
                      which, together with the new transaction, would exceed \
-                     Bitcoin Core's ancestor limit of {MAX_ANCESTOR_DEPTH}"
+                     Bitcoin Core's ancestor limit of {MAX_PENDING_PACKAGE_TXS}"
                 ),
             ));
             continue;
@@ -592,6 +595,13 @@ fn check_selected_inputs(
     }
     if !refused.is_empty() {
         return InputCheck::Refused(refused);
+    }
+    let ancestor_count = ancestry.ancestor_count();
+    // Bitcoin Core counts the new transaction itself toward its ancestor limit
+    if ancestor_count + 1 > MAX_PENDING_PACKAGE_TXS {
+        return InputCheck::TooManyAncestors {
+            count: ancestor_count,
+        };
     }
     InputCheck::Passed {
         utxos,
@@ -936,6 +946,13 @@ impl Hashi {
         };
         let (selected_utxos, (ancestor_weight, ancestor_fee)) = match checked {
             InputCheck::Refused(refused) => return Err(RefusedItems(refused).into()),
+            InputCheck::TooManyAncestors { count } => {
+                anyhow::bail!(
+                    "Selected inputs have {count} unique pending ancestors which, \
+                     together with the new transaction, would exceed Bitcoin Core's \
+                     ancestor limit of {MAX_PENDING_PACKAGE_TXS}"
+                );
+            }
             InputCheck::Passed { utxos, ancestors } => (utxos, ancestors),
         };
 
@@ -1944,7 +1961,7 @@ impl Hashi {
             .filter(|r| {
                 r.spent_by.is_none()
                     && !excluded_inputs.contains(&r.utxo.id)
-                    && ancestry.depth(r) < MAX_ANCESTOR_DEPTH
+                    && ancestry.depth(r) < MAX_PENDING_PACKAGE_TXS
             })
             .map(|r| {
                 let status =
@@ -2543,12 +2560,12 @@ fn build_utxo_status(
     }
 }
 
-/// Maximum ancestor depth permitted by Bitcoin Core's relay policy
-/// (`DEFAULT_ANCESTOR_LIMIT = 25`). Bitcoin Core counts the candidate
-/// transaction itself in the ancestor set, so a UTXO whose existing
-/// unconfirmed ancestor depth is already `MAX_ANCESTOR_DEPTH - 1` is
-/// the deepest we can safely spend.
-pub const MAX_ANCESTOR_DEPTH: usize = 25;
+/// Maximum pending transaction package size permitted by Bitcoin Core's
+/// relay policy (`DEFAULT_ANCESTOR_LIMIT = 25`). Bitcoin Core counts the
+/// candidate transaction itself plus all of its unique unconfirmed
+/// ancestors across every input, so at most `MAX_PENDING_PACKAGE_TXS - 1`
+/// unique pending ancestors are allowed in aggregate.
+pub const MAX_PENDING_PACKAGE_TXS: usize = 25;
 
 struct UnconfirmedAncestry<'a> {
     withdrawal_txns: &'a BTreeMap<Address, WithdrawalTransaction>,
@@ -2582,6 +2599,10 @@ impl<'a> UnconfirmedAncestry<'a> {
             .map_or(0, |producing_id| self.chain_depth(producing_id))
     }
 
+    fn ancestor_count(&self) -> usize {
+        self.walked.len()
+    }
+
     fn package(&self) -> (Weight, u64) {
         self.walked
             .values()
@@ -2604,7 +2625,7 @@ impl<'a> UnconfirmedAncestry<'a> {
         self.walked.insert(
             wid,
             Ancestor {
-                depth: MAX_ANCESTOR_DEPTH,
+                depth: MAX_PENDING_PACKAGE_TXS,
                 weight,
                 fee,
             },
@@ -2761,7 +2782,7 @@ fn build_ancestor_chain(
     queue.push_back((producing_id, 0usize));
 
     while let Some((wid, depth)) = queue.pop_front() {
-        if depth >= MAX_ANCESTOR_DEPTH {
+        if depth >= MAX_PENDING_PACKAGE_TXS {
             continue;
         }
 
@@ -3085,6 +3106,56 @@ mod tests {
         };
         assert_eq!(refused.len(), 1);
         assert_eq!(refused[0].reason, "request_missing");
+    }
+
+    fn append_change_chain(
+        chain_id: u8,
+        levels: u8,
+        withdrawal_txns: &mut BTreeMap<Address, WithdrawalTransaction>,
+        utxo_records: &mut BTreeMap<UtxoId, UtxoRecord>,
+    ) -> UtxoId {
+        let bytes = |level: u8| {
+            let mut b = [0u8; 32];
+            b[0] = chain_id;
+            b[1] = level;
+            b
+        };
+        for level in 1..=levels {
+            let wid = Address::new(bytes(level));
+            let mut txn = make_txn(vec![10_000], vec![1_000], vec![8_000]);
+            txn.id = wid;
+            txn.txid = BitcoinTxid::new(bytes(level));
+            txn.inputs[0].id = UtxoId {
+                txid: BitcoinTxid::new(bytes(level - 1)),
+                vout: 1,
+            };
+            withdrawal_txns.insert(wid, txn);
+            let change = UtxoId {
+                txid: BitcoinTxid::new(bytes(level)),
+                vout: 1,
+            };
+            let spender = (level < levels).then(|| Address::new(bytes(level + 1)));
+            utxo_records.insert(change, test_utxo_record(change, Some(wid), spender));
+        }
+        UtxoId {
+            txid: BitcoinTxid::new(bytes(levels)),
+            vout: 1,
+        }
+    }
+
+    #[test]
+    fn selected_inputs_reject_aggregate_ancestor_overflow() {
+        let mut withdrawal_txns = BTreeMap::new();
+        let mut utxo_records = BTreeMap::new();
+        let tip_a = append_change_chain(1, 14, &mut withdrawal_txns, &mut utxo_records);
+        let tip_b = append_change_chain(2, 14, &mut withdrawal_txns, &mut utxo_records);
+
+        let InputCheck::TooManyAncestors { count } =
+            check_selected_inputs(&[tip_a, tip_b], &utxo_records, &withdrawal_txns, vec![])
+        else {
+            panic!("two independent 14-ancestor chains must exceed the aggregate limit");
+        };
+        assert_eq!(count, 28);
     }
 
     #[test]

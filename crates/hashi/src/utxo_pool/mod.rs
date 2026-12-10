@@ -25,7 +25,7 @@ use sui_sdk_types::Address;
 use thiserror::Error;
 
 use crate::onchain::types::UtxoId;
-use crate::withdrawals::MAX_ANCESTOR_DEPTH;
+use crate::withdrawals::MAX_PENDING_PACKAGE_TXS;
 
 #[cfg(test)]
 mod tests;
@@ -815,7 +815,7 @@ pub fn select_coins(
             u.status.mempool_chain_depth() <= params.max_mempool_chain_depth
                 // Also ensure that if this UTXO were to be selected, the resulting unconfirmed
                 // chain depth would be less than the max relay limit
-                && u.status.mempool_chain_depth() < MAX_ANCESTOR_DEPTH
+                && u.status.mempool_chain_depth() < MAX_PENDING_PACKAGE_TXS
                 // Unspendable: its ancestors plus the lower-bound transaction
                 // weight containing this input exceed the package budget. Skipped rather
                 // than left to fail the selection, since largest-first would pick it
