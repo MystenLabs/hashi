@@ -1,0 +1,8 @@
+---
+source: crates/hashi/src/mpc/signing.rs
+description: "Append-only goldens of signing: do not re-accept a mismatch."
+---
+- a1164f5ea31107a4d7400838a0c9d67b8027664564c199b38ab9e24c1f858a05
+- 0c55bb276f1397c5c238c38280a634bb35f9cb0215406af7118eb29778652dfe
+- 20aaa8bcc4976dc6eca25156a7dd57437231697acde8bf29dad9e54dc762e75a
+- 5f2ff82fb87ac83972ded67722edc33a43cbfcba7cc42020478598bdd4ed5e9a

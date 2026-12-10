@@ -5318,8 +5318,17 @@ pub(crate) mod tests {
     }
 
     const GOLDEN_SEED: u64 = 2;
-    const GOLDEN_SIGNING_FIXTURE: &str =
-        "2d346c97c202394098e235e9332dd2795000940f0b1d2d6b60f16b73a9825e0f";
+
+    fn assert_signing_golden(name: &str, value: &impl serde::Serialize) {
+        insta::with_settings!({
+            snapshot_path => "golden_snapshots",
+            prepend_module_to_snapshot => false,
+            omit_expression => true,
+            description => "Append-only goldens of signing: do not re-accept a mismatch.",
+        }, {
+            insta::assert_yaml_snapshot!(name, value);
+        });
+    }
 
     #[test]
     fn golden_signing_fixture() {
@@ -5343,18 +5352,11 @@ pub(crate) mod tests {
                 bytes.extend_from_slice(&share.to_byte_array());
             }
         }
-        assert_eq!(
-            hex::encode(fastcrypto::hash::Sha256::digest(&bytes).digest),
-            GOLDEN_SIGNING_FIXTURE
+        assert_signing_golden(
+            "signing_v1_fixture",
+            &hex::encode(fastcrypto::hash::Sha256::digest(&bytes).digest),
         );
     }
-
-    const GOLDEN_PARTIALS: [&str; 4] = [
-        "a1164f5ea31107a4d7400838a0c9d67b8027664564c199b38ab9e24c1f858a05",
-        "0c55bb276f1397c5c238c38280a634bb35f9cb0215406af7118eb29778652dfe",
-        "20aaa8bcc4976dc6eca25156a7dd57437231697acde8bf29dad9e54dc762e75a",
-        "5f2ff82fb87ac83972ded67722edc33a43cbfcba7cc42020478598bdd4ed5e9a",
-    ];
 
     fn derived_key(vk: &G, address: &DerivationAddress) -> G {
         use fastcrypto::traits::ToFromBytes;
@@ -5542,26 +5544,8 @@ pub(crate) mod tests {
                 hex::encode(output.partial_sigs[0].value.to_byte_array())
             })
             .collect();
-        assert_eq!(partials, GOLDEN_PARTIALS);
+        assert_signing_golden("signing_v1_partial_signatures", &partials);
     }
-
-    const GOLDEN_PRESIG_NONCES: [&str; 5] = [
-        "177baab7675f2cf312edcd57e4469c7324995f96ef505d42f497d0a0e0ec424880",
-        "45e4159d51f588539dc7e0df0ac86790909f0387714b551f114f953b17b2455080",
-        "a4c51c75e6abdb496b581b0e84aa19f8954da72e6dfc55e2c06cc4b60f59290580",
-        "01fa1d399f7d72f95bb6bd85e90ef1be07468cc55a47edc3fae3aecd969e95d200",
-        "9a483f662371568c8fe5036a32a03631c826a23961adcd397caba208cddb5cbf00",
-    ];
-    const GOLDEN_MESSAGE_DELTAS: [&str; 3] = [
-        "39448aee8778c3764651274144dfd7457bb01dd11f1771fc0b55bc76e2d3323d",
-        "3d530db4d4c04a84d5dde298588c2afb930488f343d34af9bb311726028e72a2",
-        "4adf4bc48b673eff49843d7b0246e6eeb48ebf925fe5ff50ec13a1f2b85846e7",
-    ];
-    const GOLDEN_PRESIG_DELTAS: [&str; 2] = [
-        "e034187c4fb538109fd7a3a872595e446bbd20e876fa3b0d053919d7b3e50cb7",
-        "7e38ed822cca01e4b06848dc582c96502e3609c1e837db3f625d39009be18472",
-    ];
-    const GOLDEN_NONCE: &str = "14025d236a328aa94c49468df155dec95f0ec7ca9a36f6b82db2f6cb89b4d19a80";
 
     #[test]
     fn golden_presig_nonces_and_beacon() {
@@ -5582,7 +5566,6 @@ pub(crate) mod tests {
                     .map(|presig| hex::encode(presig.as_ref().unwrap().1.to_byte_array())),
             );
         }
-        assert_eq!(nonces, GOLDEN_PRESIG_NONCES);
 
         let randomness: [[u8; 32]; 2] = [std::array::from_fn(|i| i as u8), [0xff; 32]];
         let message_deltas: Vec<String> = [
@@ -5593,7 +5576,6 @@ pub(crate) mod tests {
         .iter()
         .map(|(r, i)| hex::encode(message_delta(r, *i, b"golden").to_byte_array()))
         .collect();
-        assert_eq!(message_deltas, GOLDEN_MESSAGE_DELTAS);
         let presig_deltas: Vec<String> = [0, 1]
             .iter()
             .map(|&index| {
@@ -5608,31 +5590,28 @@ pub(crate) mod tests {
                 )
             })
             .collect();
-        assert_eq!(presig_deltas, GOLDEN_PRESIG_DELTAS);
         let beacon = signing_delta(
             &message_delta(&randomness[0], 0, b"golden"),
             &presig_delta_at(mgr, 0),
         );
-        assert_eq!(
-            hex::encode(signing_nonce_bytes(&pooled_nonce(mgr, 0), &beacon)),
-            GOLDEN_NONCE
+
+        #[derive(serde::Serialize)]
+        struct Goldens {
+            presig_nonces: Vec<String>,
+            message_deltas: Vec<String>,
+            presig_deltas: Vec<String>,
+            signing_nonce: String,
+        }
+        assert_signing_golden(
+            "signing_v1_presig_nonces_and_beacon",
+            &Goldens {
+                presig_nonces: nonces,
+                message_deltas,
+                presig_deltas,
+                signing_nonce: hex::encode(signing_nonce_bytes(&pooled_nonce(mgr, 0), &beacon)),
+            },
         );
     }
-
-    const GOLDEN_WITHDRAWAL_TXID: &str =
-        "aadb1be8cc4bb676d6a7b1e8eb833655874053ab0263cb2166fb130df4b2b212";
-    const GOLDEN_SIGHASHES: [&str; 4] = [
-        "c7eeefa0da8d9889e6b7b99ff3c658795172a8bc20e8f974e2df44b03081dc12",
-        "60f6002fcaa46640f239f27299901c14d9f856c5d0ee9138780c562d1dbc7840",
-        "efd11b65c32eeca4365a0011307d2dc3d30643398959ebda23ce69edbb8a492f",
-        "bfa75cd7882027268fb6cdc87cb7c1d2e99d8e93d3444ceb999165943369013f",
-    ];
-    const GOLDEN_INPUT_KEYS: [&str; 4] = [
-        "ed54a01bae825b938ea324119712108b9c7fea158bca00c1ec764e40081670c5",
-        "74ee074dd433d09ed8cecd91cd2c8bc21bf2fea12283dcf6b7130f69acea400b",
-        "ce887befdd17e2e04d863cfcd5ae1ad73f80cacca4fc025e9b42c41985163e4b",
-        "9f0649d910eadb8b313f204ed384312e3d2d46980e384fcec2fec871e35f0d62",
-    ];
 
     #[test]
     fn golden_withdrawal_sighashes() {
@@ -5713,12 +5692,21 @@ pub(crate) mod tests {
                 )
             })
             .collect();
-        assert_eq!(tx.compute_txid().to_string(), GOLDEN_WITHDRAWAL_TXID);
-        assert_eq!(
-            messages.iter().map(hex::encode).collect::<Vec<_>>(),
-            GOLDEN_SIGHASHES
+
+        #[derive(serde::Serialize)]
+        struct Goldens {
+            txid: String,
+            sighashes: Vec<String>,
+            input_keys: Vec<String>,
+        }
+        assert_signing_golden(
+            "signing_v1_withdrawal_sighashes",
+            &Goldens {
+                txid: tx.compute_txid().to_string(),
+                sighashes: messages.iter().map(hex::encode).collect(),
+                input_keys: keys.clone(),
+            },
         );
-        assert_eq!(keys, GOLDEN_INPUT_KEYS);
         let signing_keys: Vec<String> = inputs
             .iter()
             .map(|input| {
@@ -5732,7 +5720,7 @@ pub(crate) mod tests {
                 )
             })
             .collect();
-        assert_eq!(signing_keys, GOLDEN_INPUT_KEYS);
+        assert_eq!(signing_keys, keys);
 
         let txn = crate::onchain::types::WithdrawalTransaction {
             id: Address::new([0x77; 32]),
