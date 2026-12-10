@@ -38,8 +38,12 @@ impl PackageVersions {
     }
 
     /// Record a published version. Inserting an existing version again
-    /// is a no-op when the id matches (replay-safe).
+    /// is a no-op when the id matches (replay-safe). Version 1, the
+    /// original publish, is fixed by [`Self::new`], so inserting it is ignored.
     pub fn insert(&mut self, version: u64, package_id: Address) {
+        if version == 1 {
+            return;
+        }
         self.versions.insert(version, package_id);
         self.ids.insert(package_id);
     }
@@ -2016,6 +2020,13 @@ mod tests {
         assert_eq!(packages.latest_id(), Some(upgraded));
         assert!(packages.contains(&hashi_package()));
         assert!(packages.contains(&upgraded));
+
+        packages.insert(1, upgraded);
+        assert_eq!(packages.get(1), Some(hashi_package()));
+        let foreign = Address::TWO;
+        packages.insert(1, foreign);
+        assert_eq!(packages.get(1), Some(hashi_package()));
+        assert!(!packages.contains(&foreign));
     }
 
     #[test]

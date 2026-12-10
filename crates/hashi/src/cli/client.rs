@@ -345,6 +345,10 @@ impl HashiClient {
             .latest_version()
     }
 
+    pub fn enabled_package_id(&self) -> anyhow::Result<Address> {
+        self.onchain_state.state().latest_enabled_package()
+    }
+
     /// The latest published package id. Transactions whose type args may name an
     /// upgrade-introduced type must be called through the latest package (v1-era
     /// type args unify fine under a newer call, but not vice versa).
@@ -1214,7 +1218,7 @@ impl HashiClient {
         let validator_arg = builder.pure(&validator);
         builder.move_call(
             Function::new(
-                self.latest_package_id()?,
+                self.enabled_package_id()?,
                 Identifier::from_static("validator"),
                 Identifier::from_static("remove_inactive_member"),
             ),
@@ -1242,7 +1246,7 @@ impl HashiClient {
         let epoch_arg = builder.pure(&epoch);
         builder.move_call(
             Function::new(
-                self.latest_package_id()?,
+                self.enabled_package_id()?,
                 Identifier::from_static("reconfig"),
                 Identifier::from_static("abort_reconfig"),
             ),
@@ -1272,7 +1276,7 @@ impl HashiClient {
         );
         builder.move_call(
             Function::new(
-                self.latest_package_id()?,
+                self.enabled_package_id()?,
                 Identifier::from_static("reconfig"),
                 Identifier::from_static("start_reconfig"),
             ),
@@ -1296,7 +1300,7 @@ impl HashiClient {
         let validator_arg = builder.pure(&validator_address);
         builder.move_call(
             Function::new(
-                self.latest_package_id()?,
+                self.enabled_package_id()?,
                 Identifier::from_static("validator"),
                 Identifier::from_static(function),
             ),

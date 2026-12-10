@@ -1320,6 +1320,17 @@ impl State {
         )
     }
 
+    pub fn latest_enabled_package(&self) -> anyhow::Result<Address> {
+        let published: Vec<u64> = self.package_versions.versions().keys().copied().collect();
+        let version = self
+            .version_support(&published)
+            .active_version()
+            .context("no on-chain package version is both enabled and published")?;
+        self.package_versions
+            .get(version)
+            .with_context(|| format!("package id for enabled version {version} is not known"))
+    }
+
     async fn scrape(
         client: Client,
         ids: HashiIds,
@@ -1417,6 +1428,30 @@ async fn scrape_package_versions(
         .try_collect()
         .await?;
 
+    pin_version_one(package_versions, package_id)
+}
+
+fn pin_version_one(
+    mut package_versions: BTreeMap<u64, Address>,
+    package_id: Address,
+) -> Result<BTreeMap<u64, Address>> {
+    if let Some((version, _)) = package_versions
+        .iter()
+        .find(|(version, id)| **version != 1 && **id == package_id)
+    {
+        anyhow::bail!(
+            "the Sui endpoint lists the configured package id {package_id} as version \
+             {version}; configure the original package id, version 1"
+        );
+    }
+    let listed = package_versions.insert(1, package_id);
+    if listed != Some(package_id) && (listed.is_some() || package_versions.len() > 1) {
+        tracing::warn!(
+            ?listed,
+            configured = %package_id,
+            "Sui endpoint did not list the configured package as version 1; using the configured id"
+        );
+    }
     Ok(package_versions)
 }
 
@@ -3033,6 +3068,31 @@ mod tests {
     use hashi_types::committee::EncryptionPrivateKey;
 
     use super::*;
+
+    #[test]
+    fn version_one_is_the_configured_package() {
+        let configured = Address::from_static("0x1");
+        let upgraded = Address::from_static("0x2");
+        assert_eq!(
+            pin_version_one(
+                BTreeMap::from([(1, Address::from_static("0xbad")), (2, upgraded)]),
+                configured
+            )
+            .unwrap(),
+            BTreeMap::from([(1, configured), (2, upgraded)])
+        );
+        assert_eq!(
+            pin_version_one(BTreeMap::new(), configured).unwrap(),
+            BTreeMap::from([(1, configured)])
+        );
+        assert!(
+            pin_version_one(
+                BTreeMap::from([(1, Address::from_static("0x5")), (2, configured)]),
+                configured
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn test_convert_move_member_info_carries_governance_flags() {

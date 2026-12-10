@@ -1975,7 +1975,7 @@ mod tests {
     fn root_write_updates_scalars_and_emits_transition_effects() {
         let mut fixture = Fixture::new();
         let root_tag = tag(addr(PACKAGE), "hashi", "Hashi", vec![]);
-        let pkg_a = addr(0x60);
+        let pkg_a = addr(PACKAGE);
         let pkg_b = addr(0x61);
 
         let out = fixture.apply(&tx(vec![written(obj(
