@@ -24,8 +24,8 @@
 //! `GetGuardianInfo` and `GetAttestedGuardianInfo` are answered from
 //! [`crate::guardian_info`].
 
+use crate::guardian_info::AttestedInfoCache;
 use crate::guardian_info::TtlCache;
-use crate::guardian_info::ATTESTED_INFO_TTL;
 use crate::guardian_info::INFO_TTL;
 use crate::log_store::LogStore;
 use crate::metrics;
@@ -59,7 +59,8 @@ pub struct CachingGuardianGrpc<S, L> {
     /// Invalidated by each forwarded withdrawal. A leader that reads after
     /// its finalize must see the new seq.
     info_cache: TtlCache<proto::GetGuardianInfoResponse>,
-    attested_info_cache: TtlCache<proto::GetAttestedGuardianInfoResponse>,
+    attested_info_cache: Arc<AttestedInfoCache>,
+    provisioning_info_cache: Arc<AttestedInfoCache>,
 }
 
 impl<S, L> CachingGuardianGrpc<S, L> {
@@ -68,13 +69,20 @@ impl<S, L> CachingGuardianGrpc<S, L> {
         &self.widlog
     }
 
-    pub fn new(inner: S, widlog: Arc<WidLogIndex<L>>, metrics: Arc<ProxyMetrics>) -> Self {
+    pub fn new(
+        inner: S,
+        widlog: Arc<WidLogIndex<L>>,
+        metrics: Arc<ProxyMetrics>,
+        attested_info_cache: Arc<AttestedInfoCache>,
+        provisioning_info_cache: Arc<AttestedInfoCache>,
+    ) -> Self {
         Self {
             inner: Arc::new(inner),
             widlog,
             metrics,
             info_cache: TtlCache::new(INFO_TTL),
-            attested_info_cache: TtlCache::new(ATTESTED_INFO_TTL),
+            attested_info_cache,
+            provisioning_info_cache,
         }
     }
 }
@@ -140,7 +148,11 @@ where
         &self,
         request: Request<proto::SignedCeremonyConfirmationRequest>,
     ) -> Result<Response<proto::CeremonyConfirmationResponse>, Status> {
-        self.inner.confirm_ceremony(request).await
+        let response = self.inner.confirm_ceremony(request).await?;
+        if response.get_ref().completed == Some(true) {
+            self.provisioning_info_cache.invalidate();
+        }
+        Ok(response)
     }
 
     async fn operator_init(
@@ -324,7 +336,10 @@ mod tests {
             &self,
             _: Request<proto::SignedCeremonyConfirmationRequest>,
         ) -> Result<Response<proto::CeremonyConfirmationResponse>, Status> {
-            unimplemented!("not exercised by tests")
+            Ok(Response::new(proto::CeremonyConfirmationResponse {
+                completed: Some(true),
+                ..Default::default()
+            }))
         }
         async fn operator_init(
             &self,
@@ -390,7 +405,7 @@ mod tests {
     ) -> CachingGuardianGrpc<StubGuardian, MemStore> {
         let metrics = test_metrics();
         let widlog = WidLogIndex::ready_for_tests(store, metrics.clone()).await;
-        CachingGuardianGrpc::new(stub, widlog, metrics)
+        CachingGuardianGrpc::new(stub, widlog, metrics, Arc::default(), Arc::default())
     }
 
     fn mock_request(wid: [u8; 32], seq: u64) -> Request<proto::SignedStandardWithdrawalRequest> {
@@ -497,6 +512,25 @@ mod tests {
 
     fn info_request() -> Request<proto::GetGuardianInfoRequest> {
         Request::new(proto::GetGuardianInfoRequest {})
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn completed_ceremony_refreshes_the_provisioning_target() {
+        let (stub, _) = StubGuardian::ok();
+        let cache = cache_over(stub, MemStore::default()).await;
+        let target = &cache.provisioning_info_cache;
+        target
+            .get_or_fetch(async { Ok(Default::default()) })
+            .await
+            .unwrap();
+        cache
+            .confirm_ceremony(Request::new(Default::default()))
+            .await
+            .unwrap();
+        let result = target
+            .get_or_fetch(async { Err(Status::unavailable("target offline")) })
+            .await;
+        assert_eq!(result.unwrap_err().code(), tonic::Code::Unavailable);
     }
 
     #[tokio::test(start_paused = true)]
@@ -722,7 +756,7 @@ mod tests {
         let (stub, count) = StubGuardian::ok();
         let metrics = test_metrics();
         let widlog = WidLogIndex::ready_for_tests(store, metrics.clone()).await;
-        let cache = CachingGuardianGrpc::new(stub, widlog, metrics);
+        let cache = CachingGuardianGrpc::new(stub, widlog, metrics, Arc::default(), Arc::default());
 
         let replayed = cache
             .standard_withdrawal(mock_request(wid, 8))

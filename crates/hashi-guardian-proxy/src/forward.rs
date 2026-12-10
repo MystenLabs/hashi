@@ -12,7 +12,7 @@
 //! equal those of its committed Sui transaction ([`crate::node::withdrawals`]).
 //! Wrapped by
 //! [`crate::node::cache::CachingGuardianGrpc`] to cache `StandardWithdrawal`
-//! and `GetGuardianInfo`.
+//! and guardian info responses.
 
 use std::sync::Arc;
 
@@ -377,6 +377,8 @@ mod tests {
             ),
             WidLogIndex::ready_for_tests(StubStore::default(), metrics.clone()).await,
             metrics,
+            Arc::default(),
+            Arc::default(),
         )
     }
 
@@ -447,6 +449,16 @@ mod tests {
             1
         );
         assert_eq!(stub.get_guardian_info_calls.load(Ordering::SeqCst), 1);
+
+        proxy
+            .standard_withdrawal(mock_request([0x11; 32], 0))
+            .await
+            .unwrap();
+        let fresh = proxy
+            .get_attested_guardian_info(Request::new(Default::default()))
+            .await
+            .unwrap();
+        assert_eq!(fresh.into_inner().attestation.unwrap().as_ref(), &[1]);
     }
 
     #[tokio::test]

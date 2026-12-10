@@ -195,6 +195,7 @@ mod tests {
         let (stub, backend) = spawn_stub().await;
         let metrics = Arc::new(ProxyMetrics::new());
         let roster = Arc::new(RosterCache::new(MemStore::default()));
+        let cache = Arc::<guardian_info::AttestedInfoCache>::default();
         let guardian = CachingGuardianGrpc::new(
             Forwarding::new(
                 backend.clone(),
@@ -205,8 +206,10 @@ mod tests {
             ),
             WidLogIndex::ready_for_tests(MemStore::default(), metrics.clone()).await,
             metrics.clone(),
+            cache.clone(),
+            cache.clone(),
         );
-        let relay = Relay::new(backend.clone(), roster);
+        let relay = Relay::new(backend.clone(), roster, cache);
         let (reporter, health) = tonic_health::server::health_reporter();
         reporter
             .set_service_status("", tonic_health::ServingStatus::Serving)
@@ -414,7 +417,7 @@ mod tests {
                 .stub
                 .get_attested_guardian_info_calls
                 .load(Ordering::SeqCst),
-            2
+            1
         );
 
         let health = HealthClient::new(channel)

@@ -22,8 +22,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::guardian_info::TtlCache;
-use crate::guardian_info::ATTESTED_INFO_TTL;
+use crate::guardian_info::AttestedInfoCache;
 use crate::kp;
 use crate::kp::roster::RosterCache;
 use crate::log_store::LogStore;
@@ -59,6 +58,16 @@ impl Accumulator {
             self.session_id = Some(live.to_string());
             self.submissions.clear();
             self.completed = false;
+        }
+    }
+
+    /// Mark `session` provisioned. The first time per session, evict the cached
+    /// attested info, which still describes the unprovisioned guardian.
+    fn complete(&mut self, session: &str, attested_info_cache: &AttestedInfoCache) {
+        self.sync_session(session);
+        if !self.completed {
+            self.completed = true;
+            attested_info_cache.invalidate();
         }
     }
 
@@ -102,16 +111,20 @@ pub struct Relay<L> {
     client: GuardianServiceClient<Channel>,
     accumulator: Arc<Mutex<Accumulator>>,
     roster: Arc<RosterCache<L>>,
-    attested_info_cache: Arc<TtlCache<proto::GetAttestedGuardianInfoResponse>>,
+    attested_info_cache: Arc<AttestedInfoCache>,
 }
 
 impl<L: LogStore> Relay<L> {
-    pub fn new(channel: Channel, roster: Arc<RosterCache<L>>) -> Self {
+    pub fn new(
+        channel: Channel,
+        roster: Arc<RosterCache<L>>,
+        attested_info_cache: Arc<AttestedInfoCache>,
+    ) -> Self {
         Self {
             client: GuardianServiceClient::new(channel),
             accumulator: Arc::new(Mutex::new(Accumulator::default())),
             roster,
-            attested_info_cache: Arc::new(TtlCache::new(ATTESTED_INFO_TTL)),
+            attested_info_cache,
         }
     }
 
@@ -277,7 +290,10 @@ impl<L: LogStore> GuardianRelayService for Relay<L> {
 
         let status = self.backend_status().await?;
         let threshold = match match_backend(verified_request, &status)? {
-            Matched::Provisioned => return Ok(done()),
+            Matched::Provisioned => {
+                acc.complete(&status.session_id, &self.attested_info_cache);
+                return Ok(done());
+            }
             Matched::Armed(arming) => {
                 check_share_id(id, arming.num_shares)?;
                 arming.threshold
@@ -310,8 +326,7 @@ impl<L: LogStore> GuardianRelayService for Relay<L> {
             .await
         {
             Ok(_) => {
-                acc.completed = true;
-                self.attested_info_cache.invalidate();
+                acc.complete(&status.session_id, &self.attested_info_cache);
                 info!(
                     session = %status.session_id,
                     shares = have,
@@ -332,8 +347,7 @@ impl<L: LogStore> GuardianRelayService for Relay<L> {
                             Ok(Matched::Provisioned)
                         ) =>
                     {
-                        acc.completed = true;
-                        self.attested_info_cache.invalidate();
+                        acc.complete(&s.session_id, &self.attested_info_cache);
                         Ok(done())
                     }
                     _ => {
@@ -660,7 +674,11 @@ mod tests {
         let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
             .unwrap()
             .connect_lazy();
-        Relay::new(channel, Arc::new(RosterCache::new(MemStore::default())))
+        Relay::new(
+            channel,
+            Arc::new(RosterCache::new(MemStore::default())),
+            Arc::default(),
+        )
     }
 
     #[tokio::test]
@@ -684,7 +702,16 @@ mod tests {
         let calls = guardian.calls.clone();
         let relay = relay_fronting(guardian).await;
 
-        for _ in 0..5 {
+        for (completed, expected_calls) in
+            [(None, 1), (Some("a"), 2), (Some("a"), 2), (Some("b"), 3)]
+        {
+            if let Some(session) = completed {
+                relay
+                    .accumulator
+                    .lock()
+                    .await
+                    .complete(session, &relay.attested_info_cache);
+            }
             let info = relay
                 .get_provisioning_target_info(Request::new(
                     proto::GetProvisioningTargetInfoRequest {},
@@ -693,8 +720,8 @@ mod tests {
                 .unwrap()
                 .into_inner();
             assert_eq!(info.attestation.unwrap().as_ref(), &[0xC; 32]);
+            assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -10,7 +10,8 @@ service GuardianService {
   rpc GetGuardianInfo(GetGuardianInfoRequest) returns (GetGuardianInfoResponse);
 
   // KP/operator query: generate a fresh attestation alongside signed guardian info.
-  // Never cached. Access can be restricted independently of GetGuardianInfo.
+  // The guardian proxy caches responses for up to 5s (single-flight).
+  // Access must be restricted externally, independently of GetGuardianInfo.
   rpc GetAttestedGuardianInfo(GetAttestedGuardianInfoRequest) returns (GetAttestedGuardianInfoResponse);
 
   // Ceremony mode only: generate a new BTC key and distribute encrypted shares.

@@ -17,6 +17,17 @@ pub const INFO_TTL: Duration = Duration::from_secs(30);
 /// collapsing floods of unauthenticated attestation requests.
 pub const ATTESTED_INFO_TTL: Duration = Duration::from_secs(5);
 
+pub type AttestedInfoCache = TtlCache<hashi_types::proto::GetAttestedGuardianInfoResponse>;
+
+impl Default for AttestedInfoCache {
+    fn default() -> Self {
+        Self::new(ATTESTED_INFO_TTL)
+    }
+}
+
+// The detached fetch has no caller deadline
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+
 struct Cached<T> {
     at: Instant,
     /// The generation when the fetch started.
@@ -49,7 +60,7 @@ impl<T> TtlCache<T> {
 impl<T: Clone + Send + 'static> TtlCache<T> {
     /// The fetch holds the lock, so a burst shares one successful backend call.
     /// It runs detached with a fresh request: a caller can't cancel it or pass
-    /// its deadline on.
+    /// its deadline on. It gives up after `FETCH_TIMEOUT` instead.
     pub async fn get_or_fetch<Fut>(&self, fetch: Fut) -> Result<T, Status>
     where
         Fut: Future<Output = Result<T, Status>> + Send + 'static,
@@ -63,7 +74,9 @@ impl<T: Clone + Send + 'static> TtlCache<T> {
             return Ok(entry.value.clone());
         }
         tokio::spawn(async move {
-            let value = fetch.await?;
+            let value = tokio::time::timeout(FETCH_TIMEOUT, fetch)
+                .await
+                .map_err(|_| Status::deadline_exceeded("guardian info fetch timed out"))??;
             *cached = Some(Cached {
                 at: Instant::now(),
                 generation,
@@ -163,6 +176,18 @@ mod tests {
             2
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_fetch_times_out_and_the_next_caller_recovers() {
+        let cache = TtlCache::<usize>::new(TEST_TTL);
+        let slow = async {
+            tokio::time::sleep(FETCH_TIMEOUT * 2).await;
+            Ok(0)
+        };
+        let err = cache.get_or_fetch(slow).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
+        assert_eq!(cache.get_or_fetch(async { Ok(1) }).await.unwrap(), 1);
     }
 
     #[tokio::test]
