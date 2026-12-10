@@ -579,26 +579,14 @@ fn check_selected_inputs(
             ));
             continue;
         }
-        let depth = ancestry.depth(record);
-        if depth >= MAX_PENDING_PACKAGE_TXS {
-            refused.push(refuse(
-                "input_ancestor_depth",
-                format!(
-                    "UTXO {id:?} has an unconfirmed ancestor chain of depth {depth} \
-                     which, together with the new transaction, would exceed \
-                     Bitcoin Core's ancestor limit of {MAX_PENDING_PACKAGE_TXS}"
-                ),
-            ));
-            continue;
-        }
+        ancestry.walk(record);
         utxos.push(record.utxo.clone());
     }
     if !refused.is_empty() {
         return InputCheck::Refused(refused);
     }
     let ancestor_count = ancestry.ancestor_count();
-    // Bitcoin Core counts the new transaction itself toward its ancestor limit
-    if ancestor_count + 1 > MAX_PENDING_PACKAGE_TXS {
+    if !fits_pending_package_limit(ancestor_count) {
         return InputCheck::TooManyAncestors {
             count: ancestor_count,
         };
@@ -932,7 +920,7 @@ impl Hashi {
         // 2. Verify each selected UTXO exists, is not locked, and collect
         //    full UTXO data. We look up via utxo_records so we can
         //    distinguish "missing" from "locked by another withdrawal" and
-        //    also inspect the `produced_by` chain for ancestor depth.
+        //    also walk pending ancestors for count and CPFP accounting.
         let checked = {
             // Only this call may run under the guard: another state read can deadlock.
             let state = self.onchain_state().state();
@@ -1955,24 +1943,22 @@ impl Hashi {
         let tx_confirmations = fetch_withdrawal_tx_confirmations(self, &withdrawal_txns).await;
 
         // Map available (unlocked) UTXOs to UtxoCandidates.
-        let mut ancestry = UnconfirmedAncestry::new(&withdrawal_txns, &utxo_records);
         let candidates: Vec<UtxoCandidate> = utxo_records
             .values()
-            .filter(|r| {
-                r.spent_by.is_none()
-                    && !excluded_inputs.contains(&r.utxo.id)
-                    && ancestry.depth(r) < MAX_PENDING_PACKAGE_TXS
-            })
-            .map(|r| {
+            .filter(|r| r.spent_by.is_none() && !excluded_inputs.contains(&r.utxo.id))
+            .filter_map(|r| {
                 let status =
                     build_utxo_status(self, r, &withdrawal_txns, &tx_confirmations, &utxo_records);
-                UtxoCandidate {
+                if !fits_pending_package_limit(status.chain_depth()) {
+                    return None;
+                }
+                Some(UtxoCandidate {
                     id: r.utxo.id,
                     amount: r.utxo.amount,
                     confirmation_age_blocks: confirmation_ages.get(&r.utxo.id).copied(),
                     spend_path: SpendPath::TaprootScriptPath2of2,
                     status,
-                }
+                })
             })
             .collect();
 
@@ -2567,6 +2553,14 @@ fn build_utxo_status(
 /// unique pending ancestors are allowed in aggregate.
 pub const MAX_PENDING_PACKAGE_TXS: usize = 25;
 
+/// Returns whether `pending_ancestors` plus the new withdrawal transaction
+/// fits within [`MAX_PENDING_PACKAGE_TXS`].
+pub(crate) const fn fits_pending_package_limit(pending_ancestors: usize) -> bool {
+    // Bitcoin Core counts the new transaction itself toward its ancestor limit
+    let package_txs = pending_ancestors.saturating_add(1);
+    package_txs <= MAX_PENDING_PACKAGE_TXS
+}
+
 struct UnconfirmedAncestry<'a> {
     withdrawal_txns: &'a BTreeMap<Address, WithdrawalTransaction>,
     utxo_records: &'a BTreeMap<UtxoId, UtxoRecord>,
@@ -2575,7 +2569,6 @@ struct UnconfirmedAncestry<'a> {
 }
 
 struct Ancestor {
-    depth: usize,
     weight: Weight,
     fee: u64,
 }
@@ -2593,10 +2586,10 @@ impl<'a> UnconfirmedAncestry<'a> {
         }
     }
 
-    fn depth(&mut self, record: &UtxoRecord) -> usize {
-        record
-            .produced_by
-            .map_or(0, |producing_id| self.chain_depth(producing_id))
+    fn walk(&mut self, record: &UtxoRecord) {
+        if let Some(producing_id) = record.produced_by {
+            self.walk_txn(producing_id);
+        }
     }
 
     fn ancestor_count(&self) -> usize {
@@ -2611,34 +2604,22 @@ impl<'a> UnconfirmedAncestry<'a> {
             })
     }
 
-    fn chain_depth(&mut self, wid: Address) -> usize {
-        if let Some(ancestor) = self.walked.get(&wid) {
-            return ancestor.depth;
+    fn walk_txn(&mut self, wid: Address) {
+        if self.walked.contains_key(&wid) {
+            return;
         }
-        let withdrawal_txns = self.withdrawal_txns;
-        let Some(txn) = withdrawal_txns.get(&wid) else {
-            return 0;
+        let Some(txn) = self.withdrawal_txns.get(&wid) else {
+            return;
         };
         let (weight, fee) = withdrawal_txn_weight(txn).map_or((Weight::ZERO, 0), |weight| {
             (weight, withdrawal_txn_fee(txn))
         });
-        self.walked.insert(
-            wid,
-            Ancestor {
-                depth: MAX_PENDING_PACKAGE_TXS,
-                weight,
-                fee,
-            },
-        );
-        let mut deepest_parent = 0;
+        self.walked.insert(wid, Ancestor { weight, fee });
         for input in &txn.inputs {
             if let Some(parent) = self.parent(input) {
-                deepest_parent = deepest_parent.max(self.chain_depth(parent));
+                self.walk_txn(parent);
             }
         }
-        let depth = 1 + deepest_parent;
-        self.walked.insert(wid, Ancestor { depth, weight, fee });
-        depth
     }
 
     fn parent(&mut self, input: &Utxo) -> Option<Address> {
@@ -3021,8 +3002,9 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let tip = &utxo_records[&test_utxo_id(depth, 0)];
-            let _ =
-                sender.send(UnconfirmedAncestry::new(&withdrawal_txns, &utxo_records).depth(tip));
+            let mut ancestry = UnconfirmedAncestry::new(&withdrawal_txns, &utxo_records);
+            ancestry.walk(tip);
+            let _ = sender.send(ancestry.ancestor_count());
         });
         assert_eq!(
             receiver.recv_timeout(Duration::from_secs(10)),
@@ -3079,16 +3061,15 @@ mod tests {
         assert_eq!(ancestors, (expected_weight, 2_000));
 
         let (withdrawal_txns, utxo_records) = change_chain(25);
-        let InputCheck::Refused(refused) = check_selected_inputs(
+        let InputCheck::TooManyAncestors { count } = check_selected_inputs(
             &[test_utxo_id(25, 1)],
             &utxo_records,
             &withdrawal_txns,
             vec![],
         ) else {
-            panic!("a change input 25 levels deep is refused");
+            panic!("a change input 25 levels deep exceeds the package limit");
         };
-        assert_eq!(refused.len(), 1);
-        assert_eq!(refused[0].reason, "input_ancestor_depth");
+        assert_eq!(count, 25);
 
         let (withdrawal_txns, utxo_records) = change_chain(2);
         let request = RefusedItem::new(

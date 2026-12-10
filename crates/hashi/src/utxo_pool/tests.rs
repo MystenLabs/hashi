@@ -2057,6 +2057,50 @@ fn test_ancestor_package_weight_limit_rejects_oversized_cluster() {
     assert_eq!(unconfirmed_ancestors, 2);
 }
 
+/// Pending inputs that individually pass `max_mempool_chain_depth` but
+/// jointly exceed `MAX_PENDING_PACKAGE_TXS` must be rejected when no other
+/// UTXOs can cover the batch, and skipped when a confirmed UTXO can.
+#[test]
+fn test_aggregate_ancestor_count_enforced_in_coin_selection() {
+    // Five independent 5-ancestor chains: each passes default depth 5, but
+    // selecting all five gives 25 + 1 = 26 > 25.
+    let pending: Vec<UtxoCandidate> = (1..=5)
+        .map(|n| pending_utxo_deep(n, 300_000, 5, 10_000))
+        .collect();
+    let requests = vec![make_request(1, 1_300_000, 0)];
+
+    let err = select_coins(&pending, &requests, &default_params(), default_fee_rate())
+        .expect_err("five independent 5-ancestor inputs must exceed the 25-tx package limit");
+    assert!(
+        matches!(
+            err,
+            CoinSelectionError::ExceedsMaxAncestorCount {
+                max_package_txs: 25,
+                selected_inputs: 4,
+                pending_inputs: 4,
+                pending_ancestors: 20,
+            }
+        ),
+        "expected ExceedsMaxAncestorCount, got {err:?}"
+    );
+
+    // Adding a confirmed UTXO lets selection skip the fifth pending UTXO and succeed.
+    let mut with_confirmed = pending;
+    with_confirmed.push(confirmed_utxo(6, 200_000));
+    let result = select_coins(
+        &with_confirmed,
+        &requests,
+        &default_params(),
+        default_fee_rate(),
+    )
+    .expect(
+        "confirmed UTXO should fund the remainder after skipping the overflowing pending input",
+    );
+    assert_eq!(result.inputs.len(), 5);
+    assert!(result.inputs.iter().any(|u| u.id == make_utxo_id(6)));
+    assert_conservation(&result);
+}
+
 /// Selection is largest-first, so an unspendable pending UTXO would be
 /// picked every retry. It must be skipped, not fail the batch.
 #[test]
