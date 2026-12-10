@@ -1320,17 +1320,6 @@ impl State {
         )
     }
 
-    pub fn latest_enabled_package(&self) -> anyhow::Result<Address> {
-        let published: Vec<u64> = self.package_versions.versions().keys().copied().collect();
-        let version = self
-            .version_support(&published)
-            .active_version()
-            .context("no on-chain package version is both enabled and published")?;
-        self.package_versions
-            .get(version)
-            .with_context(|| format!("package id for enabled version {version} is not known"))
-    }
-
     async fn scrape(
         client: Client,
         ids: HashiIds,
