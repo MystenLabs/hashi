@@ -345,10 +345,6 @@ impl HashiClient {
             .latest_version()
     }
 
-    pub fn enabled_package_id(&self) -> anyhow::Result<Address> {
-        self.onchain_state.state().latest_enabled_package()
-    }
-
     /// The latest published package id. Transactions whose type args may name an
     /// upgrade-introduced type must be called through the latest package (v1-era
     /// type args unify fine under a newer call, but not vice versa).
@@ -1178,10 +1174,9 @@ fn build_metadata(
 }
 
 impl HashiClient {
-    /// Build a `validator::resign` transaction. The call targets the latest
-    /// package (the rule for every entry an upgrade may introduce), and the
-    /// shared inputs are fully resolved (see
-    /// `build_create_proposal_transaction`).
+    /// Build a `validator::resign` transaction. The call targets the active
+    /// package, like the other governance calls, and the shared inputs are
+    /// fully resolved (see `build_create_proposal_transaction`).
     pub fn build_resign_transaction(&self) -> anyhow::Result<TransactionBuilder> {
         self.build_validator_lifecycle_transaction("resign")
     }
@@ -1218,7 +1213,7 @@ impl HashiClient {
         let validator_arg = builder.pure(&validator);
         builder.move_call(
             Function::new(
-                self.enabled_package_id()?,
+                self.call_package(),
                 Identifier::from_static("validator"),
                 Identifier::from_static("remove_inactive_member"),
             ),
@@ -1229,8 +1224,7 @@ impl HashiClient {
 
     /// Build a `reconfig::abort_reconfig` transaction — the permissionless
     /// teardown of the pending reconfiguration to `epoch` once it has
-    /// overrun its Sui epoch. Latest package (the rule for every entry an
-    /// upgrade may introduce), fully resolved shared input (see
+    /// overrun its Sui epoch. Active package, fully resolved shared input (see
     /// `build_create_proposal_transaction`).
     pub fn build_abort_reconfig_transaction(
         &self,
@@ -1246,7 +1240,7 @@ impl HashiClient {
         let epoch_arg = builder.pure(&epoch);
         builder.move_call(
             Function::new(
-                self.enabled_package_id()?,
+                self.call_package(),
                 Identifier::from_static("reconfig"),
                 Identifier::from_static("abort_reconfig"),
             ),
@@ -1276,7 +1270,7 @@ impl HashiClient {
         );
         builder.move_call(
             Function::new(
-                self.enabled_package_id()?,
+                self.call_package(),
                 Identifier::from_static("reconfig"),
                 Identifier::from_static("start_reconfig"),
             ),
@@ -1300,7 +1294,7 @@ impl HashiClient {
         let validator_arg = builder.pure(&validator_address);
         builder.move_call(
             Function::new(
-                self.enabled_package_id()?,
+                self.call_package(),
                 Identifier::from_static("validator"),
                 Identifier::from_static(function),
             ),
