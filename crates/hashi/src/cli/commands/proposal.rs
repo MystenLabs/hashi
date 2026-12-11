@@ -448,22 +448,9 @@ pub fn explain_execution_error(
     }
 }
 
-/// [`explain_execution_error`] for the error `finalize_tx` returns, whichever
-/// mode produced it: the executor wraps the execute path's build error in
-/// `TxFailure::NotSubmitted`, while dry-run and serialize-unsigned return the
-/// SDK build error bare, so both shapes are searched.
+/// [`explain_execution_error`] for a CLI transaction error.
 pub(crate) fn explain_move_abort(err: &anyhow::Error) -> Option<String> {
-    let from_executor = crate::sui_tx_executor::transaction_execution_error(err);
-    let from_builder =
-        err.chain().find_map(
-            |e| match e.downcast_ref::<sui_transaction_builder::Error>() {
-                Some(sui_transaction_builder::Error::SimulationFailure(failure)) => {
-                    Some(failure.execution_error())
-                }
-                _ => None,
-            },
-        );
-    explain_execution_error(from_executor.or(from_builder)?)
+    explain_execution_error(crate::sui_tx_executor::transaction_execution_error(err)?)
 }
 
 /// Finalize a transaction according to `tx_opts`: serialize it unsigned,

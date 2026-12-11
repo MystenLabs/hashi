@@ -1099,7 +1099,7 @@ mod tests {
     /// `Balance<BTC>` (no `drop`) that a later `balance::send_funds` command
     /// consumes, and that the refund lands back in the address balance.
     #[tokio::test]
-    async fn test_withdrawal_cancellation_refunds_hbtc() -> Result<()> {
+    async fn test_coin_funded_withdrawal_cancellation_refunds_hbtc() -> Result<()> {
         init_test_logging();
         info!("=== Starting Withdrawal Cancellation E2E Test ===");
 
@@ -1133,16 +1133,32 @@ mod tests {
         let mut executor = SuiTxExecutor::from_config(&hashi.config, hashi.onchain_state())?
             .with_signer(user_key.clone().into());
 
-        let withdrawal_amount_sats = 30_000u64;
+        let coin_sats = 40_000u64;
+        let mut builder = sui_transaction_builder::TransactionBuilder::new();
+        let btc: sui_sdk_types::StructTag = format!("{package_id}::btc::BTC").parse()?;
+        let coin = builder.funds_withdrawal_coin(btc.into(), coin_sats);
+        let recipient = builder.pure(&hbtc_recipient);
+        builder.transfer_objects(vec![coin], recipient);
+        let response = executor.execute(builder).await?;
+        assert!(response.transaction().effects().status().success());
+        wait_for_hbtc_split(
+            &mut networks.sui_network.client,
+            package_id,
+            hbtc_recipient,
+            (coin_sats, deposit_amount_sats - coin_sats),
+        )
+        .await?;
+
+        let withdrawal_amount_sats = 70_000u64;
         let request_id = executor
             .execute_create_withdrawal_request(withdrawal_amount_sats, destination_bytes)
             .await?;
         info!("Withdrawal request created: {request_id}");
-        wait_for_hbtc_balance(
+        wait_for_hbtc_split(
             &mut networks.sui_network.client,
             package_id,
             hbtc_recipient,
-            deposit_amount_sats - withdrawal_amount_sats,
+            (0, deposit_amount_sats - withdrawal_amount_sats),
         )
         .await?;
 
@@ -1180,6 +1196,41 @@ mod tests {
                 return Err(anyhow!(
                     "hBTC balance of {owner} is {balance} sats after {timeout:?}, expected \
                      {expected}"
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    async fn wait_for_hbtc_split(
+        client: &mut sui_rpc::Client,
+        package_id: Address,
+        owner: Address,
+        expected: (u64, u64),
+    ) -> Result<()> {
+        let btc: sui_sdk_types::StructTag = format!("{package_id}::btc::BTC").parse()?;
+        let timeout = Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let balance = client
+                .state_client()
+                .get_balance(
+                    sui_rpc::proto::sui::rpc::v2::GetBalanceRequest::default()
+                        .with_owner(owner.to_string())
+                        .with_coin_type(btc.to_string()),
+                )
+                .await?
+                .into_inner()
+                .balance
+                .unwrap_or_default();
+            let split = (balance.coin_balance(), balance.address_balance());
+            if split == expected {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(anyhow!(
+                    "hBTC of {owner} in coins and address balance is {split:?} after \
+                     {timeout:?}, expected {expected:?}"
                 ));
             }
             tokio::time::sleep(Duration::from_millis(250)).await;

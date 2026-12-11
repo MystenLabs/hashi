@@ -253,7 +253,6 @@ use sui_sdk_types::bcs::ToBcs;
 use sui_transaction_builder::Function;
 use sui_transaction_builder::ObjectInput;
 use sui_transaction_builder::TransactionBuilder;
-use sui_transaction_builder::intent::Balance as BalanceIntent;
 
 use crate::Hashi;
 use crate::config::Config;
@@ -298,31 +297,17 @@ pub enum TxMode {
     SerializeUnsigned,
 }
 
-/// Optional manual overrides for the gas payment. Any field left `None` is
-/// resolved by the fullnode during the build/dry-run.
+/// Optional manual overrides for the gas payment. Simulation resolves any
+/// field left `None` and must keep any that is set.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GasOverrides {
-    /// Pin a specific gas coin by object id. Only the id is needed — the online
-    /// build resolves the version/digest server-side.
+    /// Pin a specific gas coin by object id; simulation resolves its version
+    /// and digest.
     pub gas_object: Option<Address>,
-    /// Fixed gas budget in MIST. When `None`, the dry-run computes it.
+    /// Fixed gas budget in MIST. When `None`, simulation estimates it.
     pub gas_budget: Option<u64>,
     /// Fixed gas price in MIST/unit. When `None`, the reference price is used.
     pub gas_price: Option<u64>,
-}
-
-impl GasOverrides {
-    fn apply(&self, builder: &mut TransactionBuilder) {
-        if let Some(gas_object) = self.gas_object {
-            builder.add_gas_objects([ObjectInput::new(gas_object)]);
-        }
-        if let Some(budget) = self.gas_budget {
-            builder.set_gas_budget(budget);
-        }
-        if let Some(price) = self.gas_price {
-            builder.set_gas_price(price);
-        }
-    }
 }
 
 /// The result of [`finalize`], depending on the [`TxMode`].
@@ -408,19 +393,6 @@ impl TransactionExecutionError {
     }
 }
 
-/// The SDK build error behind `e`, if `e` is a [`TxFailure::NotSubmitted`]
-/// wrapping one. `finalize`'s execute mode,
-/// [`SuiTxExecutor::execute_unchecked`], and the offline drafts of
-/// [`SuiTxExecutor::execute`] and validator registration wrap their builds;
-/// an unwrapped build error (such as `finalize`'s serialize-unsigned and
-/// dry-run modes produce) is invisible here.
-fn builder_error(e: &anyhow::Error) -> Option<&sui_transaction_builder::Error> {
-    match e.downcast_ref::<TxFailure>()? {
-        TxFailure::NotSubmitted(inner) => inner.downcast_ref(),
-        TxFailure::Submit(_) | TxFailure::Rejected { .. } => None,
-    }
-}
-
 fn simulated_execution_failure(e: &anyhow::Error) -> Option<&SimulatedExecutionFailure> {
     match e.downcast_ref::<TxFailure>() {
         Some(TxFailure::NotSubmitted(inner)) => inner.downcast_ref(),
@@ -440,15 +412,7 @@ pub(crate) fn transaction_execution_error(
     if let Some(TxFailure::Rejected { status, .. }) = err.downcast_ref::<TxFailure>() {
         return status.error_opt();
     }
-    if let Some(failure) = simulated_execution_failure(err) {
-        return Some(failure.execution_error());
-    }
-    match builder_error(err) {
-        Some(sui_transaction_builder::Error::SimulationFailure(failure)) => {
-            Some(failure.execution_error())
-        }
-        _ => None,
-    }
+    simulated_execution_failure(err).map(|failure| failure.execution_error())
 }
 
 /// Whether `code` is a Move clever-error bitset rather than a plain constant.
@@ -503,10 +467,6 @@ fn is_execution_failure(e: &anyhow::Error) -> bool {
             Some(TxFailure::Rejected { .. })
         )
         || simulated_execution_failure(e).is_some()
-        || matches!(
-            builder_error(e),
-            Some(sui_transaction_builder::Error::SimulationFailure(_))
-        )
 }
 
 fn is_tob_bucket_abort(e: &anyhow::Error) -> bool {
@@ -524,8 +484,8 @@ fn is_tob_bucket_abort(e: &anyhow::Error) -> bool {
     })
 }
 
-/// Set the sender and gas overrides on `builder`, then finish it according to
-/// `mode`: serialize it unsigned, dry-run it, or sign and submit it.
+/// Run `builder` through [`checked_cli_transaction`], then finish it according
+/// to `mode`: serialize it unsigned, dry-run it, or sign and submit it.
 ///
 /// The sender is taken from `sender` if provided, otherwise derived from
 /// `signer`; if neither is available this errors. `signer` is only *required*
@@ -535,7 +495,7 @@ fn is_tob_bucket_abort(e: &anyhow::Error) -> bool {
 pub async fn finalize(
     client: &mut Client,
     signer: Option<&SimpleKeypair>,
-    mut builder: TransactionBuilder,
+    builder: TransactionBuilder,
     sender: Option<Address>,
     gas: &GasOverrides,
     mode: TxMode,
@@ -549,37 +509,55 @@ pub async fn finalize(
                  (required when no keypair is configured)"
             )
         })?;
-    builder.set_sender(sender);
-    gas.apply(&mut builder);
+    let no_keypair = || {
+        TxFailure::NotSubmitted(anyhow::anyhow!(
+            "cannot execute transaction: no keypair configured"
+        ))
+    };
+    if matches!(mode, TxMode::Execute) && signer.is_none() {
+        return Err(no_keypair().into());
+    }
+    let transaction = checked_cli_transaction(client, builder, sender, gas)
+        .await
+        .map_err(TxFailure::NotSubmitted)?;
 
     match mode {
-        TxMode::SerializeUnsigned => {
-            let transaction = builder.build(client).await?;
-            Ok(TxOutcome::Serialized(transaction.to_bcs_base64()?))
-        }
-        TxMode::DryRun => {
-            let transaction = builder.build(client).await?;
-            Ok(TxOutcome::Simulated {
-                sender,
-                gas_budget: transaction.gas_payment.budget,
-                gas_price: transaction.gas_payment.price,
-            })
-        }
+        TxMode::SerializeUnsigned => Ok(TxOutcome::Serialized(transaction.to_bcs_base64()?)),
+        TxMode::DryRun => Ok(TxOutcome::Simulated {
+            sender,
+            gas_budget: transaction.gas_payment.budget,
+            gas_price: transaction.gas_payment.price,
+        }),
         TxMode::Execute => {
-            let signer = signer.ok_or_else(|| {
-                TxFailure::NotSubmitted(anyhow::anyhow!(
-                    "cannot execute transaction: no keypair configured"
-                ))
-            })?;
-            let transaction = builder
-                .build(client)
-                .await
-                .map_err(|e| TxFailure::NotSubmitted(e.into()))?;
+            let signer = signer.ok_or_else(no_keypair)?;
             let response = sign_and_submit(client, signer, transaction, timeout).await?;
             ensure_success(&response)?;
             Ok(TxOutcome::Executed(Box::new(response)))
         }
     }
+}
+
+pub async fn checked_cli_transaction(
+    client: &mut Client,
+    builder: TransactionBuilder,
+    sender: Address,
+    gas: &GasOverrides,
+) -> anyhow::Result<Transaction> {
+    let draft = draft_check::Draft::new(builder, sender)?.with_gas(*gas);
+    let service_info = client
+        .ledger_client()
+        .get_service_info(GetServiceInfoRequest::default())
+        .await?
+        .into_inner();
+    let chain_id = service_info.chain_id();
+    anyhow::ensure!(
+        !chain_id.is_empty(),
+        "Sui RPC endpoint reported an empty chain ID"
+    );
+    let epoch = service_info
+        .epoch_opt()
+        .ok_or_else(|| anyhow::anyhow!("Sui RPC endpoint reported no epoch"))?;
+    checked_transaction(client, &draft, chain_id.parse()?, Some(epoch), None).await
 }
 
 async fn checked_transaction(
@@ -821,24 +799,6 @@ impl SuiTxExecutor {
         )
         .await
         .map_err(TxFailure::NotSubmitted)?;
-        self.sign_and_submit(transaction).await
-    }
-
-    #[tracing::instrument(
-        level = "debug",
-        skip_all,
-        fields(sui_digest = tracing::field::Empty),
-    )]
-    pub async fn execute_unchecked(
-        &mut self,
-        mut builder: TransactionBuilder,
-    ) -> anyhow::Result<ExecuteTransactionResponse> {
-        self.ensure_supported_version()?;
-        builder.set_sender(self.sender());
-        let transaction = builder
-            .build(&mut self.client)
-            .await
-            .map_err(|e| TxFailure::NotSubmitted(e.into()))?;
         self.sign_and_submit(transaction).await
     }
 
@@ -1318,7 +1278,7 @@ impl SuiTxExecutor {
     /// Execute a withdrawal request transaction.
     ///
     /// Creates a withdrawal request on-chain by:
-    /// 1. Using Balance intent to select/merge BTC into a `Balance<BTC>`
+    /// 1. Reserving a `Balance<BTC>` with [`reserve_balance`]
     /// 2. Calling `withdraw::request_withdrawal`
     ///
     /// Returns the withdrawal request ID on success.
@@ -1332,14 +1292,21 @@ impl SuiTxExecutor {
         withdrawal_amount_sats: u64,
         destination_bytes: Vec<u8>,
     ) -> anyhow::Result<Address> {
+        let sender = self.sender();
+        let hashi_initial_shared_version = self.hashi_initial_shared_version().await?;
+        let call_package = self.active_call_package_id();
         let builder = build_create_withdrawal_request(
+            &mut self.client,
+            sender,
             self.hashi_ids,
-            self.active_call_package_id(),
+            hashi_initial_shared_version,
+            call_package,
             withdrawal_amount_sats,
             destination_bytes,
-        );
+        )
+        .await?;
 
-        let response = self.execute_unchecked(builder).await?;
+        let response = self.execute(builder).await?;
 
         if !response.transaction().effects().status().success() {
             anyhow::bail!(
@@ -1376,16 +1343,19 @@ impl SuiTxExecutor {
         let hashi_arg = builder.object(self.hashi_input().await?);
         let clock_arg = builder.object(clock_input());
 
-        let btc_type = StructTag::new(
-            self.hashi_ids.package_id,
-            Identifier::from_static("btc"),
-            Identifier::from_static("BTC"),
-            vec![],
-        );
+        let btc_type = btc_type(self.hashi_ids.package_id);
 
-        // One balance-withdraw reservation for the whole batch (Sui caps these
-        // at 10 per tx), split into a Balance<BTC> per request.
-        let reserved = builder.intent(BalanceIntent::new(btc_type.clone(), total_sats));
+        // One reservation for the whole batch (Sui caps balance withdrawals at
+        // 10 per tx), split into a Balance<BTC> per request.
+        let sender = self.sender();
+        let reserved = reserve_balance(
+            &mut builder,
+            &mut self.client,
+            sender,
+            btc_type.clone(),
+            total_sats,
+        )
+        .await?;
         let amount_arg = builder.pure(&withdrawal_amount_sats);
         let destination_arg = builder.pure(&destination_bytes);
 
@@ -1415,7 +1385,7 @@ impl SuiTxExecutor {
             );
         }
 
-        let response = self.execute_unchecked(builder).await?;
+        let response = self.execute(builder).await?;
 
         if !response.transaction().effects().status().success() {
             anyhow::bail!(
@@ -2768,38 +2738,166 @@ pub fn deposit_request_id_from_response(
     anyhow::bail!("DepositRequested not found in transaction events")
 }
 
-/// Build the PTB for a withdrawal request. The `Balance<BTC>` is drawn from the
-/// transaction sender via a balance intent, resolved at build time.
-pub fn build_create_withdrawal_request(
-    hashi_ids: HashiIds,
-    call_package: Address,
-    withdrawal_amount_sats: u64,
-    destination_bytes: Vec<u8>,
-) -> TransactionBuilder {
-    let mut builder = TransactionBuilder::new();
-
-    let hashi_arg = builder.object(
-        ObjectInput::new(hashi_ids.hashi_object_id)
-            .as_shared()
-            .with_mutable(true),
+pub async fn reserve_balance(
+    builder: &mut TransactionBuilder,
+    client: &mut Client,
+    sender: Address,
+    coin_type: StructTag,
+    amount: u64,
+) -> anyhow::Result<sui_transaction_builder::Argument> {
+    if amount == 0 {
+        return Ok(builder.move_call(
+            Function::new(
+                Address::TWO,
+                Identifier::from_static("balance"),
+                Identifier::from_static("zero"),
+            )
+            .with_type_args(vec![coin_type.into()]),
+            vec![],
+        ));
+    }
+    let balance = client
+        .state_client()
+        .get_balance(
+            sui_rpc::proto::sui::rpc::v2::GetBalanceRequest::default()
+                .with_owner(sender)
+                .with_coin_type(coin_type.clone()),
+        )
+        .await?
+        .into_inner()
+        .balance
+        .unwrap_or_default();
+    anyhow::ensure!(
+        balance.balance() >= amount,
+        "{sender} holds {} of {coin_type}, less than {amount}",
+        balance.balance()
     );
-    let clock_arg = builder.object(
-        ObjectInput::new(SUI_CLOCK_OBJECT_ID)
-            .as_shared()
-            .with_mutable(false),
-    );
+    let mut coins = vec![];
+    let mut remaining = amount;
+    if balance.address_balance() < amount {
+        let request = sui_rpc::proto::sui::rpc::v2::ListOwnedObjectsRequest::default()
+            .with_owner(sender)
+            .with_object_type(StructTag::coin(coin_type.clone().into()))
+            .with_page_size(500u32)
+            .with_read_mask(FieldMask::from_paths([
+                "object_id",
+                "version",
+                "digest",
+                "balance",
+                "owner",
+            ]));
+        let mut listed = std::pin::pin!(client.list_owned_objects(request));
+        while let Some(coin) = listed.try_next().await? {
+            let Some(input) = sweep_input(&coin) else {
+                continue;
+            };
+            remaining = remaining.saturating_sub(coin.balance());
+            coins.push(input);
+            if remaining == 0 && coins.len() >= RESERVE_COINS {
+                break;
+            }
+        }
+    }
+    reserve_from(
+        builder,
+        sender,
+        coin_type,
+        amount,
+        balance.address_balance(),
+        coins,
+        remaining,
+    )
+}
 
-    let btc_type = StructTag::new(
-        hashi_ids.package_id,
+fn reserve_from(
+    builder: &mut TransactionBuilder,
+    sender: Address,
+    coin_type: StructTag,
+    amount: u64,
+    address_balance: u64,
+    coins: Vec<ObjectInput>,
+    remaining: u64,
+) -> anyhow::Result<sui_transaction_builder::Argument> {
+    anyhow::ensure!(
+        remaining <= address_balance,
+        "{sender}'s coins of {coin_type} cover {} of {amount}, and its address balance of \
+         {address_balance} can't cover the rest",
+        amount.saturating_sub(remaining)
+    );
+    let coins: Vec<_> = coins.into_iter().map(|coin| builder.object(coin)).collect();
+    let [base, rest @ ..] = coins.as_slice() else {
+        return Ok(builder.funds_withdrawal_balance(coin_type.into(), amount));
+    };
+    for chunk in rest.chunks(RESERVE_COINS) {
+        builder.merge_coins(*base, chunk.to_vec());
+    }
+    if remaining > 0 {
+        let shortfall = builder.funds_withdrawal_coin(coin_type.clone().into(), remaining);
+        builder.merge_coins(*base, vec![shortfall]);
+    }
+    let amount_arg = builder.pure(&amount);
+    let split = builder.split_coins(*base, vec![amount_arg]);
+    let sender_arg = builder.pure(&sender);
+    builder.move_call(
+        Function::new(
+            Address::TWO,
+            Identifier::from_static("coin"),
+            Identifier::from_static("send_funds"),
+        )
+        .with_type_args(vec![coin_type.clone().into()]),
+        vec![*base, sender_arg],
+    );
+    Ok(builder.move_call(
+        Function::new(
+            Address::TWO,
+            Identifier::from_static("coin"),
+            Identifier::from_static("into_balance"),
+        )
+        .with_type_args(vec![coin_type.into()]),
+        split,
+    ))
+}
+
+const RESERVE_COINS: usize = 500;
+
+fn btc_type(package_id: Address) -> StructTag {
+    StructTag::new(
+        package_id,
         Identifier::from_static("btc"),
         Identifier::from_static("BTC"),
         vec![],
-    );
-    let btc_arg = builder.intent(BalanceIntent::new(btc_type, withdrawal_amount_sats));
+    )
+}
 
+/// Build the PTB for a withdrawal request, drawing the `Balance<BTC>` from
+/// `sender` (see [`reserve_balance`]).
+pub async fn build_create_withdrawal_request(
+    client: &mut Client,
+    sender: Address,
+    hashi_ids: HashiIds,
+    hashi_initial_shared_version: u64,
+    call_package: Address,
+    withdrawal_amount_sats: u64,
+    destination_bytes: Vec<u8>,
+) -> anyhow::Result<TransactionBuilder> {
+    let mut builder = TransactionBuilder::new();
+
+    let hashi_arg = builder.object(ObjectInput::shared(
+        hashi_ids.hashi_object_id,
+        hashi_initial_shared_version,
+        true,
+    ));
+    let clock_arg = builder.object(clock_input());
+    let btc_arg = reserve_balance(
+        &mut builder,
+        client,
+        sender,
+        btc_type(hashi_ids.package_id),
+        withdrawal_amount_sats,
+    )
+    .await?;
     let destination_arg = builder.pure(&destination_bytes);
 
-    // withdraw::request_withdrawal(hashi, clock, btc, bitcoin_address)
     builder.move_call(
         Function::new(
             call_package,
@@ -2809,7 +2907,7 @@ pub fn build_create_withdrawal_request(
         vec![hashi_arg, clock_arg, btc_arg, destination_arg],
     );
 
-    builder
+    Ok(builder)
 }
 
 /// Extract the withdrawal request id from a successful withdrawal transaction.
@@ -2861,12 +2959,7 @@ pub fn build_cancel_withdrawal(
     );
 
     // Send the refunded Balance<BTC> back to the sender's address balance.
-    let btc_type = StructTag::new(
-        hashi_ids.package_id,
-        Identifier::from_static("btc"),
-        Identifier::from_static("BTC"),
-        vec![],
-    );
+    let btc_type = btc_type(hashi_ids.package_id);
     let sender_arg = builder.pure(&sender);
     builder.move_call(
         Function::new(
@@ -3403,6 +3496,123 @@ mod tests {
     }
 
     #[test]
+    fn a_reservation_merges_coins_and_withdraws_only_the_shortfall() {
+        let sender = Address::from_static("0x5e");
+        let coin = |id: &'static str| {
+            ObjectInput::owned(Address::from_static(id), 1, sui_sdk_types::Digest::ZERO)
+        };
+        let reserve = |address_balance: u64, coins: Vec<ObjectInput>, remaining: u64| {
+            let mut builder = TransactionBuilder::new();
+            let reserved = reserve_from(
+                &mut builder,
+                sender,
+                btc_type(Address::from_static("0x99")),
+                100,
+                address_balance,
+                coins,
+                remaining,
+            )?;
+            builder.move_call(
+                Function::new(
+                    Address::from_static("0x99"),
+                    Identifier::from_static("m"),
+                    Identifier::from_static("take"),
+                ),
+                vec![reserved],
+            );
+            builder.set_sender(sender);
+            builder.set_gas_budget(1);
+            builder.set_gas_price(1);
+            builder.add_gas_objects([ObjectInput::owned(
+                Address::from_static("0x6a5"),
+                1,
+                sui_sdk_types::Digest::ZERO,
+            )]);
+            let sui_sdk_types::TransactionKind::ProgrammableTransaction(ptb) =
+                builder.try_build()?.kind
+            else {
+                anyhow::bail!("not a programmable transaction");
+            };
+            let commands = ptb
+                .commands
+                .iter()
+                .map(|command| match command {
+                    sui_sdk_types::Command::MoveCall(call) => {
+                        format!("{}::{}", call.module, call.function)
+                    }
+                    sui_sdk_types::Command::MergeCoins(merge) => {
+                        format!("merge {}", merge.coins_to_merge.len())
+                    }
+                    sui_sdk_types::Command::SplitCoins(_) => "split".to_owned(),
+                    other => format!("{other:?}"),
+                })
+                .collect::<Vec<_>>();
+            let coins = ptb
+                .inputs
+                .iter()
+                .filter_map(|input| match input {
+                    sui_sdk_types::Input::ImmutableOrOwned(object) => Some(*object.object_id()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let withdrawn = ptb
+                .inputs
+                .iter()
+                .filter_map(|input| match input {
+                    sui_sdk_types::Input::FundsWithdrawal(withdrawal) => withdrawal.amount(),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            anyhow::Ok((commands, coins, withdrawn))
+        };
+        let names = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            reserve(100, vec![], 100).unwrap(),
+            (
+                names(&["balance::redeem_funds", "m::take"]),
+                vec![],
+                vec![100]
+            )
+        );
+        assert_eq!(
+            reserve(0, vec![coin("0xc1"), coin("0xc2")], 0).unwrap(),
+            (
+                names(&[
+                    "merge 1",
+                    "split",
+                    "coin::send_funds",
+                    "coin::into_balance",
+                    "m::take"
+                ]),
+                vec![Address::from_static("0xc1"), Address::from_static("0xc2")],
+                vec![]
+            )
+        );
+        assert_eq!(
+            reserve(50, vec![coin("0xc1")], 40).unwrap(),
+            (
+                names(&[
+                    "coin::redeem_funds",
+                    "merge 1",
+                    "split",
+                    "coin::send_funds",
+                    "coin::into_balance",
+                    "m::take"
+                ]),
+                vec![Address::from_static("0xc1")],
+                vec![40]
+            )
+        );
+        assert!(reserve(10, vec![coin("0xc1")], 40).is_err());
+    }
+
+    #[test]
     fn end_reconfig_calls_are_atomic() {
         let commands = build_reconfig_commands(true);
         let [
@@ -3580,23 +3790,8 @@ mod tests {
         .into();
         assert!(is_execution_failure(&rejected));
 
-        // The simulate RPC failing (as opposed to the simulated execution
-        // failing) is a build failure, not a size signal. Wrapped exactly as
-        // `finalize` wraps SDK build errors, and the intermediate downcast
-        // is asserted separately: `SimulationFailure` cannot be constructed
-        // outside the SDK, so this is what proves the classifier can reach
-        // the SDK error at all.
-        let simulate_rpc: anyhow::Error = TxFailure::NotSubmitted(
-            sui_transaction_builder::Error::Input(
-                "error simulating transaction: connection refused".to_owned(),
-            )
-            .into(),
-        )
-        .into();
-        assert!(matches!(
-            builder_error(&simulate_rpc),
-            Some(sui_transaction_builder::Error::Input(_))
-        ));
+        let simulate_rpc: anyhow::Error =
+            TxFailure::NotSubmitted(tonic::Status::unavailable("connection refused").into()).into();
         assert!(!is_execution_failure(&simulate_rpc));
 
         let error = sui_rpc::proto::sui::rpc::v2::ExecutionError::default();
@@ -3902,6 +4097,8 @@ mod tests {
             ) -> Result<tonic::Response<GetServiceInfoResponse>, tonic::Status> {
                 let mut response = GetServiceInfoResponse::default();
                 response.checkpoint_height = Some(TIP);
+                response.chain_id = Some(sui_sdk_types::Digest::ZERO.to_string());
+                response.epoch = Some(0);
                 Ok(tonic::Response::new(response))
             }
 
@@ -4067,6 +4264,8 @@ mod tests {
             ) -> Result<tonic::Response<GetServiceInfoResponse>, tonic::Status> {
                 let mut response = GetServiceInfoResponse::default();
                 response.checkpoint_height = Some(1);
+                response.chain_id = Some(Digest::ZERO.to_string());
+                response.epoch = Some(0);
                 Ok(tonic::Response::new(response))
             }
 
@@ -4196,6 +4395,28 @@ mod tests {
             );
             assert_eq!(refused, !signs, "{err:#}");
             assert_eq!(fullnode.executed.load(Ordering::SeqCst), signs, "{err:#}");
+
+            for mode in [TxMode::SerializeUnsigned, TxMode::Execute] {
+                let mut client = Client::new(format!("http://{addr}").as_str()).unwrap();
+                let finalized = finalize(
+                    &mut client,
+                    Some(&signer),
+                    abort_reconfig(),
+                    None,
+                    &GasOverrides::default(),
+                    mode,
+                    Duration::from_secs(5),
+                )
+                .await;
+                let refused = finalized.as_ref().is_err_and(|err| {
+                    matches!(
+                        err.downcast_ref::<TxFailure>(),
+                        Some(TxFailure::NotSubmitted(inner)) if inner.downcast_ref::<Refusal>().is_some()
+                    )
+                });
+                assert_eq!(refused, !signs);
+            }
+            assert_eq!(fullnode.executed.load(Ordering::SeqCst), signs);
 
             let refusals_before = metrics.sui_tx_refused_total.get();
             let draft =

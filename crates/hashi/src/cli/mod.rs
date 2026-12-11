@@ -1823,14 +1823,19 @@ pub async fn run_publish(opts: PublishOpts) -> anyhow::Result<()> {
         let mut client = crate::sui_rpc_client::new_sui_rpc_client(&opts.sui_rpc_url)?;
         print_info("Simulating publish transaction (dry-run)...");
         // Mirrors the PTB `publish_package` sends: publish the modules and
-        // transfer the resulting UpgradeCap to the sender. `build` resolves
-        // gas via the fullnode dry-run, so a failing publish errors here.
+        // transfer the resulting UpgradeCap to the sender. The checked
+        // simulation resolves gas, so a failing publish errors here.
         let mut builder = sui_transaction_builder::TransactionBuilder::new();
-        builder.set_sender(sender);
         let upgrade_cap = builder.publish(compiled.modules, compiled.dependencies);
         let sender_arg = builder.pure(&sender);
         builder.transfer_objects(vec![upgrade_cap], sender_arg);
-        let transaction = builder.build(&mut client).await?;
+        let transaction = crate::sui_tx_executor::checked_cli_transaction(
+            &mut client,
+            builder,
+            sender,
+            &crate::sui_tx_executor::GasOverrides::default(),
+        )
+        .await?;
         print_tx_outcome(
             crate::sui_tx_executor::TxOutcome::Simulated {
                 sender,
