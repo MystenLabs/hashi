@@ -2464,6 +2464,23 @@ pub fn sui_rpc_info_metric(endpoint: &str) -> Box<dyn prometheus::core::Collecto
     Box::new(metric)
 }
 
+pub fn sui_rpc_public_endpoint_metric(
+    sui_chain_id: &str,
+    sui_rpc: &str,
+) -> Box<dyn prometheus::core::Collector> {
+    let metric = IntGauge::new(
+        "hashi_sui_rpc_public_endpoint",
+        "1 when this node is on Sui mainnet and its sui-rpc is one of the shared Sui endpoints \
+         hashi checks for",
+    )
+    .unwrap();
+    metric.set(i64::from(crate::constants::is_public_sui_mainnet_endpoint(
+        sui_chain_id,
+        sui_rpc,
+    )));
+    Box::new(metric)
+}
+
 pub fn force_run_as_leader_metric(
     mode: &crate::config::ForceRunAsLeader,
 ) -> Box<dyn prometheus::core::Collector> {
