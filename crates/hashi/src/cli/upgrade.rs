@@ -210,16 +210,13 @@ pub fn build_upgrade_execution_transaction(
     builder
 }
 
-/// Build the PTB that executes a non-upgrade proposal (UpdateConfig,
-/// EnableVersion, DisableVersion, EmergencyPause).
+/// Build the PTB that executes a non-upgrade proposal.
 ///
 /// Calls `<execute_package_id>::<proposal_module>::execute(hashi, proposal_id, clock)`.
 ///
-/// `execute_package_id` is almost always `hashi_ids.package_id`, but may
-/// differ when disabling an old version after an upgrade: the `execute` call
-/// has to go through the NEW package (whose `PACKAGE_VERSION` differs from
-/// the version being disabled), not through the stored original
-/// `hashi_ids.package_id`.
+/// Disabling an old version after an upgrade has to go through the NEW package
+/// (whose `PACKAGE_VERSION` differs from the version being disabled), not
+/// through the stored original `hashi_ids.package_id`.
 pub fn build_execute_proposal_transaction(
     hashi_ids: HashiIds,
     hashi_initial_shared_version: u64,
