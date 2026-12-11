@@ -194,7 +194,10 @@ async fn test_upgrade_via_proposal() -> Result<()> {
     let user_key = networks.sui_network.user_keys.first().unwrap();
     let hashi = networks.hashi_network.nodes()[0].hashi().clone();
     let mut executor = SuiTxExecutor::from_config(&hashi.config, hashi.onchain_state())?
-        .with_signer(user_key.clone().into());
+        .with_signer(
+            user_key.clone().into(),
+            hashi::sui_tx_executor::draft_check::Caller::Cli,
+        );
 
     let mut builder = TransactionBuilder::new();
     builder.move_call(
@@ -374,7 +377,10 @@ async fn fresh_v1_upgrades_via_governance() -> Result<()> {
     let user_key = networks.sui_network.user_keys.first().unwrap();
     let hashi = networks.hashi_network.nodes()[0].hashi().clone();
     let mut executor = SuiTxExecutor::from_config(&hashi.config, hashi.onchain_state())?
-        .with_signer(user_key.clone().into());
+        .with_signer(
+            user_key.clone().into(),
+            hashi::sui_tx_executor::draft_check::Caller::Cli,
+        );
 
     let mut builder = TransactionBuilder::new();
     builder.move_call(

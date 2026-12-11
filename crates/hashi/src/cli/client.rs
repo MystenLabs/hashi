@@ -255,6 +255,7 @@ impl HashiClient {
                     onchain_state.client(),
                     signer,
                     hashi_ids,
+                    crate::sui_tx_executor::draft_check::Caller::Cli,
                 ))
             }
             None => {

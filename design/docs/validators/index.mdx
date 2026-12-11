@@ -56,7 +56,7 @@ These details trip up most operators:
 - Your Sui validator account key must sign the initial registration. The operator key cannot. See [Registration must be signed by the account key](keys.mdx#registration-must-be-signed-by-the-account-key).
 - Hashi defaults `bitcoin-rpc` to port `8332`, the Mainnet port. On Testnet (Bitcoin Signet) you must set `38332` explicitly. See [Bitcoin node](prerequisites.mdx#bitcoin-node).
 - A self-hosted Sui fullnode needs `rpc.enable-indexing: true` in its own config, which is off by default. See [Sui RPC](prerequisites.mdx#sui-rpc).
-- Fund the operator address with at least 2 SUI. With exactly 1 SUI, the node's gas bootstrap fails with `InsufficientCoinBalance` and retries every 10 minutes until you add SUI. See [Operator key (day-to-day signing)](keys.mdx#operator-key-day-to-day-signing).
+- Fund the operator address with at least 2 SUI. `HashiLowGas` fires below 1 SUI, and on releases up to 1.1 exactly 1 SUI makes the node's gas bootstrap fail with `InsufficientCoinBalance`, retrying every 10 minutes until you add SUI. See [Operator key (day-to-day signing)](keys.mdx#operator-key-day-to-day-signing).
 
 ## Common questions
 

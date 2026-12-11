@@ -545,6 +545,72 @@ tests:
         alertname: HashiSuiTxRefused
         exp_alerts: []
 
+  - name: coins-left-beside-a-short-address-balance-alert
+    interval: 1m
+    input_series:
+      - series: 'hashi_sui_coin_balance{address="0xa",instance="n1",job="hashi"}'
+        values: '0x10 1500000000x50 0x30'
+      - series: 'hashi_sui_balance{address="0xa",instance="n1",job="hashi"}'
+        values: '500000000x10 2000000000x80'
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: HashiSuiCoinsNotSwept
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: HashiSuiCoinsNotSwept
+        exp_alerts:
+          - exp_labels: {address: "0xa", instance: n1, job: hashi, severity: critical}
+            exp_annotations:
+              summary: coins not swept into a short address balance
+              description: >-
+                For 30 minutes this node's account has held at least 1 SUI, but
+                less than 1 SUI of it in the address balance, so its sweeps are
+                not moving the rest in from coins, and it refuses any node call
+                the address balance cannot cover rather than pay with coins.
+                Check the node's log for "Failed to sweep SUI coin objects into
+                address balance" or "SUI sweep bootstrap failed" and fix what it
+                reports; if it reports too little SUI, send SUI to the operator
+                address.
+      - eval_time: 75m
+        alertname: HashiSuiCoinsNotSwept
+        exp_alerts: []
+
+  - name: coins-a-sweep-moves-do-not-alert
+    interval: 1m
+    input_series:
+      - series: 'hashi_sui_coin_balance{address="0xa",instance="n1",job="hashi"}'
+        values: '0x10 1500000000x5 0x75'
+      - series: 'hashi_sui_balance{address="0xa",instance="n1",job="hashi"}'
+        values: '500000000x10 2000000000x80'
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: HashiSuiCoinsNotSwept
+        exp_alerts: []
+
+  - name: coins-beside-a-full-address-balance-do-not-alert
+    interval: 1m
+    input_series:
+      - series: 'hashi_sui_coin_balance{address="0xa",instance="n1",job="hashi"}'
+        values: '0x10 1500000000x80'
+      - series: 'hashi_sui_balance{address="0xa",instance="n1",job="hashi"}'
+        values: '5000000000x90'
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: HashiSuiCoinsNotSwept
+        exp_alerts: []
+
+  - name: dust-beside-a-balance-under-1-sui-does-not-alert
+    interval: 1m
+    input_series:
+      - series: 'hashi_sui_coin_balance{address="0xa",instance="n1",job="hashi"}'
+        values: '1000x90'
+      - series: 'hashi_sui_balance{address="0xa",instance="n1",job="hashi"}'
+        values: '500000000x90'
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: HashiSuiCoinsNotSwept
+        exp_alerts: []
+
   - name: mpc-peer-refused-in-its-first-sample
     interval: 1m
     input_series:

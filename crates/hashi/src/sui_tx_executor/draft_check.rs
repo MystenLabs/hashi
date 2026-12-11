@@ -27,15 +27,27 @@ pub fn budget_cap(price: u64) -> u64 {
         .saturating_add(MAX_STORAGE_BUDGET)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Caller {
+    Node,
+    Sweep,
+    Cli,
+}
+
 #[derive(Clone)]
 pub struct Draft {
     kind: TransactionKind,
     kind_bcs: Vec<u8>,
     sender: Address,
+    caller: Caller,
 }
 
 impl Draft {
-    pub fn new(mut builder: TransactionBuilder, sender: Address) -> anyhow::Result<Self> {
+    pub fn new(
+        mut builder: TransactionBuilder,
+        sender: Address,
+        caller: Caller,
+    ) -> anyhow::Result<Self> {
         builder.set_sender(sender);
         builder.set_gas_budget(0);
         builder.set_gas_price(0);
@@ -46,6 +58,7 @@ impl Draft {
             kind,
             kind_bcs,
             sender,
+            caller,
         })
     }
 
@@ -123,6 +136,8 @@ pub enum Refusal {
     SenderChanged(Address),
     #[error("simulation made {0} pay for gas")]
     GasOwnerChanged(Address),
+    #[error("simulation paid a node call with {0} coin objects instead of the address balance")]
+    CoinPayment(usize),
     #[error("gas price {0} is above the ceiling of {MAX_GAS_PRICE}")]
     PriceAboveCeiling(u64),
     #[error("gas budget {budget} is above the cap of {cap} at price {price}")]
@@ -213,6 +228,9 @@ pub fn check(
     {
         return Err(Refusal::WindowStartsLate { start, epoch });
     }
+    if draft.caller == Caller::Node && !gas.objects.is_empty() {
+        return Err(Refusal::CoinPayment(gas.objects.len()));
+    }
     Ok(())
 }
 
@@ -257,7 +275,7 @@ mod tests {
 
     const CHAIN: Digest = Digest::new([1; 32]);
 
-    fn draft() -> Draft {
+    fn drafted_by(caller: Caller) -> Draft {
         let mut builder = TransactionBuilder::new();
         let hashi = builder.object(ObjectInput::shared(Address::from_static("0x77"), 3, true));
         let value = builder.pure(&7u64);
@@ -269,7 +287,7 @@ mod tests {
             ),
             vec![hashi, value],
         );
-        Draft::new(builder, Address::from_static("0x5e")).unwrap()
+        Draft::new(builder, Address::from_static("0x5e"), caller).unwrap()
     }
 
     fn window(min: u64, max: u64, chain: Digest) -> TransactionExpiration {
@@ -303,7 +321,7 @@ mod tests {
 
     #[test]
     fn check_refuses_what_the_draft_did_not_ask_for() {
-        let draft = draft();
+        let draft = drafted_by(Caller::Node);
         assert_eq!(check(&draft, CHAIN, Some(4), &honest(&draft)), Ok(()));
 
         type Rewrite = Box<dyn Fn(&mut Transaction)>;
@@ -375,8 +393,23 @@ mod tests {
 
         let mut coin_paid = honest(&draft);
         coin_paid.gas_payment.objects = vec![coin()];
+        assert_eq!(
+            check(&draft, CHAIN, Some(4), &coin_paid),
+            Err(Refusal::CoinPayment(1))
+        );
+        let mut overpriced = coin_paid.clone();
+        overpriced.gas_payment.price = MAX_GAS_PRICE + 1;
+        assert_eq!(
+            check(&draft, CHAIN, Some(4), &overpriced),
+            Err(Refusal::PriceAboveCeiling(MAX_GAS_PRICE + 1))
+        );
         coin_paid.expiration = TransactionExpiration::None;
-        assert_eq!(check(&draft, CHAIN, Some(4), &coin_paid), Ok(()));
+        for caller in [Caller::Sweep, Caller::Cli] {
+            assert_eq!(
+                check(&drafted_by(caller), CHAIN, Some(4), &coin_paid),
+                Ok(())
+            );
+        }
 
         let mut restricted = honest(&draft);
         restricted.expiration = TransactionExpiration::Validity {
@@ -436,6 +469,6 @@ mod tests {
             ),
             vec![hashi],
         );
-        assert!(Draft::new(builder, Address::from_static("0x5e")).is_err());
+        assert!(Draft::new(builder, Address::from_static("0x5e"), Caller::Node).is_err());
     }
 }
