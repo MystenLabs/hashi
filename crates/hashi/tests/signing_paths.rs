@@ -34,6 +34,7 @@ use hashi::onchain::types::UtxoId;
 use hashi::sui_tx_executor::ArchiveVictim;
 use hashi::sui_tx_executor::SWEEP_BOOTSTRAP_MIST;
 use hashi::sui_tx_executor::SWEEP_MERGE_MAX_COINS;
+use hashi::sui_tx_executor::SWEEP_PROBE_MIST;
 use hashi::sui_tx_executor::SuiTxExecutor;
 use hashi::sui_tx_executor::draft_check;
 use hashi::sui_tx_executor::sweep_bootstrap;
@@ -223,7 +224,7 @@ fn drafted(
     (
         path,
         built
-            .and_then(|builder| draft_check::Draft::new(builder, sender))
+            .and_then(|builder| draft_check::Draft::new(builder, sender, draft_check::Caller::Node))
             .map_err(|e| format!("{e:#}")),
     )
 }
@@ -279,6 +280,7 @@ async fn cli_registration_as(
         None,
         None,
         true,
+        draft_check::Caller::Cli,
     )
     .await?
     .ok_or_else(|| anyhow::anyhow!("nothing to register"))
@@ -335,9 +337,14 @@ async fn record_node_drafts(
 ) -> Vec<Recorded> {
     let signer = SimpleKeypair::from(sui_crypto::ed25519::Ed25519PrivateKey::new([7; 32]));
     let sender = signer.verifying_key().derive_address();
-    let mut executor = SuiTxExecutor::new(client.clone(), signer, network.ids)
-        .with_onchain_state(reader)
-        .with_chain_id(network.chain_id.parse().unwrap());
+    let mut executor = SuiTxExecutor::new(
+        client.clone(),
+        signer,
+        network.ids,
+        draft_check::Caller::Node,
+    )
+    .with_onchain_state(reader)
+    .with_chain_id(network.chain_id.parse().unwrap());
     let epoch = reader.epoch();
     let id = Address::from_static("0x1d");
     let txid = Address::from_static("0x7d");
@@ -461,6 +468,7 @@ async fn record_node_drafts(
                 Some(&encryption_key),
                 Some(&signing_key),
                 false,
+                draft_check::Caller::Node,
             )
             .await,
         ),
@@ -477,6 +485,7 @@ async fn record_node_drafts(
                     None,
                     None,
                     true,
+                    draft_check::Caller::Cli,
                 )
                 .await,
             ),
@@ -495,6 +504,7 @@ async fn record_node_drafts(
                     None,
                     None,
                     true,
+                    draft_check::Caller::Cli,
                 )
                 .await,
             ),
@@ -636,6 +646,7 @@ async fn record_node_drafts(
                         version,
                     ),
                     sender,
+                    draft_check::Caller::Node,
                 )
                 .map_err(|e| format!("{e:#}"))
             }),
@@ -653,6 +664,7 @@ async fn record_node_drafts(
                         version,
                     ),
                     sender,
+                    draft_check::Caller::Node,
                 )
                 .map_err(|e| format!("{e:#}"))
             }),
@@ -683,7 +695,8 @@ async fn record_node_drafts(
             .map_err(|e| format!("{e:#}"))
             .and_then(|built| built.ok_or_else(|| "nothing to delete".to_owned()))
             .and_then(|(builder, _)| {
-                draft_check::Draft::new(builder, executor.sender()).map_err(|e| format!("{e:#}"))
+                draft_check::Draft::new(builder, executor.sender(), draft_check::Caller::Node)
+                    .map_err(|e| format!("{e:#}"))
             });
     drafts.push(("delete_expired_proposals", deletion));
     drafts
@@ -803,7 +816,7 @@ async fn balances(
 }
 
 fn bootstraps_with_coins_alone((address_balance, coin_balance): (u64, u64)) -> bool {
-    address_balance == 0 && coin_balance >= 2 * SWEEP_BOOTSTRAP_MIST
+    address_balance == 0 && coin_balance >= MIN_FUNDING_MIST
 }
 
 async fn coin_holder(client: &Client, deadline: Instant) -> anyhow::Result<Option<Address>> {
@@ -902,7 +915,7 @@ fn sweep_job(
         funding,
         grading: Grading::Warns,
         aborts,
-        draft: draft_check::Draft::new(builder, owner)?,
+        draft: draft_check::Draft::new(builder, owner, draft_check::Caller::Sweep)?,
     })
 }
 
@@ -1105,7 +1118,7 @@ async fn check_every_signing_path(network: &Network) {
                 *address,
                 funding,
                 BOOTSTRAP_ABORTS,
-                sweep_bootstrap(*address),
+                sweep_bootstrap(*address, SWEEP_PROBE_MIST),
             ) {
                 Ok(job) => {
                     coin_only_bootstrap |= bootstraps_with_coins_alone(balance);
@@ -1154,14 +1167,14 @@ async fn check_every_signing_path(network: &Network) {
             continue;
         };
         let funding = funding_of(balance);
-        if !funding.address_balance && !funding.coins {
+        if !funding.address_balance {
             underfunded.push(*operator);
             continue;
         }
         classes
             .entry(funding)
             .or_default()
-            .push((balance.0.saturating_add(balance.1), *operator));
+            .push((balance.0, *operator));
     }
     for (funding, class) in &mut classes {
         class.sort_by(|a, b| b.cmp(a));
@@ -1192,7 +1205,8 @@ async fn check_every_signing_path(network: &Network) {
     }
     if classes.is_empty() {
         failures.push(format!(
-            "no operator was read as holding {MIN_FUNDING_MIST} MIST, so no node path was checked"
+            "no operator was read as holding {MIN_FUNDING_MIST} MIST in its address balance, so no node \
+             path was checked"
         ));
     }
     let coin_paid_validator = members
@@ -1241,12 +1255,17 @@ async fn check_every_signing_path(network: &Network) {
                 },
                 grading: Grading::Warns,
                 aborts: BOOTSTRAP_ABORTS,
-                draft: draft_check::Draft::new(sweep_bootstrap(holder), holder).unwrap(),
+                draft: draft_check::Draft::new(
+                    sweep_bootstrap(holder, SWEEP_PROBE_MIST),
+                    holder,
+                    draft_check::Caller::Sweep,
+                )
+                .unwrap(),
             }),
             Ok(None) => warnings.push(format!(
-                "no member was sure to bootstrap with coins alone and no coin-paying gas owner \
-                 in the last {COIN_HOLDER_CHECKPOINTS} checkpoints qualified, so the coin-only \
-                 bootstrap may have gone unchecked"
+                "no member and no coin-paying gas owner in the last {COIN_HOLDER_CHECKPOINTS} \
+                 checkpoints qualified to bootstrap with coins alone, so the coin-only bootstrap \
+                 went unchecked"
             )),
             Err(e) => warnings.push(format!("no coin holder to sweep as: {e:#}")),
         }
@@ -1408,7 +1427,8 @@ async fn an_aborted_simulation_is_still_checked() {
     let sender = Address::from_static("0x5e");
     let chain = Digest::new([1; 32]);
     let deadline = Instant::now() + Duration::from_secs(30);
-    let draft = draft_check::Draft::new(abort_reconfig(), sender).unwrap();
+    let draft =
+        draft_check::Draft::new(abort_reconfig(), sender, draft_check::Caller::Node).unwrap();
     let move_abort = aborted_with(ExecutionErrorKind::MoveAbort);
 
     let client = serve(
@@ -1444,7 +1464,8 @@ async fn a_simulation_without_a_status_or_with_an_unexpected_abort_fails() {
     let sender = Address::from_static("0x5e");
     let chain = Digest::new([1; 32]);
     let deadline = Instant::now() + Duration::from_secs(30);
-    let draft = draft_check::Draft::new(abort_reconfig(), sender).unwrap();
+    let draft =
+        draft_check::Draft::new(abort_reconfig(), sender, draft_check::Caller::Node).unwrap();
 
     for (status, aborts, expected) in [
         (None, FIXTURE_ABORTS, "no execution status"),

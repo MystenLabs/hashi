@@ -1078,16 +1078,47 @@ impl Hashi {
             }
         };
 
-        match sui_tx_executor::SuiTxExecutor::from_config(&self.config, self.onchain_state())?
+        self.sweep_coins(
+            &mut self.onchain_state().client(),
+            sui_tx_executor::SweepOccasion::Startup,
+        )
+        .await;
+
+        let mut executor =
+            sui_tx_executor::SuiTxExecutor::from_config(&self.config, self.onchain_state())?;
+        let encryption_public_key = next_epoch_keys.as_ref().map(|k| &k.encryption_public_key);
+        let signing_private_key = next_epoch_keys.as_ref().map(|k| &k.signing_private_key);
+        let mut registration = executor
             .execute_register_or_update_validator(
                 &self.config,
                 None,
-                next_epoch_keys.as_ref().map(|k| &k.encryption_public_key),
-                next_epoch_keys.as_ref().map(|k| &k.signing_private_key),
+                encryption_public_key,
+                signing_private_key,
                 self.is_awaiting_genesis(),
             )
-            .await
+            .await;
+        if registration
+            .as_ref()
+            .is_err_and(sui_tx_executor::is_coin_payment_refusal)
         {
+            tokio::time::sleep(sui_tx_executor::SWEEP_GAP).await;
+            self.sweep_coins(
+                &mut self.onchain_state().client(),
+                sui_tx_executor::SweepOccasion::Routine,
+            )
+            .await;
+            registration = executor
+                .execute_register_or_update_validator(
+                    &self.config,
+                    None,
+                    encryption_public_key,
+                    signing_private_key,
+                    self.is_awaiting_genesis(),
+                )
+                .await;
+        }
+
+        match registration {
             Ok(Some(_)) => {
                 tracing::info!("Validator registered/updated on-chain");
                 self.reported_registration_aborts.write().unwrap().clear();
@@ -1490,8 +1521,9 @@ impl Hashi {
 
     /// Poll the operator gas wallet's total SUI balance (owned coins plus
     /// address balance — `sui client gas` misses the latter) into
-    /// `hashi_sui_balance`, so operators can alert on drain before
-    /// transactions start failing gas selection.
+    /// `hashi_sui_balance`, and its coins' share into `hashi_sui_coin_balance`,
+    /// so operators can alert on drain before transactions start failing gas
+    /// selection, and on coins the sweeps leave out of a short address balance.
     fn start_sui_balance_metric(self: Arc<Self>) -> Service {
         const BALANCE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
         Service::new().spawn_aborting(async move {
@@ -1508,10 +1540,15 @@ impl Hashi {
                 .metrics
                 .sui_balance
                 .with_label_values(&[&owner.to_string()]);
+            let coins = self
+                .metrics
+                .sui_coin_balance
+                .with_label_values(&[&owner.to_string()]);
             // -1 = never sampled; keeps a `0 <= balance < threshold` alert
             // from firing before the first poll succeeds (the gauge would
             // otherwise read a false 0).
             balance.set(-1);
+            coins.set(-1);
             let request = sui_rpc::proto::sui::rpc::v2::GetBalanceRequest::default()
                 .with_owner(owner)
                 .with_coin_type(sui_sdk_types::StructTag::sui());
@@ -1522,8 +1559,14 @@ impl Hashi {
                 interval.tick().await;
                 match client.state_client().get_balance(request.clone()).await {
                     Ok(response) => {
-                        if let Some(sats) = response.into_inner().balance.and_then(|b| b.balance) {
-                            balance.set(sats.min(i64::MAX as u64) as i64);
+                        if let Some((total, coin)) = response
+                            .into_inner()
+                            .balance
+                            .as_ref()
+                            .and_then(sui_balance_gauges)
+                        {
+                            balance.set(total);
+                            coins.set(coin);
                         }
                     }
                     Err(e) => tracing::debug!("failed to fetch operator SUI balance: {e}"),
@@ -1550,31 +1593,54 @@ impl Hashi {
 
         Service::new().spawn_aborting(async move {
             let mut client = self.onchain_state().client();
+            let wake = self.onchain_state().sweep_notify();
             let mut interval = tokio::time::interval(SWEEP_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+            tokio::time::sleep(sui_tx_executor::SWEEP_GAP).await;
             loop {
                 // Tokio's first interval tick completes immediately.
-                interval.tick().await;
-                match sui_tx_executor::sweep_to_address_balance(
-                    &mut client,
-                    &self.config,
-                    self.onchain_state(),
-                    Some(&self.metrics),
-                )
-                .await
-                {
-                    Ok(0) => {}
-                    Ok(coin_objects) => {
-                        self.metrics.record_sui_address_balance_sweep(coin_objects);
-                        tracing::info!(coin_objects, "Swept SUI coin objects into address balance");
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to sweep SUI coin objects into address balance: {e}")
-                    }
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = wake.notified() => {}
                 }
+                self.sweep_coins(&mut client, sui_tx_executor::SweepOccasion::Routine)
+                    .await;
+                tokio::time::sleep(sui_tx_executor::SWEEP_GAP).await;
             }
         })
+    }
+
+    async fn sweep_coins(
+        &self,
+        client: &mut sui_rpc::Client,
+        occasion: sui_tx_executor::SweepOccasion,
+    ) {
+        match sui_tx_executor::sweep_to_address_balance(
+            client,
+            &self.config,
+            self.onchain_state(),
+            Some(&self.metrics),
+            occasion,
+        )
+        .await
+        {
+            Ok(0) => {}
+            Ok(coin_objects) => {
+                self.metrics.record_sui_address_balance_sweep(coin_objects);
+                tracing::info!(
+                    coin_objects,
+                    ?occasion,
+                    "Swept SUI coin objects into address balance"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    ?occasion,
+                    "Failed to sweep SUI coin objects into address balance: {e}"
+                )
+            }
+        }
     }
 
     fn start_guardian_bootstrap(self: Arc<Self>) -> Service {
@@ -1697,6 +1763,11 @@ impl std::fmt::Display for ServerVersion {
     }
 }
 
+fn sui_balance_gauges(sui: &sui_rpc::proto::sui::rpc::v2::Balance) -> Option<(i64, i64)> {
+    let clamp = |mist: u64| mist.min(i64::MAX as u64) as i64;
+    Some((clamp(sui.balance?), clamp(sui.coin_balance())))
+}
+
 fn assert_test_only_config(sui_chain_id: &str, bitcoin_chain_id: &str, field_name: &str) {
     assert!(
         sui_chain_id != constants::SUI_MAINNET_CHAIN_ID
@@ -1762,6 +1833,24 @@ mod test {
 
     use crate::config::Config;
     use crate::grpc::Client;
+
+    #[test]
+    fn an_unset_coin_balance_reads_as_zero() {
+        use sui_rpc::proto::sui::rpc::v2::Balance;
+
+        assert_eq!(
+            crate::sui_balance_gauges(&Balance::default().with_balance(5)),
+            Some((5, 0))
+        );
+        assert_eq!(
+            crate::sui_balance_gauges(&Balance::default().with_balance(5).with_coin_balance(3)),
+            Some((5, 3))
+        );
+        assert_eq!(
+            crate::sui_balance_gauges(&Balance::default().with_coin_balance(3)),
+            None
+        );
+    }
 
     fn new_hashi_for_test() -> (std::sync::Arc<Hashi>, tempfile::TempDir) {
         let tmpdir = tempfile::Builder::new().tempdir().unwrap();

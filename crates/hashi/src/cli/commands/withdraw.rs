@@ -146,8 +146,13 @@ async fn request(
     // attached reader state makes the executor route its withdrawal calls
     // through the withdrawal-effective version's package.
     let signer = signer.expect("execute mode requires a signer");
-    let mut executor = crate::sui_tx_executor::SuiTxExecutor::new(client, signer, hashi_ids)
-        .with_onchain_state(&onchain);
+    let mut executor = crate::sui_tx_executor::SuiTxExecutor::new(
+        client,
+        signer,
+        hashi_ids,
+        crate::sui_tx_executor::draft_check::Caller::Cli,
+    )
+    .with_onchain_state(&onchain);
 
     // ~3 PTB commands per request (split + call) vs the 1024 command cap.
     const CHUNK_SIZE: usize = 250;
