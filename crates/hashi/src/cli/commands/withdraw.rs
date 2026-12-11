@@ -100,12 +100,27 @@ async fn request(
         print_info(&format!("Withdrawal amount: {amount} sats"));
         print_info(&format!("BTC destination: {btc_address}"));
 
+        let owner = sender.ok_or_else(|| {
+            anyhow::anyhow!(
+                "no sender available: pass --sender <address> \
+                 (required when no keypair is configured)"
+            )
+        })?;
+        let hashi_initial_shared_version = crate::cli::client::fetch_initial_shared_version(
+            &mut client,
+            hashi_ids.hashi_object_id,
+        )
+        .await?;
         let builder = crate::sui_tx_executor::build_create_withdrawal_request(
+            &mut client,
+            owner,
             hashi_ids,
+            hashi_initial_shared_version,
             call_package,
             amount,
             destination_bytes,
-        );
+        )
+        .await?;
 
         match tx_opts.mode() {
             TxMode::SerializeUnsigned => print_info("Building unsigned withdrawal request..."),

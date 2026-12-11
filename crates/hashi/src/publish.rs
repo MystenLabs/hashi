@@ -175,13 +175,18 @@ pub async fn publish_package(
 
     // ── Transaction: Publish ────────────────────────────────────────────
     let mut builder = TransactionBuilder::new();
-    builder.set_sender(sender);
 
     let upgrade_cap = builder.publish(publish.modules, publish.dependencies);
     let sender_arg = builder.pure(&sender);
     builder.transfer_objects(vec![upgrade_cap], sender_arg);
 
-    let transaction = builder.build(client).await?;
+    let transaction = crate::sui_tx_executor::checked_cli_transaction(
+        client,
+        builder,
+        sender,
+        &crate::sui_tx_executor::GasOverrides::default(),
+    )
+    .await?;
     let signature = signer.sign_transaction(&transaction)?;
 
     let response = client
@@ -280,26 +285,42 @@ pub async fn build_finish_publish_tx(
     let block_hash = BlockHash::from_str(bitcoin_chain_id)?;
     let bitcoin_chain_id_addr = Address::new(*block_hash.as_byte_array());
 
-    let mut builder = TransactionBuilder::new();
-    builder.set_sender(sender);
+    let hashi_version =
+        crate::cli::client::fetch_initial_shared_version(client, ids.hashi_object_id).await?;
+    let coin_registry_version =
+        crate::cli::client::fetch_initial_shared_version(client, COIN_REGISTRY_OBJECT_ID).await?;
+    let upgrade_cap = client
+        .ledger_client()
+        .get_object(
+            sui_rpc::proto::sui::rpc::v2::GetObjectRequest::new(&upgrade_cap_id)
+                .with_read_mask(FieldMask::from_paths(["version", "digest"])),
+        )
+        .await?
+        .into_inner();
 
-    let hashi_arg = builder.object(
-        ObjectInput::new(ids.hashi_object_id)
-            .as_shared()
-            .with_mutable(true),
-    );
-    let upgrade_cap_arg = builder.object(ObjectInput::new(upgrade_cap_id).as_owned());
+    let mut builder = TransactionBuilder::new();
+
+    let hashi_arg = builder.object(ObjectInput::shared(
+        ids.hashi_object_id,
+        hashi_version,
+        true,
+    ));
+    let upgrade_cap_arg = builder.object(ObjectInput::owned(
+        upgrade_cap_id,
+        upgrade_cap.object().version(),
+        upgrade_cap.object().digest().parse()?,
+    ));
     let bitcoin_chain_id_arg = builder.pure(&bitcoin_chain_id_addr);
     let guardian_url_arg = builder.pure(&guardian.url.as_str());
     let guardian_node_url_arg = builder.pure(&guardian.node_url.as_str());
     let guardian_btc_public_key_arg = builder.pure(&guardian.btc_public_key.as_slice());
     let confirmation_threshold_arg = builder.pure(&bitcoin_overrides.confirmation_threshold);
     let deposit_time_delay_ms_arg = builder.pure(&bitcoin_overrides.deposit_time_delay_ms);
-    let coin_registry_arg = builder.object(
-        ObjectInput::new(COIN_REGISTRY_OBJECT_ID)
-            .as_shared()
-            .with_mutable(true),
-    );
+    let coin_registry_arg = builder.object(ObjectInput::shared(
+        COIN_REGISTRY_OBJECT_ID,
+        coin_registry_version,
+        true,
+    ));
 
     builder.move_call(
         Function::new(
@@ -320,7 +341,13 @@ pub async fn build_finish_publish_tx(
         ],
     );
 
-    Ok(builder.build(client).await?)
+    crate::sui_tx_executor::checked_cli_transaction(
+        client,
+        builder,
+        sender,
+        &crate::sui_tx_executor::GasOverrides::default(),
+    )
+    .await
 }
 
 /// Send `hashi::finish_publish` — the launch switch. Finalizes the deploy
