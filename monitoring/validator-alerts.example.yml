@@ -9,8 +9,9 @@
 # On mainnet-1.0 and testnet-1.0, the rules for the withdrawal bitcoind check,
 # signing while paused, MPC refusals, stored-row refusals, unguarded MPC work and
 # the TOB never fire, and the peer-shed rules work only partly: 1.0 does not export
-# their metrics. HashiSuiTxRefused needs a release later than 1.1: the 1.0
-# releases and testnet-1.1 do not export its metric. See docs/validator-alerts.md.
+# their metrics. HashiSuiTxRefused and HashiPublicSuiRpc need a release later
+# than 1.1: the 1.0 and 1.1 releases do not export their metrics. See
+# docs/validator-alerts.md.
 groups:
   - name: hashi-validator-node-health
     rules:
@@ -112,6 +113,20 @@ groups:
             endpoint provider; tell the operator channel. Only a restart
             clears this alert, and it fires again at the next refusal if the
             cause remains.
+
+      - alert: HashiPublicSuiRpc
+        expr: hashi_sui_rpc_public_endpoint == 1
+        labels:
+          severity: warning
+        annotations:
+          summary: "Mainnet node reads from a shared Sui endpoint"
+          description: >-
+            sui-rpc is fullnode.mainnet.sui.io or mysten-rpc.mainnet.sui.io,
+            both shared Sui endpoints.
+            Your node trusts what it reads from its endpoint, and every member
+            on the same endpoint trusts the same operator and stalls with it.
+            Run your own fullnode (see Sui RPC in the validator prerequisites),
+            point sui-rpc at it and restart.
 
       - alert: HashiBinaryBehindChain
         expr: hashi_package_version_unsupported == 1

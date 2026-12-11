@@ -226,9 +226,21 @@ async fn run_server(config_path: std::path::PathBuf) -> anyhow::Result<()> {
             &hashi_ids.hashi_object_id.to_string(),
         ))
         .unwrap();
+    let sui_rpc = config.sui_rpc.as_deref().unwrap();
     prometheus::default_registry()
-        .register(hashi::metrics::sui_rpc_info_metric(
-            config.sui_rpc.as_deref().unwrap(),
+        .register(hashi::metrics::sui_rpc_info_metric(sui_rpc))
+        .unwrap();
+    if hashi::constants::is_public_sui_mainnet_endpoint(config.sui_chain_id(), sui_rpc) {
+        tracing::warn!(
+            "sui-rpc {sui_rpc} is a shared Sui endpoint. Your node trusts what it reads from its \
+             endpoint, and every member on the same endpoint trusts the same operator and stalls \
+             with it. Run your own fullnode, point sui-rpc at it and restart."
+        );
+    }
+    prometheus::default_registry()
+        .register(hashi::metrics::sui_rpc_public_endpoint_metric(
+            config.sui_chain_id(),
+            sui_rpc,
         ))
         .unwrap();
     prometheus::default_registry()
