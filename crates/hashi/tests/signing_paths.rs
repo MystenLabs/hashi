@@ -12,6 +12,10 @@ use std::time::Instant;
 use fastcrypto::groups::secp256k1::schnorr::SIGNATURE_SIZE_IN_BYTES;
 use fastcrypto::traits::ToFromBytes;
 use futures::StreamExt;
+use hashi::cli::client::CreateProposalParams;
+use hashi::cli::client::build_create_proposal_transaction;
+use hashi::cli::client::build_vote_transaction;
+use hashi::cli::upgrade::build_execute_proposal_transaction;
 use hashi::config::Config;
 use hashi::config::HashiIds;
 use hashi::constants::HASHI_MAINNET_OBJECT_ID;
@@ -49,6 +53,7 @@ use hashi_types::committee::Bls12381PrivateKey;
 use hashi_types::committee::CommitteeSignature;
 use hashi_types::committee::EncryptionPrivateKey;
 use hashi_types::committee::SignedMessage;
+use hashi_types::move_types::ConfigValue;
 use hashi_types::move_types::PresigDealerSetMessage;
 use sui_crypto::simple::SimpleKeypair;
 use sui_rpc::Client;
@@ -66,6 +71,7 @@ use sui_sdk_types::Identifier;
 use sui_sdk_types::StructTag;
 use sui_sdk_types::Transaction;
 use sui_sdk_types::TransactionExpiration;
+use sui_sdk_types::TypeTag;
 use sui_transaction_builder::Function;
 use sui_transaction_builder::ObjectInput;
 use sui_transaction_builder::TransactionBuilder;
@@ -118,6 +124,9 @@ const SWEEP_BOOTSTRAP_AS_COIN_HOLDER: &str = "sweep_bootstrap_as_coin_holder";
 const REGISTER_FROM_THE_CLI: &str = "register_from_the_cli";
 const FIRST_REGISTRATION_FROM_THE_CLI: &str = "first_registration_from_the_cli";
 const REGISTER_FROM_THE_CLI_AS_VALIDATOR: &str = "register_from_the_cli_as_validator";
+const CREATE_PROPOSAL_FROM_THE_CLI: &str = "create_proposal_from_the_cli";
+const VOTE_FROM_THE_CLI: &str = "vote_from_the_cli";
+const EXECUTE_PROPOSAL_FROM_THE_CLI: &str = "execute_proposal_from_the_cli";
 
 #[test]
 #[ignore = "simulates against Sui testnet"]
@@ -686,6 +695,56 @@ async fn record_node_drafts(
                 draft_check::Draft::new(builder, executor.sender()).map_err(|e| format!("{e:#}"))
             });
     drafts.push(("delete_expired_proposals", deletion));
+
+    let cli_paths = [
+        CREATE_PROPOSAL_FROM_THE_CLI,
+        VOTE_FROM_THE_CLI,
+        EXECUTE_PROPOSAL_FROM_THE_CLI,
+    ];
+    match hashi_version {
+        Ok(version) => {
+            let built: [anyhow::Result<TransactionBuilder>; 3] = [
+                Ok(build_create_proposal_transaction(
+                    network.ids,
+                    version,
+                    call_package,
+                    validator,
+                    CreateProposalParams::UpdateConfig {
+                        key: "withdrawal_minimum".to_owned(),
+                        value: ConfigValue::U64(30_000),
+                        metadata: vec![],
+                    },
+                )),
+                Ok(build_vote_transaction(
+                    network.ids,
+                    version,
+                    call_package,
+                    validator,
+                    id,
+                    TypeTag::Struct(Box::new(StructTag::new(
+                        network.ids.package_id,
+                        Identifier::from_static("update_config"),
+                        Identifier::from_static("UpdateConfig"),
+                        vec![],
+                    ))),
+                )),
+                build_execute_proposal_transaction(
+                    network.ids,
+                    version,
+                    id,
+                    call_package,
+                    "update_config",
+                ),
+            ];
+            drafts.extend(
+                cli_paths
+                    .into_iter()
+                    .zip(built)
+                    .map(|(path, built)| drafted(path, sender, built)),
+            );
+        }
+        Err(e) => drafts.extend(cli_paths.map(|path| (path, Err(e.clone())))),
+    }
     drafts
 }
 

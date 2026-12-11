@@ -737,32 +737,13 @@ impl HashiClient {
             }
         };
 
-        let mut builder = TransactionBuilder::new();
-        // Fully-resolved shared inputs: see build_create_proposal_transaction.
-        let hashi_arg = builder.object(
-            ObjectInput::new(self.hashi_ids.hashi_object_id)
-                .with_version(self.hashi_initial_shared_version)
-                .as_shared()
-                .with_mutable(true),
-        );
-        let proposal_id_arg = builder.pure(&proposal_id);
-        let clock_arg = builder.object(
-            ObjectInput::new(SUI_CLOCK_OBJECT_ID)
-                .with_version(1)
-                .as_shared()
-                .with_mutable(false),
-        );
-
-        builder.move_call(
-            Function::new(
-                self.call_package(),
-                Identifier::new(module_name)?,
-                Identifier::from_static("execute"),
-            ),
-            vec![hashi_arg, proposal_id_arg, clock_arg],
-        );
-
-        Ok(builder)
+        crate::cli::upgrade::build_execute_proposal_transaction(
+            self.hashi_ids,
+            self.hashi_initial_shared_version,
+            proposal_id,
+            self.call_package(),
+            module_name,
+        )
     }
 
     /// Resolve the defining package ID for a proposal payload and construct

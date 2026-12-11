@@ -185,8 +185,6 @@ fn other_sui_chains_accept_their_own_ids() {
     }
 }
 
-/// The builder's only RPC is the final `build`, so a lazily connected client
-/// to a closed port is never used when the pairing is refused.
 async fn try_build_launch_tx(bitcoin_chain_id: &str, sui_chain_id: &str) -> anyhow::Result<()> {
     let mut client = sui_rpc::Client::new("http://127.0.0.1:1")?;
     let ids = HashiIds {

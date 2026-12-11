@@ -17,6 +17,8 @@ use sui_sdk_types::bcs::ToBcs;
 use sui_transaction_builder::ObjectInput;
 use sui_transaction_builder::TransactionBuilder;
 
+use super::GasOverrides;
+
 pub const MAX_GAS_PRICE: u64 = 10_000;
 const MAX_COMPUTATION_UNITS: u64 = 5_000_000;
 const MAX_STORAGE_BUDGET: u64 = 5_000_000_000;
@@ -32,6 +34,7 @@ pub struct Draft {
     kind: TransactionKind,
     kind_bcs: Vec<u8>,
     sender: Address,
+    gas: GasOverrides,
 }
 
 impl Draft {
@@ -46,7 +49,13 @@ impl Draft {
             kind,
             kind_bcs,
             sender,
+            gas: GasOverrides::default(),
         })
+    }
+
+    pub fn with_gas(mut self, gas: GasOverrides) -> Self {
+        self.gas = gas;
+        self
     }
 
     pub fn sender(&self) -> Address {
@@ -123,6 +132,12 @@ pub enum Refusal {
     SenderChanged(Address),
     #[error("simulation made {0} pay for gas")]
     GasOwnerChanged(Address),
+    #[error("simulation changed the gas payment from the set coin {0}")]
+    GasObjectChanged(Address),
+    #[error("simulation changed the gas price from {set} to {simulated}")]
+    PriceChanged { set: u64, simulated: u64 },
+    #[error("simulation changed the gas budget from {set} to {simulated}")]
+    BudgetChanged { set: u64, simulated: u64 },
     #[error("gas price {0} is above the ceiling of {MAX_GAS_PRICE}")]
     PriceAboveCeiling(u64),
     #[error("gas budget {budget} is above the cap of {cap} at price {price}")]
@@ -155,7 +170,20 @@ pub fn simulation_request(draft: &Draft) -> SimulateTransactionRequest {
     let transaction = request.transaction_mut();
     transaction.set_sender(draft.sender);
     transaction.set_kind(draft.kind.clone());
-    transaction.gas_payment_mut().set_owner(draft.sender);
+    let payment = transaction.gas_payment_mut();
+    payment.set_owner(draft.sender);
+    if let Some(object) = draft.gas.gas_object {
+        payment.set_objects(vec![
+            sui_rpc::proto::sui::rpc::v2::ObjectReference::default()
+                .with_object_id(object.to_string()),
+        ]);
+    }
+    if let Some(budget) = draft.gas.gas_budget {
+        payment.set_budget(budget);
+    }
+    if let Some(price) = draft.gas.gas_price {
+        payment.set_price(price);
+    }
     request
 }
 
@@ -193,16 +221,36 @@ pub fn check(
     if gas.owner != draft.sender {
         return Err(Refusal::GasOwnerChanged(gas.owner));
     }
-    if gas.price > MAX_GAS_PRICE {
-        return Err(Refusal::PriceAboveCeiling(gas.price));
+    if let Some(object) = draft.gas.gas_object
+        && !matches!(gas.objects.as_slice(), [only] if *only.object_id() == object)
+    {
+        return Err(Refusal::GasObjectChanged(object));
     }
-    let cap = budget_cap(gas.price);
-    if gas.budget > cap {
-        return Err(Refusal::BudgetAboveCap {
-            budget: gas.budget,
-            price: gas.price,
-            cap,
-        });
+    match draft.gas.gas_price {
+        Some(set) if gas.price != set => {
+            return Err(Refusal::PriceChanged {
+                set,
+                simulated: gas.price,
+            });
+        }
+        None if gas.price > MAX_GAS_PRICE => return Err(Refusal::PriceAboveCeiling(gas.price)),
+        _ => {}
+    }
+    match draft.gas.gas_budget {
+        Some(set) if gas.budget != set => {
+            return Err(Refusal::BudgetChanged {
+                set,
+                simulated: gas.budget,
+            });
+        }
+        None if gas.budget > budget_cap(gas.price) => {
+            return Err(Refusal::BudgetAboveCap {
+                budget: gas.budget,
+                price: gas.price,
+                cap: budget_cap(gas.price),
+            });
+        }
+        _ => {}
     }
     if !expiry_allowed(&simulated.expiration, chain, gas) {
         return Err(Refusal::Expiry(Box::new(simulated.expiration.clone())));
@@ -299,6 +347,72 @@ mod tests {
 
     fn coin() -> ObjectReference {
         ObjectReference::new(Address::from_static("0xc0"), 2, Digest::ZERO)
+    }
+
+    #[test]
+    fn check_keeps_the_gas_the_draft_sets() {
+        let draft = draft().with_gas(GasOverrides {
+            gas_object: Some(*coin().object_id()),
+            gas_budget: Some(7_000_000),
+            gas_price: Some(MAX_GAS_PRICE + 5),
+        });
+        let request = simulation_request(&draft);
+        let payment = request.transaction().gas_payment();
+        assert_eq!(
+            payment
+                .objects
+                .iter()
+                .map(|object| object.object_id.clone())
+                .collect::<Vec<_>>(),
+            vec![Some(coin().object_id().to_string())]
+        );
+        assert_eq!(payment.budget, Some(7_000_000));
+        assert_eq!(payment.price, Some(MAX_GAS_PRICE + 5));
+
+        let mut kept = honest(&draft);
+        kept.gas_payment.objects = vec![coin()];
+        kept.gas_payment.budget = 7_000_000;
+        kept.gas_payment.price = MAX_GAS_PRICE + 5;
+        assert_eq!(check(&draft, CHAIN, Some(4), &kept), Ok(()));
+
+        let mut other_coin = kept.clone();
+        other_coin.gas_payment.objects = vec![ObjectReference::new(
+            Address::from_static("0xc1"),
+            2,
+            Digest::ZERO,
+        )];
+        let mut extra_coin = kept.clone();
+        extra_coin.gas_payment.objects.push(ObjectReference::new(
+            Address::from_static("0xc1"),
+            2,
+            Digest::ZERO,
+        ));
+        for paid in [other_coin, extra_coin] {
+            assert_eq!(
+                check(&draft, CHAIN, Some(4), &paid),
+                Err(Refusal::GasObjectChanged(*coin().object_id()))
+            );
+        }
+
+        let mut price = kept.clone();
+        price.gas_payment.price = 1_000;
+        assert_eq!(
+            check(&draft, CHAIN, Some(4), &price),
+            Err(Refusal::PriceChanged {
+                set: MAX_GAS_PRICE + 5,
+                simulated: 1_000,
+            })
+        );
+
+        let mut budget = kept.clone();
+        budget.gas_payment.budget = 8_000_000;
+        assert_eq!(
+            check(&draft, CHAIN, Some(4), &budget),
+            Err(Refusal::BudgetChanged {
+                set: 7_000_000,
+                simulated: 8_000_000,
+            })
+        );
     }
 
     #[test]
