@@ -3,25 +3,27 @@
 Recommended Prometheus alerts for hashi validator operators. A ready-to-use
 rules file lives at [`monitoring/validator-alerts.example.yml`](../monitoring/validator-alerts.example.yml).
 [`monitoring/validator-alerts.test.yml`](../monitoring/validator-alerts.test.yml) has `promtool`
-tests for the peer, pause, MPC work, MPC refusal, nonce batch and Sui transaction refusal
-alerts.
+tests for the peer, pause, MPC work, MPC refusal, nonce batch, Sui transaction refusal
+and Sui coin sweep alerts.
 
 > **On the 1.0 releases.** `mainnet-1.0` and `testnet-1.0` do not export the
-> metrics behind 11 of these rules, so on 1.0 they never fire:
+> metrics behind 12 of these rules, so on 1.0 they never fire:
 > `HashiWithdrawalFailsBitcoinScripts`, `HashiWithdrawalCheckBlind`,
 > `HashiSigningRequestedWhilePaused`, `HashiMpcPeerRefused`,
 > `HashiMpcPeersRefusedAtOnce`, `HashiMpcStoredRowsRefused`,
 > `HashiMpcWorkUnguarded`, `HashiSuiTxRefused`, `HashiPublicSuiRpc`,
-> `HashiTobWritesUntracked` and `HashiTobBucketIdMismatch`. `HashiPeerShed` and
-> `HashiPeersShedAtOnce` see only `hashi_peer_requests_shed_total` on 1.0.
+> `HashiSuiCoinsNotSwept`, `HashiTobWritesUntracked` and
+> `HashiTobBucketIdMismatch`. `HashiPeerShed` and `HashiPeersShedAtOnce` see
+> only `hashi_peer_requests_shed_total` on 1.0.
 > Loading the rules is safe, but don't count on these alerts until you run a
 > later release. See [Monitoring](../design/docs/validators/monitoring.mdx)
 > for the matching metric notes.
 
-> **`HashiSuiTxRefused` and `HashiPublicSuiRpc` need a release later than 1.1.**
-> The 1.1 releases do not export `hashi_sui_tx_refused_total` or
-> `hashi_sui_rpc_public_endpoint` either. Check that your node's metrics include
-> them before relying on these alerts.
+> **`HashiSuiTxRefused`, `HashiPublicSuiRpc` and `HashiSuiCoinsNotSwept` need a
+> release later than 1.1.** The 1.1 releases do not export
+> `hashi_sui_tx_refused_total`, `hashi_sui_rpc_public_endpoint` or
+> `hashi_sui_coin_balance` either. Check that your node's metrics include them
+> before relying on these alerts.
 
 Two principles shape this list:
 
@@ -46,6 +48,7 @@ Two principles shape this list:
 | Low gas                 | `hashi_sui_balance < 1e9`                                             | Below 1 SUI the operator wallet is close to unable to submit. Refill.                                                                                                                                                     |
 | Sui transaction refused | `hashi_sui_tx_refused_total > 0` | Your node refused to sign a Sui transaction because its endpoint's simulation changed the transaction the node built, or chose gas or expiry outside the node's limits, and it cannot write to Sui while this continues. The error log names the check that failed. If only your node fires, switch to another Sui endpoint and restart. If many nodes fire at once, the cause is shared: a hashi or Sui release, a reference gas price above 10,000 MIST, or a shared endpoint provider; tell the operator channel. Only a restart clears this alert, and it fires again at the next refusal if the cause remains. |
 | Public Sui endpoint | `hashi_sui_rpc_public_endpoint == 1` | Your Mainnet node reads from `fullnode.mainnet.sui.io` or `mysten-rpc.mainnet.sui.io`, both shared Sui endpoints. It trusts what it reads there, and every member on the same endpoint trusts the same operator and stalls with it. Run your own fullnode ([Sui RPC](../design/docs/validators/prerequisites.mdx#sui-rpc)), point `sui-rpc` at it and restart. |
+| Sui coins not swept | `hashi_sui_balance >= 1e9 and hashi_sui_balance - hashi_sui_coin_balance < 1e9` for 30m | For 30 minutes your node's account has held at least 1 SUI, but less than 1 SUI of it in the address balance, so its sweeps are not moving the rest in from coins, and it refuses any node call the address balance cannot cover rather than pay with coins. Check the node's log for `Failed to sweep SUI coin objects into address balance` or `SUI sweep bootstrap failed` and fix what it reports; if it reports too little SUI, send SUI to the operator address. |
 | Binary behind chain     | `hashi_package_version_unsupported == 1`                              | The chain moved to a package version this binary does not implement; autonomous writes are halted. Upgrade the binary immediately.                                                                                        |
 | Database poisoned       | `hashi_db_poisoned == 1`                                              | fjall refuses every write after a failed flush or fsync (usually a full disk) until the process restarts, while reads and signing carry on looking healthy. Free the disk, then restart.                                  |
 | Crash looping           | `changes(process_start_time_seconds{job="<your-node>"}[1h]) > 3`      | Uses the standard process exporter if you run one; any restart-count source works.                                                                                                                                        |
@@ -168,7 +171,7 @@ Dashboard-worthy but **not** alerts:
 | `hashi_kyoto_*` | node |
 | `hashi_deposit_outpoint_confirmations` | node |
 | `hashi_latest_checkpoint_*`, `hashi_task_last_iteration_timestamp_seconds` | node |
-| `hashi_sui_balance`, `hashi_sui_tx_refused_total`, `hashi_sui_rpc_public_endpoint`, `hashi_package_version_*`, `hashi_is_leader`, `hashi_leader_checkpoints_total`, `hashi_force_run_as_leader` | node |
+| `hashi_sui_balance`, `hashi_sui_tx_refused_total`, `hashi_sui_tx_coin_payment_refusals_total`, `hashi_sui_coin_balance`, `hashi_sui_rpc_public_endpoint`, `hashi_package_version_*`, `hashi_is_leader`, `hashi_leader_checkpoints_total`, `hashi_force_run_as_leader` | node |
 | `hashi_withdrawal_commitment_left_out_total` | node (counts only while leading) |
 | `hashi_db_*` | node |
 | `hashi_withdrawal_bitcoin_check_*` | node |

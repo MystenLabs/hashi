@@ -355,8 +355,13 @@ async fn request_all(
     // is disabled).
     let (onchain, _call_package) = super::resolve_active_call_package(config, hashi_ids).await?;
     let sui_client = crate::sui_rpc_client::new_sui_rpc_client(&config.sui_rpc_url)?;
-    let mut executor = crate::sui_tx_executor::SuiTxExecutor::new(sui_client, signer, hashi_ids)
-        .with_onchain_state(&onchain);
+    let mut executor = crate::sui_tx_executor::SuiTxExecutor::new(
+        sui_client,
+        signer,
+        hashi_ids,
+        crate::sui_tx_executor::draft_check::Caller::Cli,
+    )
+    .with_onchain_state(&onchain);
 
     let txid_address =
         sui_sdk_types::Address::new(bitcoin::hashes::Hash::to_byte_array(parsed_txid));

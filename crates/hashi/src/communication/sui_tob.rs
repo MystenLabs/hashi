@@ -119,6 +119,7 @@ impl SuiTobSessionChannel {
             self.onchain_state.client(),
             self.signer.clone(),
             self.hashi_ids,
+            crate::sui_tx_executor::draft_check::Caller::Node,
         )
         .with_timeout(TX_CONFIRMATION_TIMEOUT)
         .with_onchain_state(&self.onchain_state)

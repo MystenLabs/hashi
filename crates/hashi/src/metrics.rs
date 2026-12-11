@@ -195,7 +195,9 @@ pub struct Metrics {
     pub presig_pool_remaining: IntGauge,
     pub sui_tx_submissions_total: IntCounterVec,
     pub sui_tx_refused_total: IntCounter,
+    pub sui_tx_coin_payment_refusals_total: IntCounter,
     pub sui_balance: IntGaugeVec,
+    pub sui_coin_balance: IntGaugeVec,
     pub sui_address_balance_sweeps_total: IntCounter,
     pub sui_address_balance_objects_swept_total: IntCounter,
 
@@ -1301,7 +1303,16 @@ impl Metrics {
                 "hashi_sui_tx_refused_total",
                 "Sui transactions this node refused to sign because the endpoint's simulation \
                  changed the transaction the node built, or chose gas or expiry outside the \
-                 node's limits, counted per attempt",
+                 node's limits, counted per attempt. A node call whose only fault is a coin \
+                 payment is counted in hashi_sui_tx_coin_payment_refusals_total instead",
+                registry,
+            )
+            .unwrap(),
+            sui_tx_coin_payment_refusals_total: register_int_counter_with_registry!(
+                "hashi_sui_tx_coin_payment_refusals_total",
+                "Node calls this node refused to sign because the endpoint's simulation paid \
+                 them with coins instead of the address balance, counted per attempt. Each \
+                 wakes the sweeper",
                 registry,
             )
             .unwrap(),
@@ -1311,6 +1322,14 @@ impl Metrics {
                  coins and the address balance. Labeled with the operator \
                  address that pays gas, so a low-balance alert names the \
                  wallet to top up. One series per node.",
+                &["address"],
+                registry,
+            )
+            .unwrap(),
+            sui_coin_balance: register_int_gauge_vec_with_registry!(
+                "hashi_sui_coin_balance",
+                "The part of hashi_sui_balance held in coins rather than the address balance, \
+                 in MIST, labeled like it. -1 until the first successful sample.",
                 &["address"],
                 registry,
             )
