@@ -36,6 +36,9 @@ pub enum ChannelError {
     #[error("Peer not ready: {0}")]
     NotReady(String),
 
+    #[error("Complaint withheld: {0}")]
+    ComplaintWithheld(String),
+
     #[error("Client not found for address {0}")]
     ClientNotFound(Address),
 
