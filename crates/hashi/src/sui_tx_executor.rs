@@ -3314,14 +3314,17 @@ pub async fn sweep_to_address_balance(
     }
 
     let mut coins = sweepable_coins(client, sender).await?;
-    if bootstrap_failed && coins.len() > 1 {
-        coins.remove(0);
+    let mut held = Vec::new();
+    if bootstrap_failed {
+        held = coins
+            .drain(..coins.len().saturating_sub(1).min(SWEEP_GAS_COINS))
+            .collect();
     }
 
     while !coins.is_empty() {
         let to_merge = coins.split_off(coins.len().saturating_sub(SWEEP_MERGE_MAX_COINS));
         swept += to_merge.len();
-        swept += execute_sweep(
+        let (consumed, coin_paid) = execute_sweep(
             client,
             &signer,
             sweep_merge(sender, to_merge),
@@ -3330,6 +3333,13 @@ pub async fn sweep_to_address_balance(
             metrics,
         )
         .await?;
+        swept += consumed;
+        if coin_paid {
+            break;
+        }
+        if coins.is_empty() {
+            coins = std::mem::take(&mut held);
+        }
     }
 
     Ok(swept)
@@ -3340,6 +3350,7 @@ pub const SWEEP_PROBE_MIST: u64 = 1;
 pub const SWEEP_GAP: Duration = Duration::from_secs(60);
 // About 78 bytes per merged coin, plus up to 256 gas coins, under Sui's 128 KiB transaction cap.
 pub const SWEEP_MERGE_MAX_COINS: usize = 1000;
+const SWEEP_GAS_COINS: usize = 256;
 
 fn is_coin_reservation(reference: &sui_sdk_types::ObjectReference) -> bool {
     reference.digest().inner()[12..] == [0xac; 20]
@@ -3390,7 +3401,7 @@ async fn bootstrap(
             )
         })?
     };
-    let consumed = execute_sweep(
+    let (consumed, _) = execute_sweep(
         client,
         signer,
         sweep_bootstrap(sender, amount),
@@ -3527,7 +3538,7 @@ async fn execute_sweep(
     chain_id: Digest,
     checkpoint_epoch: u64,
     metrics: Option<&Metrics>,
-) -> anyhow::Result<usize> {
+) -> anyhow::Result<(usize, bool)> {
     let draft = draft_check::Draft::new(
         builder,
         signer.verifying_key().derive_address(),
@@ -3536,6 +3547,11 @@ async fn execute_sweep(
     let transaction =
         checked_transaction(client, &draft, chain_id, Some(checkpoint_epoch), metrics).await?;
     let consumed = transaction.gas_payment.objects.len().saturating_sub(1);
+    let coin_paid = transaction
+        .gas_payment
+        .objects
+        .iter()
+        .any(|object| !is_coin_reservation(object));
     let signature = signer.sign_transaction(&transaction)?;
     let response = client
         .execute_transaction_and_wait_for_checkpoint(
@@ -3549,7 +3565,7 @@ async fn execute_sweep(
         .into_inner();
     let status = response.transaction().effects().status();
     anyhow::ensure!(status.success(), "txn failed {status:?}");
-    Ok(consumed)
+    Ok((consumed, coin_paid))
 }
 
 #[cfg(test)]
