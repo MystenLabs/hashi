@@ -673,7 +673,7 @@ impl MpcService {
                     debug!("Genesis start_reconfig not yet possible: {e}");
                     // Poll for pending epoch change while waiting, in case
                     // another node submitted start_reconfig.
-                    let polls = (RETRY_INTERVAL.as_millis()
+                    let polls = (start_reconfig_retry_wait(&e).as_millis()
                         / START_RECONFIG_POLL_INTERVAL.as_millis())
                         as u32;
                     for _ in 0..polls {
@@ -2016,7 +2016,7 @@ impl MpcService {
                     if attempt < MAX_PROTOCOL_ATTEMPTS {
                         // Poll for pending epoch change while waiting, so we can
                         // return early if another node submitted start_reconfig.
-                        let polls = (RETRY_INTERVAL.as_millis()
+                        let polls = (start_reconfig_retry_wait(&e).as_millis()
                             / START_RECONFIG_POLL_INTERVAL.as_millis())
                             as u32;
                         for _ in 0..polls {
@@ -2903,6 +2903,36 @@ pub(crate) fn build_pruning_references(
         );
     }
     referenced
+}
+
+fn start_reconfig_retry_wait(error: &anyhow::Error) -> Duration {
+    if crate::sui_tx_executor::is_coin_payment_refusal(error) {
+        crate::sui_tx_executor::SWEEP_GAP + RETRY_INTERVAL
+    } else {
+        RETRY_INTERVAL
+    }
+}
+
+#[cfg(test)]
+mod start_reconfig_retry_tests {
+    use super::RETRY_INTERVAL;
+    use super::start_reconfig_retry_wait;
+    use crate::sui_tx_executor::Refusal;
+    use crate::sui_tx_executor::SWEEP_GAP;
+    use crate::sui_tx_executor::TxFailure;
+
+    #[test]
+    fn a_coin_payment_refusal_waits_out_the_sweep_gap() {
+        let refused: anyhow::Error = TxFailure::NotSubmitted(Refusal::CoinPayment(1).into()).into();
+        assert_eq!(
+            start_reconfig_retry_wait(&refused),
+            SWEEP_GAP + RETRY_INTERVAL
+        );
+        assert_eq!(
+            start_reconfig_retry_wait(&anyhow::anyhow!("connection refused")),
+            RETRY_INTERVAL
+        );
+    }
 }
 
 #[cfg(test)]

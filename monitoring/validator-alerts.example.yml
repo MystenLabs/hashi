@@ -10,7 +10,8 @@
 # signing while paused, MPC refusals, stored-row refusals, unguarded MPC work and
 # the TOB never fire, and the peer-shed rules work only partly: 1.0 does not export
 # their metrics. HashiSuiTxRefused needs a release later than 1.1: the 1.0
-# releases and testnet-1.1 do not export its metric. See docs/validator-alerts.md.
+# releases and testnet-1.1 do not export its metric. HashiSuiCoinsNotSwept
+# needs a release with its metric too. See docs/validator-alerts.md.
 groups:
   - name: hashi-validator-node-health
     rules:
@@ -112,6 +113,24 @@ groups:
             endpoint provider; tell the operator channel. Only a restart
             clears this alert, and it fires again at the next refusal if the
             cause remains.
+
+      - alert: HashiSuiCoinsNotSwept
+        expr: >-
+          hashi_sui_balance >= 1e9
+          and hashi_sui_balance - hashi_sui_coin_balance < 1e9
+        for: 30m
+        labels:
+          severity: critical
+        annotations:
+          summary: "coins not swept into a short address balance"
+          description: >-
+            For 30 minutes this node's account has held at least 1 SUI, but less
+            than 1 SUI of it in the address balance, so its sweeps are not
+            moving the rest in from coins, and it refuses any node call the
+            address balance cannot cover rather than pay with coins. Check the
+            node's log for "Failed to sweep SUI coin objects into address
+            balance" or "SUI sweep bootstrap failed" and fix what it reports; if
+            it reports too little SUI, send SUI to the operator address.
 
       - alert: HashiBinaryBehindChain
         expr: hashi_package_version_unsupported == 1

@@ -606,7 +606,10 @@ mod tests {
         let baseline_not_found = outpoints_with_status(&networks, "not_found");
         let baseline_one_confirmation = outpoints_with_status(&networks, "1");
         let mut executor = SuiTxExecutor::from_config(&hashi.config, hashi.onchain_state())?
-            .with_signer(user_key.into());
+            .with_signer(
+                user_key.into(),
+                hashi::sui_tx_executor::draft_check::Caller::Cli,
+            );
         let request_id = executor
             .execute_create_deposit_request(
                 txid_to_address(&txid),
@@ -708,7 +711,10 @@ mod tests {
         let amount_sats = txout.value.to_sat();
 
         let mut executor = SuiTxExecutor::from_config(&hashi.config, hashi.onchain_state())?
-            .with_signer(user_key.into());
+            .with_signer(
+                user_key.into(),
+                hashi::sui_tx_executor::draft_check::Caller::Cli,
+            );
         let request_id = executor
             .execute_create_deposit_request(
                 txid_to_address(&txid),
@@ -769,7 +775,10 @@ mod tests {
         info!("Creating deposit request on Sui...");
         let vout = lookup_vout(&networks, txid, deposit_address, amount_sats)?;
         let mut executor = SuiTxExecutor::from_config(&hashi.config, hashi.onchain_state())?
-            .with_signer(user_key.clone().into());
+            .with_signer(
+                user_key.clone().into(),
+                hashi::sui_tx_executor::draft_check::Caller::Cli,
+            );
         let request_id = executor
             .execute_create_deposit_request(
                 txid_to_address(&txid),
@@ -901,8 +910,10 @@ mod tests {
             subscribe_withdrawal_confirmations(&mut networks.sui_network.client).await?;
 
         let mut withdrawal_executor =
-            SuiTxExecutor::from_config(&hashi.config, hashi.onchain_state())?
-                .with_signer(user_key.clone().into());
+            SuiTxExecutor::from_config(&hashi.config, hashi.onchain_state())?.with_signer(
+                user_key.clone().into(),
+                hashi::sui_tx_executor::draft_check::Caller::Cli,
+            );
         let withdrawal_request_id = withdrawal_executor
             .execute_create_withdrawal_request(withdrawal_amount_sats, destination_bytes)
             .await?;
@@ -1034,7 +1045,10 @@ mod tests {
         let confirmations =
             subscribe_withdrawal_confirmations(&mut networks.sui_network.client).await?;
         let request_id = SuiTxExecutor::from_config(&hashi.config, hashi.onchain_state())?
-            .with_signer(user_key.into())
+            .with_signer(
+                user_key.into(),
+                hashi::sui_tx_executor::draft_check::Caller::Cli,
+            )
             .execute_create_withdrawal_request(30_000, destination)
             .await?;
         let miner = BackgroundMiner::start(&networks.bitcoin_node);
@@ -1131,7 +1145,10 @@ mod tests {
         let btc_destination = networks.bitcoin_node.get_new_address()?;
         let destination_bytes = extract_witness_program(&btc_destination)?;
         let mut executor = SuiTxExecutor::from_config(&hashi.config, hashi.onchain_state())?
-            .with_signer(user_key.clone().into());
+            .with_signer(
+                user_key.clone().into(),
+                hashi::sui_tx_executor::draft_check::Caller::Cli,
+            );
 
         let withdrawal_amount_sats = 30_000u64;
         let request_id = executor
@@ -1319,7 +1336,10 @@ mod tests {
         let confirmations =
             subscribe_withdrawal_confirmations(&mut networks.sui_network.client).await?;
         let mut executor = SuiTxExecutor::from_config(&hashi.config, hashi.onchain_state())?
-            .with_signer(signer.into());
+            .with_signer(
+                signer.into(),
+                hashi::sui_tx_executor::draft_check::Caller::Cli,
+            );
         let withdrawal_request_id = executor
             .execute_create_withdrawal_request(withdrawal_amount_sats, destination_bytes)
             .await?;
@@ -1695,7 +1715,10 @@ mod tests {
         let btc_destination1 = networks.bitcoin_node.get_new_address()?;
         let destination_bytes1 = extract_witness_program(&btc_destination1)?;
         let mut executor = SuiTxExecutor::from_config(&hashi.config, hashi.onchain_state())?
-            .with_signer(user_key.clone().into());
+            .with_signer(
+                user_key.clone().into(),
+                hashi::sui_tx_executor::draft_check::Caller::Cli,
+            );
         executor
             .execute_create_withdrawal_request(withdrawal_amount_sats, destination_bytes1)
             .await?;
@@ -1805,7 +1828,10 @@ mod tests {
                 let hashi = networks.hashi_network.nodes()[0].hashi();
                 let user_key = networks.sui_network.user_keys[0].clone();
                 SuiTxExecutor::from_config(&hashi.config, hashi.onchain_state())?
-                    .with_signer(user_key.into())
+                    .with_signer(
+                        user_key.into(),
+                        hashi::sui_tx_executor::draft_check::Caller::Cli,
+                    )
                     .execute_create_withdrawal_request(
                         30_000,
                         extract_witness_program(&destination)?,
@@ -2002,7 +2028,10 @@ mod tests {
             let hashi = networks.hashi_network.nodes()[0].hashi();
             let user_key = networks.sui_network.user_keys[0].clone();
             SuiTxExecutor::from_config(&hashi.config, hashi.onchain_state())?
-                .with_signer(user_key.into())
+                .with_signer(
+                    user_key.into(),
+                    hashi::sui_tx_executor::draft_check::Caller::Cli,
+                )
                 .execute_create_withdrawal_request(30_000, extract_witness_program(&destination)?)
                 .await?
         };
@@ -2077,8 +2106,10 @@ mod tests {
             subscribe_withdrawal_confirmations(&mut networks.sui_network.client).await?;
 
         let mut withdrawal_executor =
-            SuiTxExecutor::from_config(&hashi.config, hashi.onchain_state())?
-                .with_signer(user_key.clone().into());
+            SuiTxExecutor::from_config(&hashi.config, hashi.onchain_state())?.with_signer(
+                user_key.clone().into(),
+                hashi::sui_tx_executor::draft_check::Caller::Cli,
+            );
         let withdrawal_request_id = withdrawal_executor
             .execute_create_withdrawal_request(withdrawal_amount_sats, destination_bytes)
             .await?;
@@ -2970,7 +3001,10 @@ mod tests {
         let hashi = networks.hashi_network.nodes()[0].hashi().clone();
         let user_key = networks.sui_network.user_keys.first().unwrap().clone();
         let mut executor = SuiTxExecutor::from_config(&hashi.config, hashi.onchain_state())?
-            .with_signer(user_key.clone().into());
+            .with_signer(
+                user_key.clone().into(),
+                hashi::sui_tx_executor::draft_check::Caller::Cli,
+            );
 
         // Submit two withdrawal requests back-to-back without waiting for either
         // to be committed. The leader should approve both and then batch them
@@ -3078,7 +3112,10 @@ mod tests {
         let hashi = networks.hashi_network.nodes()[0].hashi().clone();
         let user_key = networks.sui_network.user_keys.first().unwrap().clone();
         let mut executor = SuiTxExecutor::from_config(&hashi.config, hashi.onchain_state())?
-            .with_signer(user_key.clone().into());
+            .with_signer(
+                user_key.clone().into(),
+                hashi::sui_tx_executor::draft_check::Caller::Cli,
+            );
 
         let btc_destination1 = networks.bitcoin_node.get_new_address()?;
         let destination_bytes1 = extract_witness_program(&btc_destination1)?;
@@ -4120,7 +4157,10 @@ mod tests {
         let hashi = networks.hashi_network.nodes()[0].hashi().clone();
         let user_key = networks.sui_network.user_keys.first().unwrap().clone();
         let mut executor = SuiTxExecutor::from_config(&hashi.config, hashi.onchain_state())?
-            .with_signer(user_key.clone().into());
+            .with_signer(
+                user_key.clone().into(),
+                hashi::sui_tx_executor::draft_check::Caller::Cli,
+            );
 
         // --- Withdrawal 1 ---
         let btc_destination1 = networks.bitcoin_node.get_new_address()?;
@@ -4220,7 +4260,10 @@ mod tests {
         let hashi = networks.hashi_network.nodes()[0].hashi().clone();
         let user_key = networks.sui_network.user_keys.first().unwrap().clone();
         let mut executor = SuiTxExecutor::from_config(&hashi.config, hashi.onchain_state())?
-            .with_signer(user_key.clone().into());
+            .with_signer(
+                user_key.clone().into(),
+                hashi::sui_tx_executor::draft_check::Caller::Cli,
+            );
 
         // --- Withdrawal A ---
         let btc_destination_a = networks.bitcoin_node.get_new_address()?;
@@ -4382,7 +4425,10 @@ mod tests {
 
         // Look up vout for each tx and register deposits on Sui in batches.
         let mut executor = SuiTxExecutor::from_config(&hashi.config, hashi.onchain_state())?
-            .with_signer(user_key.clone().into());
+            .with_signer(
+                user_key.clone().into(),
+                hashi::sui_tx_executor::draft_check::Caller::Cli,
+            );
 
         let deposits_data: Vec<(Address, u32, u64)> = btc_txids
             .iter()
@@ -4696,7 +4742,10 @@ mod tests {
         networks.bitcoin_node.generate_blocks(10)?;
 
         let mut executor = SuiTxExecutor::from_config(&hashi.config, hashi.onchain_state())?
-            .with_signer(user_key.clone().into());
+            .with_signer(
+                user_key.clone().into(),
+                hashi::sui_tx_executor::draft_check::Caller::Cli,
+            );
 
         let deposits_data: Vec<(Address, u32, u64)> = btc_txids
             .iter()

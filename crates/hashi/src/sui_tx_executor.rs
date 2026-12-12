@@ -9,9 +9,10 @@
 //!
 //! ```ignore
 //! use hashi::sui_tx_executor::SuiTxExecutor;
+//! use hashi::sui_tx_executor::draft_check::Caller;
 //!
 //! // Minimal usage with client, signer, and hashi_ids
-//! let mut executor = SuiTxExecutor::new(client, signer, hashi_ids);
+//! let mut executor = SuiTxExecutor::new(client, signer, hashi_ids, Caller::Cli);
 //!
 //! // Or from config and onchain_state (convenience constructor)
 //! let mut executor = SuiTxExecutor::from_config(&config, &onchain_state)?;
@@ -582,6 +583,14 @@ pub async fn finalize(
     }
 }
 
+pub fn is_coin_payment_refusal(error: &anyhow::Error) -> bool {
+    let error = match error.downcast_ref() {
+        Some(TxFailure::NotSubmitted(inner)) => inner,
+        _ => error,
+    };
+    matches!(error.downcast_ref(), Some(Refusal::CoinPayment(_)))
+}
+
 async fn checked_transaction(
     client: &mut Client,
     draft: &draft_check::Draft,
@@ -591,6 +600,17 @@ async fn checked_transaction(
 ) -> anyhow::Result<Transaction> {
     let transaction = draft_check::simulate(client, draft).await?;
     if let Err(refusal) = draft_check::check(draft, chain, checkpoint_epoch, &transaction) {
+        if let Refusal::CoinPayment(coins) = refusal {
+            if let Some(metrics) = metrics {
+                metrics.sui_tx_coin_payment_refusals_total.inc();
+            }
+            tracing::warn!(
+                coins,
+                sender = %draft.sender(),
+                "refusing a node call that the simulation paid with coins"
+            );
+            return Err(refusal.into());
+        }
         if let Some(metrics) = metrics {
             metrics.sui_tx_refused_total.inc();
         }
@@ -667,11 +687,17 @@ pub struct SuiTxExecutor {
     chain_id: Option<Digest>,
     hashi_initial_shared_version: Option<u64>,
     random_initial_shared_version: Option<u64>,
+    caller: draft_check::Caller,
 }
 
 impl SuiTxExecutor {
     /// Create a new executor with minimal dependencies.
-    pub fn new(client: Client, signer: SimpleKeypair, hashi_ids: HashiIds) -> Self {
+    pub fn new(
+        client: Client,
+        signer: SimpleKeypair,
+        hashi_ids: HashiIds,
+        caller: draft_check::Caller,
+    ) -> Self {
         Self {
             client,
             signer,
@@ -681,6 +707,7 @@ impl SuiTxExecutor {
             chain_id: None,
             hashi_initial_shared_version: None,
             random_initial_shared_version: None,
+            caller,
         }
     }
 
@@ -692,8 +719,13 @@ impl SuiTxExecutor {
     /// version.
     pub fn from_config(config: &Config, onchain_state: &OnchainState) -> anyhow::Result<Self> {
         let signer = config.operator_private_key()?;
-        let mut executor = Self::new(onchain_state.client(), signer, config.hashi_ids())
-            .with_chain_id(config.sui_chain_digest()?);
+        let mut executor = Self::new(
+            onchain_state.client(),
+            signer,
+            config.hashi_ids(),
+            draft_check::Caller::Node,
+        )
+        .with_chain_id(config.sui_chain_digest()?);
         executor.onchain_state = Some(onchain_state.clone());
         Ok(executor)
     }
@@ -706,9 +738,10 @@ impl SuiTxExecutor {
         Self::from_config(&hashi.config, hashi.onchain_state())
     }
 
-    /// Override the signer.
-    pub fn with_signer(mut self, signer: SimpleKeypair) -> Self {
+    /// Override the signer and the caller it signs as.
+    pub fn with_signer(mut self, signer: SimpleKeypair, caller: draft_check::Caller) -> Self {
         self.signer = signer;
+        self.caller = caller;
         self
     }
 
@@ -807,8 +840,8 @@ impl SuiTxExecutor {
         builder: TransactionBuilder,
     ) -> anyhow::Result<ExecuteTransactionResponse> {
         self.ensure_supported_version()?;
-        let draft =
-            draft_check::Draft::new(builder, self.sender()).map_err(TxFailure::NotSubmitted)?;
+        let draft = draft_check::Draft::new(builder, self.sender(), self.caller)
+            .map_err(TxFailure::NotSubmitted)?;
         let chain_id = self.chain_id().await.map_err(TxFailure::NotSubmitted)?;
         let checkpoint_epoch = self.checkpoint_epoch();
         let metrics = self.metrics();
@@ -820,8 +853,17 @@ impl SuiTxExecutor {
             metrics.as_deref(),
         )
         .await
+        .inspect_err(|e| self.request_sweep_on_coin_payment(e))
         .map_err(TxFailure::NotSubmitted)?;
         self.sign_and_submit(transaction).await
+    }
+
+    fn request_sweep_on_coin_payment(&self, error: &anyhow::Error) {
+        if let Some(onchain_state) = &self.onchain_state
+            && is_coin_payment_refusal(error)
+        {
+            onchain_state.request_sweep();
+        }
     }
 
     #[tracing::instrument(
@@ -1641,10 +1683,12 @@ impl SuiTxExecutor {
             next_epoch_encryption_public_key,
             next_epoch_signing_key,
             allow_first_registration,
+            self.caller,
             checkpoint_epoch,
             metrics.as_deref(),
         )
         .await
+        .inspect_err(|e| self.request_sweep_on_coin_payment(e))
         .map_err(TxFailure::NotSubmitted)?;
 
         let Some(transaction) = transaction else {
@@ -2903,6 +2947,7 @@ pub async fn build_register_or_update_validator_tx(
         next_epoch_encryption_public_key,
         next_epoch_signing_key,
         true,
+        draft_check::Caller::Cli,
         Some(checkpoint_epoch),
         None,
     )
@@ -2920,6 +2965,7 @@ pub(crate) async fn build_validator_tx(
     next_epoch_encryption_public_key: Option<&EncryptionPublicKey>,
     next_epoch_signing_key: Option<&Bls12381PrivateKey>,
     allow_first_registration: bool,
+    caller: draft_check::Caller,
     checkpoint_epoch: Option<u64>,
     metrics: Option<&Metrics>,
 ) -> anyhow::Result<Option<Transaction>> {
@@ -2933,6 +2979,7 @@ pub(crate) async fn build_validator_tx(
         next_epoch_encryption_public_key,
         next_epoch_signing_key,
         allow_first_registration,
+        caller,
     )
     .await?
     else {
@@ -2960,6 +3007,7 @@ pub async fn validator_tx_draft(
     next_epoch_encryption_public_key: Option<&EncryptionPublicKey>,
     next_epoch_signing_key: Option<&Bls12381PrivateKey>,
     allow_first_registration: bool,
+    caller: draft_check::Caller,
 ) -> anyhow::Result<Option<draft_check::Draft>> {
     let validator_address = config.validator_address()?;
 
@@ -2996,6 +3044,16 @@ pub async fn validator_tx_draft(
         anyhow::bail!(
             "validator {validator_address} has no readable on-chain registration, and a node \
              only registers itself before genesis. Run `hashi register` if it is meant to join."
+        );
+    }
+    if registering
+        && caller == draft_check::Caller::Node
+        && let Some(signer) = sender.filter(|signer| *signer != validator_address)
+    {
+        anyhow::bail!(
+            "validator {validator_address} has no readable on-chain registration, and only its \
+             own account can register it, but this node signs as {signer}. Run `hashi register` \
+             with the validator's key."
         );
     }
     if registering {
@@ -3186,7 +3244,17 @@ pub async fn validator_tx_draft(
         sender.unwrap_or(validator_address)
     };
 
-    Ok(Some(draft_check::Draft::new(builder, effective_sender)?))
+    Ok(Some(draft_check::Draft::new(
+        builder,
+        effective_sender,
+        caller,
+    )?))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SweepOccasion {
+    Startup,
+    Routine,
 }
 
 /// Sweeps SUI coins into the account's Address Balance.
@@ -3195,6 +3263,7 @@ pub async fn sweep_to_address_balance(
     config: &Config,
     onchain_state: &OnchainState,
     metrics: Option<&Metrics>,
+    occasion: SweepOccasion,
 ) -> anyhow::Result<usize> {
     let signer = config.operator_private_key()?;
     let sender = signer.verifying_key().derive_address();
@@ -3215,31 +3284,47 @@ pub async fn sweep_to_address_balance(
         .take()
         .unwrap_or_default();
 
-    if balance.coin_balance() == 0 {
+    if balance.coin_balance() == 0
+        || (occasion == SweepOccasion::Startup && balance.address_balance() >= SWEEP_BOOTSTRAP_MIST)
+    {
         return Ok(0);
     }
 
-    // Bootstrap by ensuring sender has at least 1 SUI in its AB
-    if balance.address_balance() < SWEEP_BOOTSTRAP_MIST
-        && let Err(e) = execute_sweep(
+    let mut swept = 0;
+    let mut bootstrap_failed = false;
+    // Bootstrap its AB from coins that pay their own gas, then merge the rest.
+    if balance.address_balance() < SWEEP_BOOTSTRAP_MIST {
+        match bootstrap(
             client,
             &signer,
-            sweep_bootstrap(sender),
             chain_id,
             onchain_state.latest_checkpoint_epoch(),
             metrics,
         )
         .await
-    {
-        tracing::warn!("SUI sweep bootstrap failed; merging coins anyway: {e:#}");
+        {
+            Ok(Some(consumed)) => swept += consumed,
+            Ok(None) => {}
+            Err(e) if matches!(e.downcast_ref(), Some(TxFailure::Submit(_))) => return Err(e),
+            Err(e) => {
+                tracing::warn!("SUI sweep bootstrap failed; merging coins anyway: {e:#}");
+                bootstrap_failed = true;
+            }
+        }
     }
 
     let mut coins = sweepable_coins(client, sender).await?;
-    let coin_objects = coins.len();
+    let mut held = Vec::new();
+    if bootstrap_failed {
+        held = coins
+            .drain(..coins.len().saturating_sub(1).min(SWEEP_GAS_COINS))
+            .collect();
+    }
 
     while !coins.is_empty() {
         let to_merge = coins.split_off(coins.len().saturating_sub(SWEEP_MERGE_MAX_COINS));
-        execute_sweep(
+        swept += to_merge.len();
+        let (consumed, coin_paid) = execute_sweep(
             client,
             &signer,
             sweep_merge(sender, to_merge),
@@ -3248,18 +3333,95 @@ pub async fn sweep_to_address_balance(
             metrics,
         )
         .await?;
+        swept += consumed;
+        if coin_paid {
+            break;
+        }
+        if coins.is_empty() {
+            coins = std::mem::take(&mut held);
+        }
     }
 
-    Ok(coin_objects)
+    Ok(swept)
 }
 
 pub const SWEEP_BOOTSTRAP_MIST: u64 = 1_000_000_000;
-pub const SWEEP_MERGE_MAX_COINS: usize = 2000;
+pub const SWEEP_PROBE_MIST: u64 = 1;
+pub const SWEEP_GAP: Duration = Duration::from_secs(60);
+// About 78 bytes per merged coin, plus up to 256 gas coins, under Sui's 128 KiB transaction cap.
+pub const SWEEP_MERGE_MAX_COINS: usize = 1000;
+const SWEEP_GAS_COINS: usize = 256;
 
-pub fn sweep_bootstrap(sender: Address) -> TransactionBuilder {
+fn is_coin_reservation(reference: &sui_sdk_types::ObjectReference) -> bool {
+    reference.digest().inner()[12..] == [0xac; 20]
+}
+
+pub fn bootstrap_amount(coin_balance: u64, budget: u64) -> Option<u64> {
+    coin_balance
+        .checked_sub(budget.saturating_mul(2))
+        .filter(|amount| *amount > 0)
+        .map(|amount| amount.min(SWEEP_BOOTSTRAP_MIST))
+}
+
+async fn bootstrap(
+    client: &mut Client,
+    signer: &SimpleKeypair,
+    chain_id: Digest,
+    checkpoint_epoch: u64,
+    metrics: Option<&Metrics>,
+) -> anyhow::Result<Option<usize>> {
+    let sender = signer.verifying_key().derive_address();
+    let probe = draft_check::Draft::new(
+        sweep_bootstrap(sender, SWEEP_PROBE_MIST),
+        sender,
+        draft_check::Caller::Sweep,
+    )?;
+    let probe = draft_check::simulate(client, &probe).await?;
+    let payment = &probe.gas_payment.objects;
+    let gas_coins = payment
+        .iter()
+        .filter(|object| !is_coin_reservation(object))
+        .collect::<Vec<_>>();
+    if gas_coins.is_empty() {
+        return Ok(None);
+    }
+    let amount = if payment.first().is_some_and(is_coin_reservation) {
+        SWEEP_PROBE_MIST
+    } else {
+        let values = coin_values(client, sender).await?;
+        let value = gas_coins
+            .iter()
+            .filter_map(|coin| values.get(coin.object_id()))
+            .sum::<u64>();
+        let budget = probe.gas_payment.budget;
+        bootstrap_amount(value, budget).ok_or_else(|| {
+            anyhow::anyhow!(
+                "the {value} MIST in the coins paying its gas is no more than twice its {budget} \
+                 MIST budget"
+            )
+        })?
+    };
+    let (consumed, _) = execute_sweep(
+        client,
+        signer,
+        sweep_bootstrap(sender, amount),
+        chain_id,
+        checkpoint_epoch,
+        metrics,
+    )
+    .await?;
+    tracing::info!(
+        split = amount,
+        coin_objects = consumed,
+        "Bootstrapped the address balance from coins"
+    );
+    Ok(Some(consumed))
+}
+
+pub fn sweep_bootstrap(sender: Address, amount: u64) -> TransactionBuilder {
     let mut builder = TransactionBuilder::new();
     let sender_arg = builder.pure(&sender);
-    let amount = builder.pure(&SWEEP_BOOTSTRAP_MIST);
+    let amount = builder.pure(&amount);
     let gas = builder.gas();
     let coin = builder.split_coins(gas, vec![amount]);
     builder.move_call(
@@ -3272,6 +3434,29 @@ pub fn sweep_bootstrap(sender: Address) -> TransactionBuilder {
         vec![coin[0], sender_arg],
     );
     builder
+}
+
+async fn coin_values(
+    client: &mut Client,
+    owner: Address,
+) -> anyhow::Result<std::collections::HashMap<Address, u64>> {
+    let request = sui_rpc::proto::sui::rpc::v2::ListOwnedObjectsRequest::default()
+        .with_owner(owner)
+        .with_object_type(StructTag::coin(StructTag::sui().into()))
+        .with_page_size(500u32)
+        .with_read_mask(FieldMask::from_paths(["object_id", "balance"]));
+
+    let coins: Vec<Object> = client.list_owned_objects(request).try_collect().await?;
+    coins
+        .iter()
+        .map(|coin| {
+            let id = coin.object_id().parse::<Address>()?;
+            let balance = coin
+                .balance_opt()
+                .ok_or_else(|| anyhow::anyhow!("coin {id} was listed without its balance"))?;
+            Ok((id, balance))
+        })
+        .collect()
 }
 
 pub async fn sweepable_coins(
@@ -3291,11 +3476,17 @@ pub async fn sweepable_coins(
             "owner",
         ]));
 
-    Ok(client
+    let mut coins: Vec<Object> = client
         .list_owned_objects(list_request)
-        .try_filter_map(|o| async move { Ok(sweep_input(&o)) })
         .try_collect()
-        .await?)
+        .await?;
+    coins.sort_by_key(|coin| {
+        (
+            coin.owner().kind() != OwnerKind::Address,
+            std::cmp::Reverse(coin.balance()),
+        )
+    });
+    Ok(coins.iter().filter_map(sweep_input).collect())
 }
 
 pub fn sweep_merge(sender: Address, coins: Vec<ObjectInput>) -> TransactionBuilder {
@@ -3347,10 +3538,20 @@ async fn execute_sweep(
     chain_id: Digest,
     checkpoint_epoch: u64,
     metrics: Option<&Metrics>,
-) -> anyhow::Result<()> {
-    let draft = draft_check::Draft::new(builder, signer.verifying_key().derive_address())?;
+) -> anyhow::Result<(usize, bool)> {
+    let draft = draft_check::Draft::new(
+        builder,
+        signer.verifying_key().derive_address(),
+        draft_check::Caller::Sweep,
+    )?;
     let transaction =
         checked_transaction(client, &draft, chain_id, Some(checkpoint_epoch), metrics).await?;
+    let consumed = transaction.gas_payment.objects.len().saturating_sub(1);
+    let coin_paid = transaction
+        .gas_payment
+        .objects
+        .iter()
+        .any(|object| !is_coin_reservation(object));
     let signature = signer.sign_transaction(&transaction)?;
     let response = client
         .execute_transaction_and_wait_for_checkpoint(
@@ -3359,11 +3560,12 @@ async fn execute_sweep(
                 .with_read_mask(FieldMask::from_str("effects.status,effects.gas_used")),
             Duration::from_secs(DEFAULT_TIMEOUT_SECS),
         )
-        .await?
+        .await
+        .map_err(|e| TxFailure::Submit(Box::new(e)))?
         .into_inner();
     let status = response.transaction().effects().status();
     anyhow::ensure!(status.success(), "txn failed {status:?}");
-    Ok(())
+    Ok((consumed, coin_paid))
 }
 
 #[cfg(test)]
@@ -3400,6 +3602,38 @@ mod tests {
             sui_sdk_types::TransactionKind::ProgrammableTransaction(pt) => pt.commands,
             _ => panic!("expected programmable transaction"),
         }
+    }
+
+    #[test]
+    fn a_bootstrap_moves_up_to_one_sui_and_keeps_its_gas() {
+        let budget = 3_000_000;
+        assert_eq!(
+            bootstrap_amount(5 * SWEEP_BOOTSTRAP_MIST, budget),
+            Some(SWEEP_BOOTSTRAP_MIST)
+        );
+        assert_eq!(
+            bootstrap_amount(SWEEP_BOOTSTRAP_MIST, budget),
+            Some(SWEEP_BOOTSTRAP_MIST - 2 * budget)
+        );
+        assert_eq!(bootstrap_amount(2 * budget, budget), None);
+        assert_eq!(bootstrap_amount(0, budget), None);
+    }
+
+    #[test]
+    fn a_coin_payment_refusal_is_seen_inside_not_submitted() {
+        let not_submitted =
+            |error: anyhow::Error| anyhow::Error::from(TxFailure::NotSubmitted(error));
+
+        assert!(is_coin_payment_refusal(&Refusal::CoinPayment(1).into()));
+        assert!(is_coin_payment_refusal(&not_submitted(
+            Refusal::CoinPayment(1).into()
+        )));
+        assert!(!is_coin_payment_refusal(&not_submitted(
+            Refusal::KindChanged.into()
+        )));
+        assert!(!is_coin_payment_refusal(&not_submitted(anyhow::anyhow!(
+            "simulation failed"
+        ))));
     }
 
     #[test]
@@ -4027,7 +4261,7 @@ mod tests {
             package_id: Address::ZERO,
             hashi_object_id: Address::ZERO,
         };
-        let response = SuiTxExecutor::new(client, signer, hashi_ids)
+        let response = SuiTxExecutor::new(client, signer, hashi_ids, draft_check::Caller::Cli)
             .with_chain_id(sui_sdk_types::Digest::ZERO)
             .execute(TransactionBuilder::new())
             .await
@@ -4136,30 +4370,59 @@ mod tests {
             2,
             Digest::ZERO,
         )]);
-        let honest = honest.try_build().unwrap();
+        let mut honest = honest.try_build().unwrap();
+        honest.gas_payment.objects = vec![];
+        honest.expiration = sui_sdk_types::TransactionExpiration::ValidDuring {
+            min_epoch: Some(4),
+            max_epoch: Some(5),
+            min_timestamp: None,
+            max_timestamp: None,
+            chain: Digest::ZERO,
+            nonce: 9,
+        };
 
+        #[derive(Clone, Copy, PartialEq)]
+        enum Expect {
+            Signs,
+            Refused,
+            CoinRefused,
+        }
         type Rewrite = fn(&mut Transaction);
-        let rewrites: [(Rewrite, bool); 5] = [
-            (|_| {}, true),
-            (|tx| ptb(tx).inputs.push(Input::Pure(vec![1])), false),
+        let rewrites: [(Rewrite, Expect); 6] = [
+            (|_| {}, Expect::Signs),
+            (
+                |tx| ptb(tx).inputs.push(Input::Pure(vec![1])),
+                Expect::Refused,
+            ),
             (
                 |tx| {
                     let ptb = ptb(tx);
                     ptb.commands.push(ptb.commands[0].clone());
                 },
-                false,
+                Expect::Refused,
             ),
             (
                 |tx| tx.gas_payment.price = draft_check::MAX_GAS_PRICE + 1,
-                false,
+                Expect::Refused,
             ),
             (
                 |tx| tx.gas_payment.budget = draft_check::budget_cap(tx.gas_payment.price) + 1,
-                false,
+                Expect::Refused,
+            ),
+            (
+                |tx| {
+                    tx.gas_payment.objects = vec![sui_sdk_types::ObjectReference::new(
+                        Address::from_static("0xc0"),
+                        2,
+                        Digest::ZERO,
+                    )]
+                },
+                Expect::CoinRefused,
             ),
         ];
         let metrics = Metrics::new(&prometheus::Registry::new());
-        for (rewrite, signs) in rewrites {
+        for (rewrite, expect) in rewrites {
+            let signs = expect == Expect::Signs;
             let mut simulated = honest.clone();
             rewrite(&mut simulated);
             let fullnode = Fullnode {
@@ -4185,11 +4448,12 @@ mod tests {
                 hashi_object_id: Address::ZERO,
             };
 
-            let err = SuiTxExecutor::new(client, signer.clone(), hashi_ids)
-                .with_chain_id(Digest::ZERO)
-                .execute(abort_reconfig())
-                .await
-                .unwrap_err();
+            let err =
+                SuiTxExecutor::new(client, signer.clone(), hashi_ids, draft_check::Caller::Node)
+                    .with_chain_id(Digest::ZERO)
+                    .execute(abort_reconfig())
+                    .await
+                    .unwrap_err();
             let refused = matches!(
                 err.downcast_ref::<TxFailure>(),
                 Some(TxFailure::NotSubmitted(inner)) if inner.downcast_ref::<Refusal>().is_some()
@@ -4198,16 +4462,24 @@ mod tests {
             assert_eq!(fullnode.executed.load(Ordering::SeqCst), signs, "{err:#}");
 
             let refusals_before = metrics.sui_tx_refused_total.get();
-            let draft =
-                draft_check::Draft::new(abort_reconfig(), signer.verifying_key().derive_address())
-                    .unwrap();
+            let coin_refusals_before = metrics.sui_tx_coin_payment_refusals_total.get();
+            let draft = draft_check::Draft::new(
+                abort_reconfig(),
+                signer.verifying_key().derive_address(),
+                draft_check::Caller::Node,
+            )
+            .unwrap();
             let mut client = Client::new(format!("http://{addr}").as_str()).unwrap();
             let checked =
                 checked_transaction(&mut client, &draft, Digest::ZERO, None, Some(&metrics)).await;
             assert_eq!(checked.is_ok(), signs);
             assert_eq!(
                 metrics.sui_tx_refused_total.get() - refusals_before,
-                u64::from(!signs)
+                u64::from(expect == Expect::Refused)
+            );
+            assert_eq!(
+                metrics.sui_tx_coin_payment_refusals_total.get() - coin_refusals_before,
+                u64::from(expect == Expect::CoinRefused)
             );
         }
     }

@@ -188,6 +188,7 @@ struct Inner {
     /// limiter immediately — a re-bootstrap can swallow the fully-signed
     /// transitions that advance it.
     guardian_reconcile_notify: Arc<tokio::sync::Notify>,
+    sweep_notify: Arc<tokio::sync::Notify>,
     /// `None` on a reader.
     tob_fetch: Option<tob_fetch::TobFetch>,
 }
@@ -367,6 +368,7 @@ impl OnchainState {
             deposit_tracker,
             local_limiter: OnceLock::new(),
             guardian_reconcile_notify: Arc::new(tokio::sync::Notify::new()),
+            sweep_notify: Arc::new(tokio::sync::Notify::new()),
             tob_fetch,
         }
         .pipe(Arc::new)
@@ -654,6 +656,14 @@ impl OnchainState {
     /// Handle the reconcile loop awaits on.
     pub(crate) fn limiter_reconcile_notify(&self) -> Arc<tokio::sync::Notify> {
         self.0.guardian_reconcile_notify.clone()
+    }
+
+    pub(crate) fn request_sweep(&self) {
+        self.0.sweep_notify.notify_one();
+    }
+
+    pub(crate) fn sweep_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.0.sweep_notify.clone()
     }
 
     pub fn latest_checkpoint_timestamp_ms(&self) -> u64 {

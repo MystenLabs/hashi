@@ -768,7 +768,12 @@ async fn register_onchain(
 ) -> Result<()> {
     let signer = config.operator_private_key()?;
     let hashi_ids = config.hashi_ids();
-    let mut executor = hashi::sui_tx_executor::SuiTxExecutor::new(client, signer, hashi_ids);
+    let mut executor = hashi::sui_tx_executor::SuiTxExecutor::new(
+        client,
+        signer,
+        hashi_ids,
+        hashi::sui_tx_executor::draft_check::Caller::Cli,
+    );
     if let Some(onchain_state) = onchain_state {
         executor = executor.with_onchain_state(onchain_state);
     }
@@ -791,7 +796,12 @@ pub async fn update_tls_public_key(
     let validator_address = config.validator_address()?;
     let tls_key = config.tls_public_key()?;
 
-    let mut executor = hashi::sui_tx_executor::SuiTxExecutor::new(client, private_key, hashi_ids);
+    let mut executor = hashi::sui_tx_executor::SuiTxExecutor::new(
+        client,
+        private_key,
+        hashi_ids,
+        hashi::sui_tx_executor::draft_check::Caller::Cli,
+    );
 
     let mut builder = TransactionBuilder::new();
 
