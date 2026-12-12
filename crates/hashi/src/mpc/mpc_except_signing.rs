@@ -135,6 +135,8 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use sui_sdk_types::Address;
 
@@ -192,15 +194,82 @@ pub struct TaggedAvidOutput {
     pub cert_digest: Option<MessagesHash>,
 }
 
+enum AvidPullEnd {
+    Resolved,
+    DecodeFailed,
+    Complaint {
+        complaint: Box<ProtocolComplaint>,
+        verified_common: Box<batch_avss_avid::VerifiedAvssCommonMessage>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalSkipReason {
+    ZeroWeightDealer,
+    NotANonceCert,
+    NoUsableRoundState,
+    CertKindMismatch,
+    RetrievalFailed,
+    DecodeFailed,
+    ComplaintNotRecovered,
+    ComplaintWithheld,
+    NoOutput,
+    Unmaterialised,
+}
+
+impl LocalSkipReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ZeroWeightDealer => "zero_weight_dealer",
+            Self::NotANonceCert => "not_a_nonce_cert",
+            Self::NoUsableRoundState => "no_usable_round_state",
+            Self::CertKindMismatch => "cert_kind_mismatch",
+            Self::RetrievalFailed => "retrieval_failed",
+            Self::DecodeFailed => "decode_failed",
+            Self::ComplaintNotRecovered => "complaint_not_recovered",
+            Self::ComplaintWithheld => "complaint_withheld",
+            Self::NoOutput => "no_output",
+            Self::Unmaterialised => "unmaterialised",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalSkip {
+    pub dealer: Address,
+    pub reason: LocalSkipReason,
+}
+
+impl std::fmt::Display for LocalSkip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.dealer, self.reason.label())
+    }
+}
+
+const LOCAL_SKIPS_LISTED: usize = 8;
+
+pub(crate) fn describe_local_skips(skips: &[LocalSkip]) -> String {
+    let listed = skips
+        .iter()
+        .take(LOCAL_SKIPS_LISTED)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    match skips.len().saturating_sub(LOCAL_SKIPS_LISTED) {
+        0 => listed,
+        more => format!("{listed}, and {more} more"),
+    }
+}
+
 #[derive(Debug)]
 pub struct NoncePartyAdmission {
     pub certified: HashSet<Address>,
-    pub local_skips: u32,
+    pub local_skips: Vec<LocalSkip>,
 }
 
 pub struct NoncePartyOutcome {
     pub outputs: Vec<batch_avss_avid::ReceiverOutput>,
-    pub local_skips: u32,
+    pub local_skips: Vec<LocalSkip>,
 }
 
 struct TargetIdentity {
@@ -1378,22 +1447,30 @@ impl MpcManager {
         dealers: Vec<Address>,
         outputs: Vec<batch_avss_avid::ReceiverOutput>,
     ) -> MpcResult<NoncePartyOutcome> {
-        let expected = admission
+        let mut unmaterialised: Vec<Address> = admission
             .certified
             .iter()
             .filter(|dealer| {
-                !Self::dealer_deals_nothing(&mgr.committee, &mgr.mpc_config.nodes, dealer)
+                !dealers.contains(dealer)
+                    && !Self::dealer_deals_nothing(&mgr.committee, &mgr.mpc_config.nodes, dealer)
             })
-            .count();
-        let unmaterialised = expected.saturating_sub(dealers.len()) as u32;
-        let local_skips = admission.local_skips.saturating_add(unmaterialised);
+            .copied()
+            .collect();
+        unmaterialised.sort();
+        let mut local_skips = admission.local_skips;
+        local_skips.extend(unmaterialised.iter().map(|&dealer| LocalSkip {
+            dealer,
+            reason: LocalSkipReason::Unmaterialised,
+        }));
         tracing::info!(
             "nonce party phase: epoch={}, batch_index={batch_index}, \
              cutoff_ms={cutoff_ms:?}, {pre_filter} outputs before filter, {} after, \
-             local_skips={local_skips} ({unmaterialised} certified without an output). \
+             local_skips={} ({} certified without an output). \
              dealers={dealers:?}",
             mgr.mpc_config.epoch,
             dealers.len(),
+            local_skips.len(),
+            unmaterialised.len(),
         );
         Ok(NoncePartyOutcome {
             outputs,
@@ -3785,7 +3862,7 @@ impl MpcManager {
         nonce_cert: &DealerCertificate,
         p2p_channel: &impl P2PChannel,
         metrics: &Metrics,
-    ) -> MpcResult<(CertKind, MessagesHash)> {
+    ) -> MpcResult<(CertKind, MessagesHash, Option<LocalSkipReason>)> {
         let (request, signers, shape, dealer_party) = {
             let mgr = mpc_manager.read().unwrap();
             let request = RetrieveMessagesRequest {
@@ -3877,7 +3954,7 @@ impl MpcManager {
                         .is_some_and(|c| MessagesHash::from(c.hash().digest) == digest)
                 });
                 return if common_pins {
-                    Ok((CertKind::AvssVote, digest, None))
+                    Ok((CertKind::AvssVote, digest, AvidPullEnd::Resolved))
                 } else {
                     Err(MpcError::NotFound(
                         "no pulled artifact pins to the certified digest".into(),
@@ -3887,7 +3964,7 @@ impl MpcManager {
             let expected_common_hash = avid_vote.common_message_hash;
             let expected = MessagesHash::from(expected_common_hash.digest);
             match mgr.ensure_avid_nonce_output(dealer, batch_index, &expected) {
-                Ok(()) => return Ok((CertKind::AvidVote, expected, None)),
+                Ok(()) => return Ok((CertKind::AvidVote, expected, AvidPullEnd::Resolved)),
                 Err(MpcError::NotReady(_)) => {}
                 Err(e @ MpcError::InvalidMessage { .. }) => tracing::warn!(
                     "AVID material held for {:?} batch {batch_index} pins a different common \
@@ -3958,7 +4035,10 @@ impl MpcManager {
                     return Ok((
                         CertKind::AvidVote,
                         expected,
-                        Some((ProtocolComplaint::AvidReveal(complaint), verified_common)),
+                        AvidPullEnd::Complaint {
+                            complaint: Box::new(ProtocolComplaint::AvidReveal(complaint)),
+                            verified_common: Box::new(verified_common),
+                        },
                     ));
                 }
                 Ok((
@@ -3968,45 +4048,46 @@ impl MpcManager {
                     return Ok((
                         CertKind::AvidVote,
                         expected,
-                        Some((
-                            ProtocolComplaint::AvidBlame {
+                        AvidPullEnd::Complaint {
+                            complaint: Box::new(ProtocolComplaint::AvidBlame {
                                 complaint,
                                 vote_cert: typed_vote_cert,
-                            },
-                            verified_common,
-                        )),
+                            }),
+                            verified_common: Box::new(verified_common),
+                        },
                     ));
                 }
                 Err(e) => {
                     tracing::warn!("AVID decode for dealer {:?} failed: {}", dealer, e);
+                    return Ok((CertKind::AvidVote, expected, AvidPullEnd::DecodeFailed));
                 }
             }
-            Ok((CertKind::AvidVote, expected, None))
+            Ok((CertKind::AvidVote, expected, AvidPullEnd::Resolved))
         })
         .await?;
-        let (kind, expected, complaint) = outcome;
-        if let Some((complaint, verified_common)) = complaint
-            && let Err(e) = Self::recover_avid_nonce_shares_via_complaint(
+        let (kind, expected, end) = outcome;
+        let shortfall = match end {
+            AvidPullEnd::Resolved => None,
+            AvidPullEnd::DecodeFailed => Some(LocalSkipReason::DecodeFailed),
+            AvidPullEnd::Complaint {
+                complaint,
+                verified_common,
+            } => Self::recover_avid_nonce_shares_via_complaint(
                 mpc_manager,
                 dealer,
                 cert_epoch,
                 batch_index,
-                verified_common,
-                complaint,
+                *verified_common,
+                *complaint,
                 expected,
                 complaint_signers,
                 p2p_channel,
                 metrics,
             )
             .await
-        {
-            tracing::warn!(
-                "AVID complaint recovery for dealer {:?} failed: {}",
-                dealer,
-                e
-            );
-        }
-        Ok((kind, expected))
+            .err(),
+        };
+        Ok((kind, expected, shortfall))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4021,7 +4102,7 @@ impl MpcManager {
         signers: Vec<Address>,
         p2p_channel: &impl P2PChannel,
         metrics: &Metrics,
-    ) -> MpcResult<()> {
+    ) -> Result<(), LocalSkipReason> {
         let request = ComplainRequest {
             dealer,
             share_index: None,
@@ -4037,14 +4118,29 @@ impl MpcManager {
                     .unwrap()
                     .create_avid_nonce_receiver(dealer, batch_index)
             })
-            .await?
+            .await
+            .map(Arc::new)
+            .map_err(|e| {
+                tracing::warn!(
+                    "AVID complaint recovery for dealer {:?} failed: {}",
+                    dealer,
+                    e
+                );
+                LocalSkipReason::ComplaintNotRecovered
+            })?
         };
-        let receiver = Arc::new(receiver);
         let verified_common = Arc::new(verified_common);
         let mut verified: Vec<batch_avss_avid::VerifiedComplaintResponse> = Vec::new();
+        let asked = signers.len();
+        let mut withheld = 0usize;
         let calls = signers.into_iter().map(|signer| (signer, None)).collect();
         let mut futures = fan_out_complaints(calls, p2p_channel, &request);
-        while let Some((signer, result)) = futures.next().await {
+        while let Some(ComplaintReply {
+            signer,
+            result,
+            withheld_on_some_try,
+        }) = futures.next().await
+        {
             let response = match result {
                 Ok(response) => response,
                 Err(e) => {
@@ -4055,6 +4151,7 @@ impl MpcManager {
                         MPC_LABEL_NONCE_GENERATION,
                         &e,
                     );
+                    withheld += usize::from(withheld_on_some_try);
                     tracing::info!("AVID complaint to {:?} failed: {}", signer, e);
                     continue;
                 }
@@ -4127,9 +4224,17 @@ impl MpcManager {
                 return Ok(());
             }
         }
-        Err(MpcError::ProtocolFailed(
-            "AVID complaint recovery did not reach the response quorum".into(),
-        ))
+        tracing::warn!(
+            "AVID complaint recovery for dealer {:?} batch {batch_index} did not reach the \
+             response quorum: {} valid response(s) from {asked} signer(s), {withheld} withheld",
+            dealer,
+            verified.len()
+        );
+        Err(if withheld > 0 {
+            LocalSkipReason::ComplaintWithheld
+        } else {
+            LocalSkipReason::ComplaintNotRecovered
+        })
     }
 
     async fn run_as_avid_nonce_party(
@@ -4141,11 +4246,12 @@ impl MpcManager {
         metrics: &Metrics,
     ) -> MpcResult<NoncePartyAdmission> {
         let mut certified_dealers = HashSet::new();
-        let mut local_skips = 0u32;
+        let mut local_skips = Vec::new();
         for entry in &admitted.dealers {
             Self::bail_if_avid_phase_superseded(&supersede)?;
             let dealer = entry.dealer;
             let kind = entry.kind;
+            let mut skip = |reason| local_skips.push(LocalSkip { dealer, reason });
             let deals_nothing = {
                 let mgr = mpc_manager.read().unwrap();
                 Self::dealer_deals_nothing(&mgr.committee, &mgr.mpc_config.nodes, &dealer)
@@ -4156,7 +4262,7 @@ impl MpcManager {
                      decided set did not come from its sizing walk",
                     dealer
                 );
-                local_skips += 1;
+                skip(LocalSkipReason::ZeroWeightDealer);
                 continue;
             }
             let CertificateV1::NonceGeneration {
@@ -4164,7 +4270,7 @@ impl MpcManager {
             } = &entry.cert
             else {
                 tracing::warn!("Decided AVID dealer {:?} carries a non-nonce cert", dealer);
-                local_skips += 1;
+                skip(LocalSkipReason::NotANonceCert);
                 continue;
             };
             let digest = nonce_cert.message().messages_hash;
@@ -4175,8 +4281,8 @@ impl MpcManager {
                     .filter(|cached| cached.cert_digest == Some(digest))
                     .map(|cached| cached.common_hash)
             };
-            let expected_common = match validated_common {
-                Some(expected_common) => expected_common,
+            let (expected_common, pull_shortfall) = match validated_common {
+                Some(expected_common) => (expected_common, None),
                 None => {
                     let material = Self::avid_local_material_retrying(
                         mpc_manager,
@@ -4187,7 +4293,7 @@ impl MpcManager {
                     )
                     .await;
                     match material {
-                        LocalMaterial::Matches { expected_common } => expected_common,
+                        LocalMaterial::Matches { expected_common } => (expected_common, None),
                         material if kind == CertKind::AvssVote => {
                             let own_confirm_in_cert = {
                                 let mgr = mpc_manager.read().unwrap();
@@ -4214,7 +4320,7 @@ impl MpcManager {
                                  {cause}",
                                 dealer
                             );
-                            local_skips += 1;
+                            skip(LocalSkipReason::NoUsableRoundState);
                             continue;
                         }
                         material => {
@@ -4240,10 +4346,12 @@ impl MpcManager {
                             .await;
                             drop(_timer);
                             match repaired {
-                                Ok((repaired_kind, expected_common)) if repaired_kind == kind => {
-                                    expected_common
+                                Ok((repaired_kind, expected_common, shortfall))
+                                    if repaired_kind == kind =>
+                                {
+                                    (expected_common, shortfall)
                                 }
-                                Ok((other, _)) => {
+                                Ok((other, ..)) => {
                                     tracing::warn!(
                                         "AVID retrieval for {:?} pinned {:?} against a cert \
                                          signed as {:?}; refusing.",
@@ -4251,12 +4359,12 @@ impl MpcManager {
                                         other,
                                         kind
                                     );
-                                    local_skips += 1;
+                                    skip(LocalSkipReason::CertKindMismatch);
                                     continue;
                                 }
                                 Err(e) => {
                                     tracing::warn!("AVID retrieval failed for {:?}: {}", dealer, e);
-                                    local_skips += 1;
+                                    skip(LocalSkipReason::RetrievalFailed);
                                     continue;
                                 }
                             }
@@ -4273,7 +4381,11 @@ impl MpcManager {
                         dealer,
                         e
                     );
-                    local_skips += 1;
+                    skip(
+                        pull_shortfall
+                            .filter(|_| matches!(e, MpcError::NotReady(_)))
+                            .unwrap_or(LocalSkipReason::NoOutput),
+                    );
                     continue;
                 }
                 let Some(cached) = mgr
@@ -4284,7 +4396,7 @@ impl MpcManager {
                         "No AVID nonce output for {:?} after it was ensured; skipping",
                         dealer
                     );
-                    local_skips += 1;
+                    skip(LocalSkipReason::NoOutput);
                     continue;
                 };
                 cached.cert_digest = Some(digest);
@@ -4904,7 +5016,7 @@ impl MpcManager {
         let mut responses = Vec::new();
         let calls = avss_complaint_calls(&signers, &weights);
         let mut futures = fan_out_complaints(calls, p2p_channel, &complaint_request);
-        while let Some((signer, result)) = futures.next().await {
+        while let Some(ComplaintReply { signer, result, .. }) = futures.next().await {
             let response = match result {
                 Ok(r) => r,
                 Err(e) => {
@@ -5016,7 +5128,7 @@ impl MpcManager {
                 let message = ctx.message;
                 let mut responses: Vec<avss::VerifiedComplaintResponse> = Vec::new();
                 let mut futures = fan_out_complaints(calls, p2p_channel, &ctx.request);
-                while let Some((signer, result)) = futures.next().await {
+                while let Some(ComplaintReply { signer, result, .. }) = futures.next().await {
                     let response = match result {
                         Ok(response) => response,
                         Err(e) => {
@@ -7129,21 +7241,53 @@ fn log_verified_complaint_bcs(
     );
 }
 
+struct ComplaintReply {
+    signer: Address,
+    result: ChannelResult<proto::ComplainResponse>,
+    withheld_on_some_try: bool,
+}
+
 fn fan_out_complaints<'a, P: P2PChannel + 'a>(
     signers: Vec<(Address, Option<usize>)>,
     p2p_channel: &'a P,
     request: &'a ComplainRequest,
-) -> FuturesUnordered<impl Future<Output = (Address, ChannelResult<proto::ComplainResponse>)> + 'a>
-{
+) -> FuturesUnordered<impl Future<Output = ComplaintReply> + 'a> {
     signers
         .into_iter()
         .map(move |(signer, response_limit)| async move {
-            let result =
-                with_timeout_and_retry(|| p2p_channel.complain(&signer, request, response_limit))
-                    .await;
-            (signer, result)
+            let (result, withheld_on_some_try) = retry_noting_a_withheld_reply(|| {
+                p2p_channel.complain(&signer, request, response_limit)
+            })
+            .await;
+            ComplaintReply {
+                signer,
+                result,
+                withheld_on_some_try,
+            }
         })
         .collect()
+}
+
+async fn retry_noting_a_withheld_reply<T, Fut>(
+    mut call: impl FnMut() -> Fut,
+) -> (ChannelResult<T>, bool)
+where
+    Fut: Future<Output = ChannelResult<T>>,
+{
+    let withheld = AtomicBool::new(false);
+    let result = with_timeout_and_retry(|| {
+        let attempt = call();
+        let withheld = &withheld;
+        async move {
+            attempt.await.inspect_err(|e| {
+                if matches!(e, ChannelError::ComplaintWithheld(_)) {
+                    withheld.store(true, Ordering::Relaxed);
+                }
+            })
+        }
+    })
+    .await;
+    (result, withheld.into_inner())
 }
 
 fn count_response_too_large(
@@ -7518,7 +7662,7 @@ async fn publish_dealer_cert(
 
 fn publish_outcome_label(e: &ChannelError) -> &'static str {
     match e {
-        ChannelError::RequestFailed(_) => "request_failed",
+        ChannelError::RequestFailed(_) | ChannelError::ComplaintWithheld(_) => "request_failed",
         ChannelError::ResponseTooLarge(_) => "response_too_large",
         ChannelError::NotReady(_) => "not_ready",
         ChannelError::ClientNotFound(_) => "client_not_found",
