@@ -102,6 +102,20 @@ fn map_status(status: tonic::Status) -> ChannelError {
     }
 }
 
+const COMPLAINT_WITHHELD_PREFIX: &str = "Complaint about dealer ";
+const COMPLAINT_WITHHELD_SUFFIX: &str = " withheld";
+
+pub(super) fn map_complain_status(status: tonic::Status) -> ChannelError {
+    let withheld = status.code() == tonic::Code::PermissionDenied
+        && status.message().starts_with(COMPLAINT_WITHHELD_PREFIX)
+        && status.message().ends_with(COMPLAINT_WITHHELD_SUFFIX);
+    if withheld {
+        ChannelError::ComplaintWithheld(status.to_string())
+    } else {
+        map_status(status)
+    }
+}
+
 #[async_trait]
 impl P2PChannel for RpcP2PChannel {
     async fn send_messages(
@@ -152,7 +166,7 @@ impl P2PChannel for RpcP2PChannel {
             .mpc_service_client()
             .complain(proto_request)
             .await
-            .map_err(map_status)?;
+            .map_err(map_complain_status)?;
         Ok(response.into_inner())
     }
 
@@ -261,6 +275,49 @@ mod tests {
         assert!(matches!(
             map_status(request_too_large),
             ChannelError::RequestFailed(_)
+        ));
+    }
+
+    #[test]
+    fn only_a_complain_call_reads_a_withheld_reply_and_only_that_reply() {
+        use crate::mpc::types::BadComplaint;
+        use crate::mpc::types::ComplaintRefusal;
+        use crate::mpc::types::MpcError;
+
+        let status = super::super::service::mpc_error_to_status;
+        let dealer = Address::new([7u8; 32]);
+        let withheld = || MpcError::ComplaintWithheld { epoch: 3, dealer };
+
+        assert!(matches!(
+            map_complain_status(status(withheld())),
+            ChannelError::ComplaintWithheld(_)
+        ));
+        assert!(matches!(
+            map_status(status(withheld())),
+            ChannelError::RequestFailed(_)
+        ));
+        for refusal in [ComplaintRefusal::Flagged, ComplaintRefusal::OwnDealing] {
+            assert!(matches!(
+                map_complain_status(status(MpcError::ComplaintRefused(refusal))),
+                ChannelError::RequestFailed(_)
+            ));
+        }
+        assert!(matches!(
+            map_complain_status(status(MpcError::BadComplaint {
+                reason: BadComplaint::RevealInvalid,
+                detail: "withheld".into(),
+            })),
+            ChannelError::RequestFailed(_)
+        ));
+        assert!(matches!(
+            map_complain_status(tonic::Status::internal(withheld().to_string())),
+            ChannelError::RequestFailed(_)
+        ));
+        assert!(matches!(
+            map_complain_status(tonic::Status::unavailable(
+                crate::grpc::PEER_INFLIGHT_LIMIT_MSG
+            )),
+            ChannelError::NotReady(_)
         ));
     }
 }

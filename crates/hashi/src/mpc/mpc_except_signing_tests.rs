@@ -503,23 +503,28 @@ fn create_rotation_test_certificate(
 }
 
 struct MockP2PChannel {
-    managers: std::sync::Arc<std::sync::Mutex<HashMap<Address, MpcManager>>>,
+    managers: Arc<std::sync::Mutex<HashMap<Address, MpcManager>>>,
     current_sender: Address,
-    retrieve_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    retrieve_calls: Arc<AtomicUsize>,
+    withheld_replies: AtomicUsize,
 }
 
 impl MockP2PChannel {
     fn new(managers: HashMap<Address, MpcManager>, current_sender: Address) -> Self {
         Self {
-            managers: std::sync::Arc::new(std::sync::Mutex::new(managers)),
+            managers: Arc::new(std::sync::Mutex::new(managers)),
             current_sender,
-            retrieve_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            retrieve_calls: Arc::new(AtomicUsize::new(0)),
+            withheld_replies: AtomicUsize::new(0),
         }
     }
 
     fn retrieve_calls(&self) -> usize {
-        self.retrieve_calls
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.retrieve_calls.load(Ordering::Relaxed)
+    }
+
+    fn withheld_replies(&self) -> usize {
+        self.withheld_replies.load(Ordering::Relaxed)
     }
 }
 
@@ -532,16 +537,11 @@ impl P2PChannel for MockP2PChannel {
     ) -> ChannelResult<SendMessagesResponse> {
         let mut managers = self.managers.lock().unwrap();
         let manager = managers.get_mut(recipient).ok_or_else(|| {
-            crate::communication::ChannelError::RequestFailed(format!(
-                "Recipient {:?} not found",
-                recipient
-            ))
+            ChannelError::RequestFailed(format!("Recipient {:?} not found", recipient))
         })?;
         let response = manager
             .handle_send_messages_request(self.current_sender, request)
-            .map_err(|e| {
-                crate::communication::ChannelError::RequestFailed(format!("Handler failed: {}", e))
-            })?;
+            .map_err(|e| ChannelError::RequestFailed(format!("Handler failed: {}", e)))?;
         Ok(response)
     }
 
@@ -552,17 +552,12 @@ impl P2PChannel for MockP2PChannel {
     ) -> ChannelResult<proto::RetrieveMessagesResponse> {
         self.retrieve_calls.fetch_add(1, Ordering::Relaxed);
         let managers = self.managers.lock().unwrap();
-        let manager = managers.get(party).ok_or_else(|| {
-            crate::communication::ChannelError::RequestFailed(format!(
-                "Party {:?} not found",
-                party
-            ))
-        })?;
+        let manager = managers
+            .get(party)
+            .ok_or_else(|| ChannelError::RequestFailed(format!("Party {:?} not found", party)))?;
         let response = manager
             .retrieve_messages_proto(self.current_sender, request)
-            .map_err(|e| {
-                crate::communication::ChannelError::RequestFailed(format!("Handler failed: {}", e))
-            })?;
+            .map_err(|e| ChannelError::RequestFailed(format!("Handler failed: {}", e)))?;
         Ok(response)
     }
 
@@ -573,22 +568,22 @@ impl P2PChannel for MockP2PChannel {
         response_limit: Option<usize>,
     ) -> ChannelResult<proto::ComplainResponse> {
         let mut managers = self.managers.lock().unwrap();
-        let manager = managers.get_mut(party).ok_or_else(|| {
-            crate::communication::ChannelError::RequestFailed(format!(
-                "Party {:?} not found",
-                party
-            ))
-        })?;
+        let manager = managers
+            .get_mut(party)
+            .ok_or_else(|| ChannelError::RequestFailed(format!("Party {:?} not found", party)))?;
         let response = manager
             .handle_complain_request(self.current_sender, request)
-            .map_err(|e| {
-                crate::communication::ChannelError::RequestFailed(format!("Handler failed: {}", e))
+            .map_err(crate::mpc::rpc::complain_error_as_the_caller_sees_it)
+            .inspect_err(|e| {
+                if matches!(e, ChannelError::ComplaintWithheld(_)) {
+                    self.withheld_replies.fetch_add(1, Ordering::Relaxed);
+                }
             })?;
         let response = proto::ComplainResponse::from(&response);
         if let Some(limit) = response_limit
             && prost::Message::encoded_len(&response) > limit
         {
-            return Err(crate::communication::ChannelError::RequestFailed(format!(
+            return Err(ChannelError::RequestFailed(format!(
                 "response of {} bytes exceeds the {limit}-byte limit",
                 prost::Message::encoded_len(&response)
             )));
@@ -603,25 +598,18 @@ impl P2PChannel for MockP2PChannel {
         response_limit: usize,
     ) -> ChannelResult<proto::GetPublicMpcOutputResponse> {
         let managers = self.managers.lock().unwrap();
-        let manager = managers.get(party).ok_or_else(|| {
-            crate::communication::ChannelError::RequestFailed(format!(
-                "Party {:?} not found",
-                party
-            ))
-        })?;
+        let manager = managers
+            .get(party)
+            .ok_or_else(|| ChannelError::RequestFailed(format!("Party {:?} not found", party)))?;
         let response = manager
             .handle_get_public_mpc_output_request(request)
-            .map_err(|e| {
-                crate::communication::ChannelError::RequestFailed(format!("Handler failed: {}", e))
-            })?;
+            .map_err(|e| ChannelError::RequestFailed(format!("Handler failed: {}", e)))?;
         let response = Arc::unwrap_or_clone(response);
         if prost::Message::encoded_len(&response) > response_limit {
-            return Err(crate::communication::ChannelError::ResponseTooLarge(
-                format!(
-                    "response of {} bytes exceeds the {response_limit}-byte limit",
-                    prost::Message::encoded_len(&response)
-                ),
-            ));
+            return Err(ChannelError::ResponseTooLarge(format!(
+                "response of {} bytes exceeds the {response_limit}-byte limit",
+                prost::Message::encoded_len(&response)
+            )));
         }
         Ok(response)
     }
@@ -740,9 +728,7 @@ impl P2PChannel for FailingP2PChannel {
         _recipient: &Address,
         _request: &SendMessagesRequest,
     ) -> ChannelResult<SendMessagesResponse> {
-        Err(crate::communication::ChannelError::RequestFailed(
-            self.error_message.clone(),
-        ))
+        Err(ChannelError::RequestFailed(self.error_message.clone()))
     }
 
     async fn retrieve_messages(
@@ -751,9 +737,7 @@ impl P2PChannel for FailingP2PChannel {
         _request: &RetrieveMessagesRequest,
     ) -> ChannelResult<proto::RetrieveMessagesResponse> {
         self.retrieved_from.lock().unwrap().push(*party);
-        Err(crate::communication::ChannelError::RequestFailed(
-            self.error_message.clone(),
-        ))
+        Err(ChannelError::RequestFailed(self.error_message.clone()))
     }
 
     async fn complain(
@@ -762,9 +746,7 @@ impl P2PChannel for FailingP2PChannel {
         _request: &ComplainRequest,
         _response_limit: Option<usize>,
     ) -> ChannelResult<proto::ComplainResponse> {
-        Err(crate::communication::ChannelError::RequestFailed(
-            self.error_message.clone(),
-        ))
+        Err(ChannelError::RequestFailed(self.error_message.clone()))
     }
 
     async fn get_public_mpc_output(
@@ -773,9 +755,7 @@ impl P2PChannel for FailingP2PChannel {
         _request: &GetPublicMpcOutputRequest,
         _response_limit: usize,
     ) -> ChannelResult<proto::GetPublicMpcOutputResponse> {
-        Err(crate::communication::ChannelError::RequestFailed(
-            self.error_message.clone(),
-        ))
+        Err(ChannelError::RequestFailed(self.error_message.clone()))
     }
 
     async fn get_partial_signatures(
@@ -810,16 +790,11 @@ impl P2PChannel for SucceedingP2PChannel {
     ) -> ChannelResult<SendMessagesResponse> {
         let mut managers = self.managers.lock().unwrap();
         let manager = managers.get_mut(recipient).ok_or_else(|| {
-            crate::communication::ChannelError::RequestFailed(format!(
-                "Recipient {:?} not found",
-                recipient
-            ))
+            ChannelError::RequestFailed(format!("Recipient {:?} not found", recipient))
         })?;
         let response = manager
             .handle_send_messages_request(self.current_sender, request)
-            .map_err(|e| {
-                crate::communication::ChannelError::RequestFailed(format!("Handler failed: {}", e))
-            })?;
+            .map_err(|e| ChannelError::RequestFailed(format!("Handler failed: {}", e)))?;
         Ok(response)
     }
 
@@ -965,30 +940,21 @@ impl P2PChannel for PartiallyFailingP2PChannel {
         let mut failed = self.failed_recipients.lock().unwrap();
         // If this recipient already failed, keep failing (even on retry)
         if failed.contains(recipient) {
-            return Err(crate::communication::ChannelError::RequestFailed(
-                "network error".to_string(),
-            ));
+            return Err(ChannelError::RequestFailed("network error".to_string()));
         }
         // If we haven't reached max failures, mark this recipient as failed
         if failed.len() < self.max_failures {
             failed.insert(*recipient);
-            return Err(crate::communication::ChannelError::RequestFailed(
-                "network error".to_string(),
-            ));
+            return Err(ChannelError::RequestFailed("network error".to_string()));
         }
         drop(failed); // Release the lock before calling manager
         let mut managers = self.managers.lock().unwrap();
         let manager = managers.get_mut(recipient).ok_or_else(|| {
-            crate::communication::ChannelError::RequestFailed(format!(
-                "Recipient {:?} not found",
-                recipient
-            ))
+            ChannelError::RequestFailed(format!("Recipient {:?} not found", recipient))
         })?;
         let response = manager
             .handle_send_messages_request(self.current_sender, request)
-            .map_err(|e| {
-                crate::communication::ChannelError::RequestFailed(format!("Handler failed: {}", e))
-            })?;
+            .map_err(|e| ChannelError::RequestFailed(format!("Handler failed: {}", e)))?;
         Ok(response)
     }
 
@@ -1101,9 +1067,7 @@ struct FailingOrderedBroadcastChannel {
 impl OrderedBroadcastChannel<CertificateV1> for FailingOrderedBroadcastChannel {
     async fn publish(&self, _message: CertificateV1) -> ChannelResult<PublishOutcome> {
         if self.fail_on_publish {
-            Err(crate::communication::ChannelError::RequestFailed(
-                self.error_message.clone(),
-            ))
+            Err(ChannelError::RequestFailed(self.error_message.clone()))
         } else {
             Ok(PublishOutcome::Landed)
         }
@@ -1111,9 +1075,7 @@ impl OrderedBroadcastChannel<CertificateV1> for FailingOrderedBroadcastChannel {
 
     async fn receive(&mut self) -> ChannelResult<CertificateV1> {
         if self.fail_on_receive {
-            Err(crate::communication::ChannelError::RequestFailed(
-                self.error_message.clone(),
-            ))
+            Err(ChannelError::RequestFailed(self.error_message.clone()))
         } else {
             unreachable!()
         }
@@ -9199,9 +9161,7 @@ async fn test_prepare_previous_output_adopts_only_the_on_chain_key() {
                     },
                 ));
             }
-            Err(crate::communication::ChannelError::RequestFailed(
-                "no output".into(),
-            ))
+            Err(ChannelError::RequestFailed("no output".into()))
         }
         async fn get_partial_signatures(
             &self,
@@ -14736,16 +14696,13 @@ impl P2PChannel for BundleScenarioP2PChannel {
         if (is_optimistic && self.fail_optimistic_to.contains(recipient))
             || (is_dispersal && self.fail_dispersal_to.contains(recipient))
         {
-            return Err(crate::communication::ChannelError::RequestFailed(
+            return Err(ChannelError::RequestFailed(
                 "injected network failure".to_string(),
             ));
         }
         let mut managers = self.managers.lock().unwrap();
         let manager = managers.get_mut(recipient).ok_or_else(|| {
-            crate::communication::ChannelError::RequestFailed(format!(
-                "Recipient {:?} not found",
-                recipient
-            ))
+            ChannelError::RequestFailed(format!("Recipient {:?} not found", recipient))
         })?;
         let response = manager
             .handle_send_messages_request(self.current_sender, request)
@@ -15206,8 +15163,8 @@ async fn test_avid_sizing_excludes_a_thin_confirm_cert_from_the_decided_set() {
         HashSet::from([second_dealer_addr]),
         "a thin confirm cert is never admitted, so its dealer is not in the decided set"
     );
-    assert_eq!(
-        admission.local_skips, 0,
+    assert!(
+        admission.local_skips.is_empty(),
         "a deterministic weight-gate rejection is not a node-local skip"
     );
     assert!(
@@ -15302,7 +15259,11 @@ async fn test_avid_sizing_excludes_a_zero_weight_dealer_before_the_party_phase()
         admission.certified,
         HashSet::from([setup.address(0), setup.address(2)])
     );
-    assert_eq!(admission.local_skips, 0);
+    assert!(admission.local_skips.is_empty());
+}
+
+fn skip_reasons(skips: &[LocalSkip]) -> Vec<LocalSkipReason> {
+    skips.iter().map(|skip| skip.reason).collect()
 }
 
 #[tokio::test]
@@ -15370,7 +15331,10 @@ async fn test_nonce_party_phase_does_not_count_a_loop_skip_as_unmaterialised() {
     .unwrap();
 
     assert_eq!(outcome.outputs.len(), 2);
-    assert_eq!(outcome.local_skips, 1);
+    assert_eq!(
+        skip_reasons(&outcome.local_skips),
+        [LocalSkipReason::NoUsableRoundState]
+    );
 }
 
 fn two_full_certs_fixture(
@@ -15458,7 +15422,10 @@ async fn test_avid_party_does_not_pull_for_a_confirm_cert_without_round_state() 
     .unwrap();
 
     assert_eq!(outcome.outputs.len(), 2);
-    assert_eq!(outcome.local_skips, 1);
+    assert_eq!(
+        skip_reasons(&outcome.local_skips),
+        [LocalSkipReason::NoUsableRoundState]
+    );
     assert_eq!(mock_p2p.retrieve_calls(), 0);
 }
 
@@ -15519,7 +15486,7 @@ async fn test_avid_party_accepts_an_output_it_validated_against_the_cert_without
     .await
     .unwrap();
     assert_eq!(admission.certified, expected);
-    assert_eq!(admission.local_skips, 0);
+    assert!(admission.local_skips.is_empty());
     assert!(
         party_p2p.retrieve_calls() > 0,
         "the laggard pulled on its first attempt"
@@ -15539,7 +15506,7 @@ async fn test_avid_party_accepts_an_output_it_validated_against_the_cert_without
     .await
     .unwrap();
     assert_eq!(admission.certified, expected);
-    assert_eq!(admission.local_skips, 0);
+    assert!(admission.local_skips.is_empty());
     assert_eq!(no_peers.retrieve_calls(), 0);
 }
 
@@ -15668,7 +15635,7 @@ async fn test_avid_party_accepts_a_cut_off_confirmers_cached_output_against_the_
         admission.certified,
         HashSet::from([setup.address(0), setup.address(2), fx.dealer_addr])
     );
-    assert_eq!(admission.local_skips, 0);
+    assert!(admission.local_skips.is_empty());
     assert!(party_p2p.retrieve_calls() > 0);
 }
 
@@ -15700,7 +15667,10 @@ async fn test_avid_party_rejects_a_cached_output_derived_from_a_different_common
         admission.certified,
         HashSet::from([setup.address(0), setup.address(2)])
     );
-    assert_eq!(admission.local_skips, 1);
+    assert_eq!(
+        skip_reasons(&admission.local_skips),
+        [LocalSkipReason::NoOutput]
+    );
     assert!(party_p2p.retrieve_calls() > 0);
 }
 
@@ -15768,7 +15738,10 @@ async fn test_avid_party_does_not_pull_for_a_confirm_cert_over_a_different_commo
     .unwrap();
 
     assert_eq!(outcome.outputs.len(), 2);
-    assert_eq!(outcome.local_skips, 1);
+    assert_eq!(
+        skip_reasons(&outcome.local_skips),
+        [LocalSkipReason::NoUsableRoundState]
+    );
     assert_eq!(mock_p2p.retrieve_calls(), 0);
 }
 
@@ -16208,7 +16181,8 @@ async fn test_run_as_avid_nonce_party_local_skips_a_confirm_cert_with_no_round_s
         "the two resolvable dealers still reach the floor"
     );
     assert_eq!(
-        admission.local_skips, 1,
+        skip_reasons(&admission.local_skips),
+        [LocalSkipReason::NoUsableRoundState],
         "a cert this node holds no round state for is a node-local skip, not a \
          deterministic one"
     );
@@ -16975,7 +16949,10 @@ async fn test_avid_party_counts_a_zero_weight_dealer_in_a_decided_set_as_a_skip(
             .await
             .unwrap();
     assert!(admission.certified.is_empty());
-    assert_eq!(admission.local_skips, 1);
+    assert_eq!(
+        skip_reasons(&admission.local_skips),
+        [LocalSkipReason::ZeroWeightDealer]
+    );
     assert_eq!(p2p.retrieve_calls(), 0);
 }
 
@@ -17622,6 +17599,173 @@ async fn test_run_as_avid_nonce_party_recovers_via_complaint() {
         metrics.mpc_avid_complaints_recovered_total.get() >= 1,
         "the complaint recovery must be counted"
     );
+}
+
+async fn skips_after_a_complaint_no_responder_answers(
+    prepare_responder: impl Fn(&mut MpcManager, Address),
+    prepare_victim: impl FnOnce(&TestSetup, &mut MpcManager),
+) -> (Address, Vec<LocalSkip>, usize) {
+    let setup = TestSetup::new(6);
+    let batch_index = 0u32;
+    let dealer_addr = setup.address(0);
+    let victim = setup.address(5);
+    let mut dealer_mgr = setup.create_manager(0);
+    dealer_mgr.test_corrupt_shares_for = Some(victim);
+    let others: HashMap<_, _> = (1..6)
+        .map(|i| (setup.address(i), setup.create_manager(i)))
+        .collect();
+    let dealer_p2p = MockP2PChannel::new(others, dealer_addr);
+    let mut mock_tob = MockOrderedBroadcastChannel::new(vec![]);
+    let dealer = Arc::new(FairRwLock::new(dealer_mgr));
+    MpcManager::run_as_avid_nonce_dealer(
+        &dealer,
+        batch_index,
+        &dealer_p2p,
+        &mut mock_tob,
+        &test_metrics(),
+    )
+    .await
+    .unwrap();
+
+    let mut nodes = std::mem::take(&mut *dealer_p2p.managers.lock().unwrap());
+    let Ok(dealer) = Arc::try_unwrap(dealer) else {
+        panic!("dealer Arc still shared");
+    };
+    nodes.insert(dealer_addr, dealer.into_inner().unwrap());
+    let mut victim_mgr = nodes.remove(&victim).unwrap();
+    prepare_victim(&setup, &mut victim_mgr);
+    for responder in nodes.values_mut() {
+        prepare_responder(responder, victim);
+    }
+    let party = Arc::new(FairRwLock::new(victim_mgr));
+    let party_p2p = MockP2PChannel::new(nodes, victim);
+    let admitted = admitted_from_tob(&mut mock_tob, &party, batch_index, None).await;
+    tokio::time::pause();
+    let admission = MpcManager::run_as_avid_nonce_party(
+        &party,
+        batch_index,
+        &party_p2p,
+        &admitted,
+        None,
+        &test_metrics(),
+    )
+    .await
+    .unwrap();
+    assert!(!admission.certified.contains(&dealer_addr));
+    (
+        dealer_addr,
+        admission.local_skips,
+        party_p2p.withheld_replies(),
+    )
+}
+
+#[tokio::test]
+async fn test_avid_party_records_a_withheld_complaint_as_the_skip_reason() {
+    let (dealer, skips, _) = skips_after_a_complaint_no_responder_answers(
+        |responder, _| {
+            responder.complaint_response_policy =
+                ComplaintResponsePolicy::AllowList { dealers: vec![] };
+        },
+        |_, _| {},
+    )
+    .await;
+    assert_eq!(
+        skips,
+        [LocalSkip {
+            dealer,
+            reason: LocalSkipReason::ComplaintWithheld,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn test_avid_party_records_a_flagged_callers_complaint_as_not_recovered() {
+    let (dealer, skips, withheld_replies) = skips_after_a_complaint_no_responder_answers(
+        |responder, victim| {
+            responder
+                .identified_bad_nodes
+                .insert(responder.mpc_config.epoch, victim);
+        },
+        |_, _| {},
+    )
+    .await;
+    assert_eq!(withheld_replies, 0);
+    assert_eq!(
+        skips,
+        [LocalSkip {
+            dealer,
+            reason: LocalSkipReason::ComplaintNotRecovered,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn test_avid_party_does_not_record_a_withheld_complaint_over_its_own_mismatched_round_state()
+{
+    let (dealer, skips, withheld_replies) = skips_after_a_complaint_no_responder_answers(
+        |responder, _| {
+            responder.complaint_response_policy =
+                ComplaintResponsePolicy::AllowList { dealers: vec![] };
+        },
+        |setup, victim| {
+            let other_dealer = setup.create_manager(0);
+            let other_builder = other_dealer
+                .create_avid_nonce_dealer_builder(0, &mut rand::thread_rng())
+                .unwrap();
+            let other_messages = other_dealer.avid_nonce_optimistic_messages(&other_builder, 0);
+            let (_, to_victim) = other_messages
+                .iter()
+                .find(|(to, _)| *to == victim.address)
+                .unwrap();
+            victim
+                .try_sign_avid_nonce_optimistic(setup.address(0), 0, extract_optimistic(to_victim))
+                .unwrap();
+        },
+    )
+    .await;
+    assert!(withheld_replies > 0);
+    assert_eq!(
+        skips,
+        [LocalSkip {
+            dealer,
+            reason: LocalSkipReason::NoOutput,
+        }]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_a_withheld_reply_is_noted_whatever_the_later_tries_return() {
+    let tries = AtomicUsize::new(0);
+    let (result, withheld) = retry_noting_a_withheld_reply(|| {
+        let reply = match tries.fetch_add(1, Ordering::Relaxed) {
+            0 => ChannelError::ComplaintWithheld("first".into()),
+            _ => ChannelError::ResponseTooLarge("later".into()),
+        };
+        async move { Err::<(), _>(reply) }
+    })
+    .await;
+    assert!(matches!(result, Err(ChannelError::ResponseTooLarge(_))));
+    assert!(withheld);
+    assert!(tries.load(Ordering::Relaxed) > 1);
+
+    let tries = AtomicUsize::new(0);
+    let (result, withheld) = retry_noting_a_withheld_reply(|| {
+        let outcome = match tries.fetch_add(1, Ordering::Relaxed) {
+            0 => Err(ChannelError::ComplaintWithheld("first".into())),
+            _ => Ok(7u8),
+        };
+        async move { outcome }
+    })
+    .await;
+    assert!(matches!(result, Ok(7)));
+    assert!(withheld);
+
+    let (result, withheld) = retry_noting_a_withheld_reply(|| async {
+        Err::<(), _>(ChannelError::RequestFailed("refused".into()))
+    })
+    .await;
+    assert!(matches!(result, Err(ChannelError::RequestFailed(_))));
+    assert!(!withheld);
 }
 
 #[test]
@@ -18445,9 +18589,7 @@ async fn test_fetch_public_mpc_output_uses_previous_epoch() {
             _response_limit: usize,
         ) -> ChannelResult<proto::GetPublicMpcOutputResponse> {
             self.captured.lock().unwrap().push(request.epoch);
-            Err(crate::communication::ChannelError::RequestFailed(
-                "spy".into(),
-            ))
+            Err(ChannelError::RequestFailed("spy".into()))
         }
         async fn get_partial_signatures(
             &self,
@@ -19607,7 +19749,7 @@ fn departing_rotation_dealer_is_verified_not_rejected() {
 
 #[test]
 fn publish_outcome_labels_are_distinct_and_stable() {
-    use crate::communication::ChannelError;
+    use ChannelError;
 
     let cases: [(ChannelError, &str); 7] = [
         (ChannelError::RequestFailed(String::new()), "request_failed"),

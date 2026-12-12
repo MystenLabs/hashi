@@ -37,6 +37,7 @@ use crate::mpc::MpcOutput;
 use crate::mpc::RefillRequest;
 use crate::mpc::SigningManager;
 use crate::mpc::mpc_except_signing::VerifiedNonceCerts;
+use crate::mpc::mpc_except_signing::describe_local_skips;
 use crate::mpc::mpc_except_signing::spawn_blocking;
 use crate::mpc::presig_seal;
 use crate::mpc::rpc::RpcP2PChannel;
@@ -956,12 +957,13 @@ impl MpcService {
         .await;
         drop(_timer);
         let outcome = nonce_result.map_err(|e| anyhow::anyhow!("Nonce generation failed: {e}"))?;
-        if outcome.local_skips > 0 {
+        if !outcome.local_skips.is_empty() {
             metrics.mpc_nonce_local_skip_batches_total.inc();
             anyhow::bail!(
                 "nonce batch {batch_index} for epoch {epoch} skipped {} dealer(s) for \
-                 node-local reasons; discarding so this node does not install a batch its peers did not build",
-                outcome.local_skips,
+                 node-local reasons ({}); discarding so this node does not install a batch its peers did not build",
+                outcome.local_skips.len(),
+                describe_local_skips(&outcome.local_skips),
             );
         }
         let dealer_count = outcome.outputs.len();
@@ -1912,12 +1914,13 @@ impl MpcService {
             )
             .await
             .map_err(|e| anyhow::anyhow!("AVID nonce recovery from certs failed: {e}"))?;
-            if outcome.local_skips > 0 {
+            if !outcome.local_skips.is_empty() {
                 self.inner.metrics.mpc_nonce_local_skip_batches_total.inc();
                 anyhow::bail!(
                     "AVID nonce recovery for epoch {epoch} batch {batch_index} skipped {} \
-                     dealer(s) for node-local reasons; cannot rebuild the original batch",
-                    outcome.local_skips,
+                     dealer(s) for node-local reasons ({}); cannot rebuild the original batch",
+                    outcome.local_skips.len(),
+                    describe_local_skips(&outcome.local_skips),
                 );
             }
             (outcome.outputs, admitted.weight, dealer_set_digest)

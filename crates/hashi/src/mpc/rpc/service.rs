@@ -667,7 +667,7 @@ pub(crate) fn signing_error_to_status(err: SigningError) -> Status {
     }
 }
 
-fn mpc_error_to_status(err: MpcError) -> Status {
+pub(super) fn mpc_error_to_status(err: MpcError) -> Status {
     use types::MpcError::*;
     match &err {
         InvalidThreshold(_)
