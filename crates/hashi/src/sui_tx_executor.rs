@@ -518,7 +518,7 @@ pub async fn finalize(
     if matches!(mode, TxMode::Execute) && signer.is_none() {
         return Err(no_keypair().into());
     }
-    let transaction = checked_cli_transaction(client, builder, sender, gas)
+    let transaction = checked_cli_transaction(client, builder, sender, gas, None)
         .await
         .map_err(TxFailure::NotSubmitted)?;
 
@@ -551,6 +551,7 @@ pub async fn checked_cli_transaction(
     builder: TransactionBuilder,
     sender: Address,
     gas: &GasOverrides,
+    chain: Option<Digest>,
 ) -> anyhow::Result<Transaction> {
     let draft = draft_check::Draft::new(builder, sender, draft_check::Caller::Cli)?.with_gas(*gas);
     let service_info = client
@@ -558,15 +559,21 @@ pub async fn checked_cli_transaction(
         .get_service_info(GetServiceInfoRequest::default())
         .await?
         .into_inner();
-    let chain_id = service_info.chain_id();
-    anyhow::ensure!(
-        !chain_id.is_empty(),
-        "Sui RPC endpoint reported an empty chain ID"
-    );
+    let chain = chain.map_or_else(
+        || -> anyhow::Result<Digest> {
+            let chain_id = service_info.chain_id();
+            anyhow::ensure!(
+                !chain_id.is_empty(),
+                "Sui RPC endpoint reported an empty chain ID"
+            );
+            Ok(chain_id.parse()?)
+        },
+        Ok,
+    )?;
     let epoch = service_info
         .epoch_opt()
         .ok_or_else(|| anyhow::anyhow!("Sui RPC endpoint reported no epoch"))?;
-    checked_transaction(client, &draft, chain_id.parse()?, Some(epoch), None).await
+    checked_transaction(client, &draft, chain, Some(epoch), None).await
 }
 
 async fn checked_transaction(
@@ -4499,7 +4506,7 @@ mod tests {
                 let mut response = GetServiceInfoResponse::default();
                 response.checkpoint_height = Some(1);
                 response.chain_id = Some(Digest::ZERO.to_string());
-                response.epoch = Some(0);
+                response.epoch = Some(4);
                 Ok(tonic::Response::new(response))
             }
 
@@ -4622,6 +4629,7 @@ mod tests {
         let metrics = Metrics::new(&prometheus::Registry::new());
         for (rewrite, expect) in rewrites {
             let signs = expect == Expect::Signs;
+            let cli_signs = expect != Expect::Refused;
             let mut simulated = honest.clone();
             rewrite(&mut simulated);
             let fullnode = Fullnode {
@@ -4660,7 +4668,8 @@ mod tests {
             assert_eq!(refused, !signs, "{err:#}");
             assert_eq!(fullnode.executed.load(Ordering::SeqCst), signs, "{err:#}");
 
-            for mode in [TxMode::SerializeUnsigned, TxMode::Execute] {
+            for mode in [TxMode::SerializeUnsigned, TxMode::DryRun, TxMode::Execute] {
+                fullnode.executed.store(false, Ordering::SeqCst);
                 let mut client = Client::new(format!("http://{addr}").as_str()).unwrap();
                 let finalized = finalize(
                     &mut client,
@@ -4678,9 +4687,23 @@ mod tests {
                         Some(TxFailure::NotSubmitted(inner)) if inner.downcast_ref::<Refusal>().is_some()
                     )
                 });
-                assert_eq!(refused, !signs);
+                assert_eq!(refused, !cli_signs, "{mode:?}");
+                let submitted = fullnode.executed.load(Ordering::SeqCst);
+                match mode {
+                    TxMode::SerializeUnsigned => {
+                        assert_eq!(matches!(finalized, Ok(TxOutcome::Serialized(_))), cli_signs);
+                        assert!(!submitted);
+                    }
+                    TxMode::DryRun => {
+                        assert_eq!(
+                            matches!(finalized, Ok(TxOutcome::Simulated { .. })),
+                            cli_signs
+                        );
+                        assert!(!submitted);
+                    }
+                    TxMode::Execute => assert_eq!(submitted, cli_signs),
+                }
             }
-            assert_eq!(fullnode.executed.load(Ordering::SeqCst), signs);
 
             let refusals_before = metrics.sui_tx_refused_total.get();
             let coin_refusals_before = metrics.sui_tx_coin_payment_refusals_total.get();
@@ -4703,5 +4726,59 @@ mod tests {
                 u64::from(expect == Expect::CoinRefused)
             );
         }
+
+        let other_chain = Digest::new([1; 32]);
+        let mut simulated = honest.clone();
+        simulated.expiration = sui_sdk_types::TransactionExpiration::ValidDuring {
+            min_epoch: Some(0),
+            max_epoch: Some(1),
+            min_timestamp: None,
+            max_timestamp: None,
+            chain: other_chain,
+            nonce: 0,
+        };
+        let fullnode = Fullnode {
+            simulated,
+            executed: Arc::new(AtomicBool::new(false)),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = futures::stream::unfold(listener, |listener| async move {
+            let result = listener.accept().await.map(|(stream, _)| stream);
+            Some((result, listener))
+        });
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(TransactionExecutionServiceServer::new(fullnode.clone()))
+                .add_service(LedgerServiceServer::new(fullnode))
+                .serve_with_incoming(incoming),
+        );
+        let sender = signer.verifying_key().derive_address();
+        let mut client = Client::new(format!("http://{addr}").as_str()).unwrap();
+        let endpoint_refusal = checked_cli_transaction(
+            &mut client,
+            abort_reconfig(),
+            sender,
+            &GasOverrides::default(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                endpoint_refusal.downcast_ref::<Refusal>(),
+                Some(Refusal::Expiry(_))
+            ),
+            "{endpoint_refusal:#}"
+        );
+        checked_cli_transaction(
+            &mut client,
+            abort_reconfig(),
+            sender,
+            &GasOverrides::default(),
+            Some(other_chain),
+        )
+        .await
+        .unwrap();
     }
 }

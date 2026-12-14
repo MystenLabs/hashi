@@ -1834,6 +1834,7 @@ pub async fn run_publish(opts: PublishOpts) -> anyhow::Result<()> {
             builder,
             sender,
             &crate::sui_tx_executor::GasOverrides::default(),
+            None,
         )
         .await?;
         print_tx_outcome(
