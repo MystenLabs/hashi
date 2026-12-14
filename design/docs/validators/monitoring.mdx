@@ -169,3 +169,7 @@ See [Committee](../committee.mdx) for what membership means and how Hashi derive
 ## Prometheus alert rules file
 
 A ready-to-use Prometheus rules file with the full alert expressions is at `monitoring/validator-alerts.example.yml` in the source repository. The `monitoring/validator-alerts.test.yml` file next to it holds `promtool` tests for the peer, pause, MPC work, MPC refusal, and nonce batch alerts.
+
+## What is the Guardian?
+
+The Guardian is a second, independent signer that co-signs every withdrawal from inside a cloud enclave. Spending from any deposit address requires both the committee and the Guardian, so a compromised committee cannot move funds on its own. Metric descriptions and alerts that mention a guardian refer to this signer. For details, see [Guardian](../guardian.mdx).
