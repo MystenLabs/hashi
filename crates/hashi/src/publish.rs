@@ -185,6 +185,7 @@ pub async fn publish_package(
         builder,
         sender,
         &crate::sui_tx_executor::GasOverrides::default(),
+        None,
     )
     .await?;
     let signature = signer.sign_transaction(&transaction)?;
@@ -346,6 +347,7 @@ pub async fn build_finish_publish_tx(
         builder,
         sender,
         &crate::sui_tx_executor::GasOverrides::default(),
+        Some(sui_chain_id.parse()?),
     )
     .await
 }

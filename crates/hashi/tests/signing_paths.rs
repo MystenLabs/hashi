@@ -118,6 +118,7 @@ const COIN_HOLDER_MAX_COINS: u32 = 200;
 const FIXTURE_ABORTS: &[ExecutionErrorKind] = &[ExecutionErrorKind::MoveAbort];
 const BOOTSTRAP_ABORTS: &[ExecutionErrorKind] = &[ExecutionErrorKind::InsufficientCoinBalance];
 const MERGE_ABORTS: &[ExecutionErrorKind] = &[ExecutionErrorKind::InputObjectDeleted];
+const NO_ABORTS: &[ExecutionErrorKind] = &[];
 const PROBE_PATH: &str = "confirm_deposit";
 const SWEEP_BOOTSTRAP: &str = "sweep_bootstrap";
 const SWEEP_MERGE: &str = "sweep_merge";
@@ -126,6 +127,7 @@ const REGISTER_FROM_THE_CLI: &str = "register_from_the_cli";
 const FIRST_REGISTRATION_FROM_THE_CLI: &str = "first_registration_from_the_cli";
 const REGISTER_FROM_THE_CLI_AS_VALIDATOR: &str = "register_from_the_cli_as_validator";
 const CREATE_PROPOSAL_FROM_THE_CLI: &str = "create_proposal_from_the_cli";
+const CREATE_PROPOSAL_FROM_THE_CLI_AS_MEMBER: &str = "create_proposal_from_the_cli_as_member";
 const VOTE_FROM_THE_CLI: &str = "vote_from_the_cli";
 const EXECUTE_PROPOSAL_FROM_THE_CLI: &str = "execute_proposal_from_the_cli";
 
@@ -302,6 +304,39 @@ async fn cli_registration_as(
     )
     .await?
     .ok_or_else(|| anyhow::anyhow!("nothing to register"))
+}
+
+fn withdrawal_minimum_proposal() -> CreateProposalParams {
+    CreateProposalParams::UpdateConfig {
+        key: "bitcoin_withdrawal_minimum".to_owned(),
+        value: ConfigValue::U64(30_000),
+        metadata: vec![],
+    }
+}
+
+async fn cli_proposal_as(
+    network: &Network,
+    client: &Client,
+    call_package: Address,
+    validator: Address,
+    signer: Address,
+) -> anyhow::Result<draft_check::Draft> {
+    let version = hashi::cli::client::fetch_initial_shared_version(
+        &mut client.clone(),
+        network.ids.hashi_object_id,
+    )
+    .await?;
+    draft_check::Draft::new(
+        build_create_proposal_transaction(
+            network.ids,
+            version,
+            call_package,
+            validator,
+            withdrawal_minimum_proposal(),
+        ),
+        signer,
+        draft_check::Caller::Cli,
+    )
 }
 
 fn signed<T: hashi_types::intent::IntentMessage>(epoch: u64, message: T) -> SignedMessage<T> {
@@ -731,11 +766,7 @@ async fn record_node_drafts(
                     version,
                     call_package,
                     validator,
-                    CreateProposalParams::UpdateConfig {
-                        key: "withdrawal_minimum".to_owned(),
-                        value: ConfigValue::U64(30_000),
-                        metadata: vec![],
-                    },
+                    withdrawal_minimum_proposal(),
                 )),
                 Ok(build_vote_transaction(
                     network.ids,
@@ -1311,6 +1342,59 @@ async fn check_every_signing_path(network: &Network) {
             "no member validator was read as holding {MIN_FUNDING_MIST} MIST in coins and nothing \
              in its address balance, so the CLI's validator-signed registration went unchecked"
         )),
+    }
+    let committee = reader.current_committee();
+    let proposer = members
+        .iter()
+        .filter(|member| {
+            committee
+                .as_ref()
+                .is_some_and(|committee| committee.index_of(member.validator_address()).is_some())
+        })
+        .filter_map(|member| {
+            let signer = match *member.operator_address() {
+                Address::ZERO => *member.validator_address(),
+                operator => operator,
+            };
+            let balance = *balance_of.get(&signer)?;
+            let funding = funding_of(balance);
+            (funding.address_balance || funding.coins).then_some((
+                balance.0.saturating_add(balance.1),
+                signer,
+                *member.validator_address(),
+                funding,
+            ))
+        })
+        .max();
+    let call_package = reader
+        .active_package()
+        .map_or(network.ids.package_id, |(id, _)| id);
+    match proposer {
+        Some((_, signer, validator_address, funding)) => match before(
+            advisory_deadline,
+            retry(advisory_deadline, || {
+                cli_proposal_as(network, &client, call_package, validator_address, signer)
+            }),
+        )
+        .await
+        {
+            Ok(draft) => advisory.push(Job {
+                path: CREATE_PROPOSAL_FROM_THE_CLI_AS_MEMBER,
+                signer,
+                funding,
+                grading: Grading::Warns,
+                aborts: NO_ABORTS,
+                draft,
+            }),
+            Err(e) => warnings.push(format!(
+                "{CREATE_PROPOSAL_FROM_THE_CLI_AS_MEMBER} not drafted: {e:#}"
+            )),
+        },
+        None => warnings.push(
+            "no current committee member's signer was read as funded, so the CLI's proposal \
+             creation went unchecked"
+                .to_owned(),
+        ),
     }
     if !coin_only_bootstrap {
         match before(advisory_deadline, coin_holder(&client, advisory_deadline)).await {
