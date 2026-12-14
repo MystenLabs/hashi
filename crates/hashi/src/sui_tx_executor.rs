@@ -493,12 +493,14 @@ fn is_tob_bucket_abort(e: &anyhow::Error) -> bool {
 /// for [`TxMode::Execute`] — the serialize and dry-run paths need only the
 /// sender address (no private key), which is what lets us produce an unsigned
 /// transaction for a multisig sender.
+#[allow(clippy::too_many_arguments)]
 pub async fn finalize(
     client: &mut Client,
     signer: Option<&SimpleKeypair>,
     builder: TransactionBuilder,
     sender: Option<Address>,
     gas: &GasOverrides,
+    caller: draft_check::Caller,
     mode: TxMode,
     timeout: Duration,
 ) -> anyhow::Result<TxOutcome> {
@@ -518,7 +520,7 @@ pub async fn finalize(
     if matches!(mode, TxMode::Execute) && signer.is_none() {
         return Err(no_keypair().into());
     }
-    let transaction = checked_cli_transaction(client, builder, sender, gas, None)
+    let transaction = checked_cli_transaction(client, builder, sender, gas, caller, None)
         .await
         .map_err(TxFailure::NotSubmitted)?;
 
@@ -551,9 +553,10 @@ pub async fn checked_cli_transaction(
     builder: TransactionBuilder,
     sender: Address,
     gas: &GasOverrides,
+    caller: draft_check::Caller,
     chain: Option<Digest>,
 ) -> anyhow::Result<Transaction> {
-    let draft = draft_check::Draft::new(builder, sender, draft_check::Caller::Cli)?.with_gas(*gas);
+    let draft = draft_check::Draft::new(builder, sender, caller)?.with_gas(*gas);
     let service_info = client
         .ledger_client()
         .get_service_info(GetServiceInfoRequest::default())
@@ -592,7 +595,7 @@ async fn checked_transaction(
             tracing::warn!(
                 coins,
                 sender = %draft.sender(),
-                "refusing a node call that the simulation paid with coins"
+                "refusing a transaction that the simulation paid with coins"
             );
             return Err(refusal.into());
         }
@@ -3365,9 +3368,26 @@ pub async fn sweep_to_address_balance(
     metrics: Option<&Metrics>,
     occasion: SweepOccasion,
 ) -> anyhow::Result<usize> {
-    let signer = config.operator_private_key()?;
+    sweep_key_to_address_balance(
+        client,
+        &config.operator_private_key()?,
+        config.sui_chain_digest()?,
+        || onchain_state.latest_checkpoint_epoch(),
+        metrics,
+        occasion,
+    )
+    .await
+}
+
+pub async fn sweep_key_to_address_balance(
+    client: &mut Client,
+    signer: &SimpleKeypair,
+    chain_id: Digest,
+    checkpoint_epoch: impl Fn() -> u64,
+    metrics: Option<&Metrics>,
+    occasion: SweepOccasion,
+) -> anyhow::Result<usize> {
     let sender = signer.verifying_key().derive_address();
-    let chain_id = config.sui_chain_digest()?;
 
     // First we need to sweep any SUI into the account's AB so that subsequent txn can all be done
     // in parallel, using its AB to pay for gas fees.
@@ -3394,15 +3414,7 @@ pub async fn sweep_to_address_balance(
     let mut bootstrap_failed = false;
     // Bootstrap its AB from coins that pay their own gas, then merge the rest.
     if balance.address_balance() < SWEEP_BOOTSTRAP_MIST {
-        match bootstrap(
-            client,
-            &signer,
-            chain_id,
-            onchain_state.latest_checkpoint_epoch(),
-            metrics,
-        )
-        .await
-        {
+        match bootstrap(client, signer, chain_id, checkpoint_epoch(), metrics).await {
             Ok(Some(consumed)) => swept += consumed,
             Ok(None) => {}
             Err(e) if matches!(e.downcast_ref(), Some(TxFailure::Submit(_))) => return Err(e),
@@ -3426,10 +3438,10 @@ pub async fn sweep_to_address_balance(
         swept += to_merge.len();
         let (consumed, coin_paid) = execute_sweep(
             client,
-            &signer,
+            signer,
             sweep_merge(sender, to_merge),
             chain_id,
-            onchain_state.latest_checkpoint_epoch(),
+            checkpoint_epoch(),
             metrics,
         )
         .await?;
@@ -4446,6 +4458,7 @@ mod tests {
             TransactionBuilder::new(),
             None,
             &GasOverrides::default(),
+            draft_check::Caller::Cli,
             TxMode::Execute,
             Duration::from_secs(5),
         )
@@ -4677,6 +4690,7 @@ mod tests {
                     abort_reconfig(),
                     None,
                     &GasOverrides::default(),
+                    draft_check::Caller::Cli,
                     mode,
                     Duration::from_secs(5),
                 )
@@ -4760,6 +4774,7 @@ mod tests {
             abort_reconfig(),
             sender,
             &GasOverrides::default(),
+            draft_check::Caller::Cli,
             None,
         )
         .await
@@ -4776,6 +4791,7 @@ mod tests {
             abort_reconfig(),
             sender,
             &GasOverrides::default(),
+            draft_check::Caller::Cli,
             Some(other_chain),
         )
         .await

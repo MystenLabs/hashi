@@ -34,6 +34,7 @@ pub enum Caller {
     Node,
     Sweep,
     Cli,
+    Pause,
 }
 
 #[derive(Clone)]
@@ -151,7 +152,7 @@ pub enum Refusal {
     PriceChanged { set: u64, simulated: u64 },
     #[error("simulation changed the gas budget from {set} to {simulated}")]
     BudgetChanged { set: u64, simulated: u64 },
-    #[error("simulation paid a node call with {0} coin objects instead of the address balance")]
+    #[error("simulation paid with {0} coin objects instead of the address balance")]
     CoinPayment(usize),
     #[error("gas price {0} is above the ceiling of {MAX_GAS_PRICE}")]
     PriceAboveCeiling(u64),
@@ -276,7 +277,7 @@ pub fn check(
     {
         return Err(Refusal::WindowStartsLate { start, epoch });
     }
-    if draft.caller == Caller::Node && !gas.objects.is_empty() {
+    if matches!(draft.caller, Caller::Node | Caller::Pause) && !gas.objects.is_empty() {
         return Err(Refusal::CoinPayment(gas.objects.len()));
     }
     Ok(())
@@ -509,6 +510,10 @@ mod tests {
         coin_paid.gas_payment.objects = vec![coin()];
         assert_eq!(
             check(&draft, CHAIN, Some(4), &coin_paid),
+            Err(Refusal::CoinPayment(1))
+        );
+        assert_eq!(
+            check(&drafted_by(Caller::Pause), CHAIN, Some(4), &coin_paid),
             Err(Refusal::CoinPayment(1))
         );
         let mut overpriced = coin_paid.clone();

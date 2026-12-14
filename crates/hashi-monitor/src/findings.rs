@@ -11,7 +11,8 @@
 //! - Every finding needs an operator action. A condition that needs no
 //!   action is not a finding.
 //! - Every operator must act on an essential finding. It shows a loss of
-//!   Bitcoin backing, a broken protocol rule, or a check that cannot run.
+//!   Bitcoin backing, a broken protocol rule, or a check or a pause that
+//!   cannot run.
 //!   An event that comes before the event it depends on breaks a rule.
 //! - Only the Hashi team can act on the other findings. They show a delay or
 //!   a fault that moves no Bitcoin. `AlertMode` decides if they alert.
@@ -29,6 +30,7 @@ use crate::domain::SuiDepositApprovedEvent;
 use crate::domain::SuiDepositRequestedEvent;
 use crate::domain::UtxoOrigin;
 use crate::domain::WithdrawalEventType;
+use crate::pause::PAUSE_KEY_MIN_ADDRESS_BALANCE_MIST;
 use crate::time::human_duration;
 use crate::time::human_timestamp_delta;
 use crate::time::utc_timestamp;
@@ -150,6 +152,16 @@ pub enum DepositUnbackedReason {
     /// approval. A node that peers withhold blocks from gives this, so it does
     /// not autopause.
     NotFound,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PauseKeyUnusableReason {
+    Unreadable,
+    Underfunded {
+        address: Address,
+        address_balance: u64,
+        coin_balance: u64,
+    },
 }
 
 /// Findings emitted by the monitor.
@@ -291,6 +303,12 @@ pub enum MonitorFinding {
         last_saved: UnixSeconds,
         limit_secs: u64,
     },
+    /// A pause key can't pay for a create and an execute at the pause gas
+    /// price, so a pause can't count on it.
+    PauseKeyUnusable {
+        validator: Address,
+        reason: PauseKeyUnusableReason,
+    },
 }
 
 impl MonitorFinding {
@@ -343,6 +361,7 @@ impl MonitorFinding {
             | Self::HbtcSupplyExceedsPool { .. }
             | Self::SourceStale { .. }
             | Self::SnapshotStale { .. }
+            | Self::PauseKeyUnusable { .. }
             | Self::GuardianInconsistency(_) => true,
         }
     }
@@ -386,6 +405,7 @@ impl MonitorFinding {
             | Self::HbtcSupplyExceedsPool { .. }
             | Self::SourceStale { .. }
             | Self::SnapshotStale { .. }
+            | Self::PauseKeyUnusable { .. }
             | Self::GuardianClockSkew { .. }
             | Self::GuardianInconsistency(_) => false,
         }
@@ -409,6 +429,7 @@ impl MonitorFinding {
             Self::HbtcSupplyExceedsPool { .. } => "HbtcSupplyExceedsPool",
             Self::SourceStale { .. } => "SourceStale",
             Self::SnapshotStale { .. } => "SnapshotStale",
+            Self::PauseKeyUnusable { .. } => "PauseKeyUnusable",
             Self::GuardianClockSkew { .. } => "GuardianClockSkew",
             Self::GuardianInconsistency(_) => "GuardianInconsistency",
         }
@@ -712,6 +733,22 @@ impl fmt::Display for MonitorFinding {
                 "SnapshotStale(last_saved={}, limit={})",
                 utc_timestamp(*last_saved),
                 human_duration(*limit_secs),
+            ),
+            Self::PauseKeyUnusable {
+                validator,
+                reason: PauseKeyUnusableReason::Unreadable,
+            } => write!(f, "PauseKeyUnusable(Unreadable, validator={validator})"),
+            Self::PauseKeyUnusable {
+                validator,
+                reason:
+                    PauseKeyUnusableReason::Underfunded {
+                        address,
+                        address_balance,
+                        coin_balance,
+                    },
+            } => write!(
+                f,
+                "PauseKeyUnusable(Underfunded, validator={validator}, address={address}, address_balance_mist={address_balance}, required_mist={PAUSE_KEY_MIN_ADDRESS_BALANCE_MIST}, coin_balance_mist={coin_balance})"
             ),
             Self::GuardianClockSkew {
                 session_id,

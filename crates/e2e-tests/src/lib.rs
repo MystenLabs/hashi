@@ -92,6 +92,10 @@ impl TestNetworks {
         &self.sui_network
     }
 
+    pub fn sui_network_mut(&mut self) -> &mut SuiNetworkHandle {
+        &mut self.sui_network
+    }
+
     pub fn hashi_network(&self) -> &HashiNetwork {
         &self.hashi_network
     }

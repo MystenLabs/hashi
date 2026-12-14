@@ -10,6 +10,7 @@ use hashi::cli::config::CliConfig;
 use hashi::cli::upgrade::extract_proposal_id_from_response;
 use hashi::onchain::types::ProposalType;
 use hashi::sui_tx_executor::TxOutcome;
+use hashi::sui_tx_executor::draft_check::Caller;
 use sui_sdk_types::Address;
 
 use crate::config::Config;
@@ -96,14 +97,23 @@ pub async fn initiate_pause(config: &Config) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+// Well above the reference price, so ordinary traffic on the Hashi object,
+// nodes' included, can't delay a pause step.
+pub const PAUSE_GAS_PRICE: u64 = 100_000;
+// About 5 times a pause step's cost at PAUSE_GAS_PRICE, measured on testnet.
+pub const PAUSE_GAS_BUDGET: u64 = 500_000_000;
+// A create's and an execute's budgets, since any key may end up creating.
+pub const PAUSE_KEY_MIN_ADDRESS_BALANCE_MIST: u64 = 2 * PAUSE_GAS_BUDGET;
+
 const TX_OPTIONS: TxOptions = TxOptions {
-    gas_budget: None,
+    gas_budget: Some(PAUSE_GAS_BUDGET),
     skip_confirm: true,
     dry_run: false,
     serialize_unsigned: false,
     sender: None,
     gas_object: None,
-    gas_price: None,
+    gas_price: Some(PAUSE_GAS_PRICE),
+    caller: Caller::Pause,
 };
 
 /// A client that signs with `operator`'s key and acts for its validator.
@@ -154,9 +164,20 @@ async fn vote(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use e2e_tests::TestNetworksBuilder;
     use hashi_types::move_types::ConfigValue;
+    use sui_rpc::Client;
+    use sui_rpc::field::FieldMask;
+    use sui_rpc::field::FieldMaskUtil;
+    use sui_rpc::proto::sui::rpc::v2::GetCheckpointRequest;
+    use sui_rpc::proto::sui::rpc::v2::GetServiceInfoRequest;
+    use sui_sdk_types::Command;
+    use sui_sdk_types::GasPayment;
+    use sui_sdk_types::Transaction;
+    use sui_sdk_types::TransactionKind;
 
     use crate::config::PauseConfig;
 
@@ -208,6 +229,7 @@ mod tests {
             pause_operators.push(PauseOperator {
                 validator_address: node.validator_address()?,
                 key_path,
+                sweep: false,
             });
         }
         let mut config = Config::for_tests();
@@ -227,7 +249,22 @@ mod tests {
         };
         let before = HashiClient::new(&read_config).await?;
         assert!(!before.onchain_state().state().hashi().config.paused());
+        let mut client =
+            hashi::sui_rpc_client::new_sui_rpc_client(&networks.sui_network().rpc_url)?;
+        let first_checkpoint = client
+            .ledger_client()
+            .get_service_info(GetServiceInfoRequest::default())
+            .await?
+            .into_inner()
+            .checkpoint_height();
         assert!(initiate_pause(&config).await?);
+        let steps = pause_steps(&mut client, first_checkpoint, expected_votes + 1).await?;
+        assert!(
+            steps.iter().all(|payment| payment.price == PAUSE_GAS_PRICE
+                && payment.budget == PAUSE_GAS_BUDGET
+                && payment.objects.is_empty()),
+            "{steps:?}"
+        );
         let paused = HashiClient::new(&read_config).await?;
         assert!(paused.onchain_state().state().hashi().config.paused());
         let executed = paused.fetch_executed_proposals();
@@ -243,5 +280,43 @@ mod tests {
         config.pause.as_mut().unwrap().operators.clear();
         assert!(!initiate_pause(&config).await?);
         Ok(())
+    }
+
+    async fn pause_steps(
+        client: &mut Client,
+        mut checkpoint: u64,
+        count: usize,
+    ) -> anyhow::Result<Vec<GasPayment>> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let mut steps = Vec::new();
+        while steps.len() < count {
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "found {} of {count} pause steps",
+                steps.len()
+            );
+            let request = GetCheckpointRequest::by_sequence_number(checkpoint)
+                .with_read_mask(FieldMask::from_paths(["transactions.transaction.bcs"]));
+            let Ok(response) = client.ledger_client().get_checkpoint(request).await else {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            };
+            for executed in response.into_inner().checkpoint().transactions() {
+                let transaction = executed.transaction().bcs().deserialize::<Transaction>()?;
+                let TransactionKind::ProgrammableTransaction(ptb) = &transaction.kind else {
+                    continue;
+                };
+                if ptb.commands.iter().any(|command| {
+                    matches!(command, Command::MoveCall(call)
+                        if call.module.as_str() == "emergency_pause"
+                            || (call.module.as_str() == "proposal"
+                                && call.function.as_str() == "vote"))
+                }) {
+                    steps.push(transaction.gas_payment);
+                }
+            }
+            checkpoint += 1;
+        }
+        Ok(steps)
     }
 }
