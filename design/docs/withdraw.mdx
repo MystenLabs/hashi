@@ -74,7 +74,7 @@ described in [Broadcast](#broadcast).
 The time from request to settlement depends mainly on these stages:
 
 - **Batching**: the leader waits until a request has been waiting for roughly
-  5 minutes since its submission, a threshold number of approved requests
+  5 minutes since it was submitted, a threshold number of approved requests
   have accumulated, or the rate limiter can't fit the next request, whichever
   comes first. A request can wait longer if the Guardian's rate limiter is out
   of capacity, and Hashi never processes a request larger than the bucket's
@@ -180,8 +180,8 @@ graph LR
 The leader batches multiple approved requests into a single Bitcoin
 transaction to amortize the fixed transaction overhead across users. The
 leader waits for approved requests to buffer up before constructing a
-transaction, until a request has been waiting for roughly 5 minutes since it
-was submitted, a threshold number of approved requests have accumulated, or
+transaction, until a request has been waiting for roughly 5 minutes since it was submitted, a
+threshold number of approved requests have accumulated, or
 the Guardian's token-bucket rate limiter (described below) can't fit the next
 request, whichever comes first. This
 balances latency for individual users against efficiency for the protocol.
@@ -351,3 +351,15 @@ A withdrawal request does not expire. A request that never collects a quorum of 
 - You cancel it.
 
 To recover the `hBTC`, call `hashi::withdraw::cancel_withdrawal` after the cancellation cooldown elapses. The contract destroys the request and returns the full balance.
+
+## Guardian rate limiter
+
+The Guardian's rate limiter is a token bucket measured in sats. Its configuration has 2 values: `refill_rate`, in sats per second, and `max_bucket_capacity`, in sats. Tokens refill linearly over time, so the available capacity is the stored tokens plus the refill since the last update, up to the maximum capacity. Operators set both values when they provision the Guardian. A Guardian rotation only raises the limiter, because a lower capacity can strand a committed batch. Each Hashi node keeps a local emulator of the limiter and adopts a changed policy when the Guardian installs one.
+
+## What happens to UTXOs of a stuck withdrawal?
+
+A UTXO that a pending withdrawal locks has no unlock path. It stays reserved by that withdrawal until `confirm_withdrawal` moves it to spent, so the same withdrawal must eventually spend it. The withdrawal's unconfirmed change outputs stay in the pool as pending records and remain available for coin selection, which lets later withdrawals chain from them before the parent confirms. The leader can rebuild the fully signed transaction from the onchain `WithdrawalTransaction` data. The Hashi monitor reports `WithdrawalStuck` when the Bitcoin confirmation is missing 1 day after the signature.
+
+## How does the leader broadcast a withdrawal?
+
+Hashi nodes broadcast automatically, so no user command is involved. The leader rebuilds the fully signed transaction from the onchain `WithdrawalTransaction` data and sends it to Bitcoin Core through the `send_raw_transaction` RPC. To broadcast a child transaction together with its parents, the leader uses `submit_package`, with the child last. No Move function broadcasts the transaction. If Bitcoin Core returns RPC error -27 because the outputs are already confirmed, the node treats the broadcast as successful. After the required confirmations, the leader collects a confirmation certificate from committee members through `SignWithdrawalConfirmation` and submits `hashi::withdraw::confirm_withdrawal`.
