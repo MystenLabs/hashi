@@ -185,6 +185,7 @@ pub async fn publish_package(
         builder,
         sender,
         &crate::sui_tx_executor::GasOverrides::default(),
+        crate::sui_tx_executor::draft_check::Caller::Cli,
         None,
     )
     .await?;
@@ -347,6 +348,7 @@ pub async fn build_finish_publish_tx(
         builder,
         sender,
         &crate::sui_tx_executor::GasOverrides::default(),
+        crate::sui_tx_executor::draft_check::Caller::Cli,
         Some(sui_chain_id.parse()?),
     )
     .await

@@ -23,8 +23,8 @@ Move cannot see.
   count in the pool value.
 - **The guardian.** Each withdrawal log has a `seq` that the guardian's
   limiter takes once, in order. A repeat, a gap, or a jump is a finding.
-- **Itself.** A source that falls behind, or a snapshot that cannot be saved,
-  is a finding.
+- **Itself.** A source that falls behind, a snapshot that cannot be saved, or
+  a pause key that cannot pay is a finding.
 
 The module headers in `src/` give the details of each check.
 
@@ -40,7 +40,7 @@ key `alert_mode` picks the findings that alert:
   WARN log lines `monitor finding`, and they do not set the metric.
 
 Every operator must act on an essential finding. It shows a loss of Bitcoin
-backing, a broken protocol rule, or a check that cannot run. An event that
+backing, a broken protocol rule, or a check or a pause that cannot run. An event that
 comes before the event it depends on breaks a rule. Only the Hashi team can
 act on the other findings. They show a delay or a fault that moves no Bitcoin.
 
@@ -61,8 +61,9 @@ act on the other findings. They show a delay or a fault that moves no Bitcoin.
 | `GuardianInconsistency` | Yes | Two logs for one `seq`, a missing `seq`, a skip of more than 10 seqs, or a log with an output address that the monitor cannot read. |
 | `GuardianClockSkew` | No | A guardian log's signed time differs from S3's time by more than 30 s. The cause is the guardian's clock or a slow S3 write. |
 | `BtcRpcInconsistency` | Yes | A Bitcoin answer contradicts an earlier one: a lying node or a reorg. |
-| `SourceStale` | Yes | Sui, the guardian, or Bitcoin is checked more than 3 hours behind, no daily pool check succeeded for 27 hours, or no hBTC supply read succeeded for 3 hours. |
+| `SourceStale` | Yes | Sui, the guardian, or Bitcoin is checked more than 3 hours behind, no daily pool check succeeded for 27 hours, no hBTC supply read succeeded for 3 hours, or no pause key check succeeded for 3 hours. |
 | `SnapshotStale` | Yes | No snapshot save has succeeded for 12 hours. |
+| `PauseKeyUnusable` | Yes | A pause key can't be read, or holds under 1 SUI in its address balance. See [Pause key balances](#pause-key-balances). |
 
 ## Running the monitor
 
@@ -148,19 +149,34 @@ report false findings.
 Configure `pause` to allow the monitor to pause the bridge.
 
 - `pause.transaction_rpc_url`: fullnode endpoint for reading governance state
-  and submitting pause transactions.
+  and the pause keys' balances, and for submitting pause transactions and
+  sweeps.
 - `pause.object_id`: Hashi object used for pause transactions.
   Defaults to `HASHI_MAINNET_OBJECT_ID`; set it for other deployments.
 - `pause.operators`: the validators the monitor votes for, each with
   `validator_address` and `key_path`, its operator key file. The monitor
   votes for that validator directly, so another validator that delegates to
   the same key cannot block it. Each operator is used once; one that fails
-  is skipped.
+  is skipped. `sweep` is optional; see
+  [Pause key balances](#pause-key-balances).
 - `pause.autopause`: set to `true` to enable autopause. Defaults to `false`.
 
 `hashi_monitor::pause::initiate_pause` proposes, approves, and executes a pause,
 then confirms the on-chain paused flag. An already-paused bridge is a no-op.
 Calling it without `pause` configured returns a configuration error.
+
+### Pause key balances
+
+Each pause step bids 100,000 MIST per gas unit with a 0.5 SUI budget, and pays
+only from its key's address balance. Keep at least 1 SUI there, enough for a
+create and an execute. The monitor checks every 5 minutes and reports a key
+below that, or one it can't read, as `PauseKeyUnusable`.
+
+Coins count only once they are in the address balance. A node moves its key's
+coins there every 10 minutes, so keep a margin for its own calls. Set
+`sweep: true` on a key nothing else signs with, not even another monitor, and
+the monitor does the same. For any other key, deposit with
+`0x2::coin::send_funds`.
 
 ### Autopause
 

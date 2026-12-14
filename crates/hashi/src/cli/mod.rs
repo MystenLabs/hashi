@@ -789,6 +789,8 @@ pub struct TxOptions {
     pub gas_object: Option<sui_sdk_types::Address>,
     /// Gas price override in MIST/unit (`None` => reference price).
     pub gas_price: Option<u64>,
+    /// Whose rules the pre-sign check applies, such as whether coins may pay.
+    pub caller: crate::sui_tx_executor::draft_check::Caller,
 }
 
 impl TxOptions {
@@ -869,6 +871,7 @@ mod tx_options_tests {
             sender: None,
             gas_object: None,
             gas_price: None,
+            caller: crate::sui_tx_executor::draft_check::Caller::Cli,
         }
     }
 
@@ -1189,6 +1192,7 @@ pub async fn run(opts: CliGlobalOpts, command: CliCommand) -> anyhow::Result<()>
         sender,
         gas_object,
         gas_price: opts.gas_price,
+        caller: crate::sui_tx_executor::draft_check::Caller::Cli,
     };
 
     match command {
@@ -1834,6 +1838,7 @@ pub async fn run_publish(opts: PublishOpts) -> anyhow::Result<()> {
             builder,
             sender,
             &crate::sui_tx_executor::GasOverrides::default(),
+            crate::sui_tx_executor::draft_check::Caller::Cli,
             None,
         )
         .await?;

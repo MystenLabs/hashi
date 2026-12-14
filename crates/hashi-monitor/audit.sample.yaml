@@ -69,5 +69,8 @@ btc:
 #   operators:
 #     - validator_address: "0x0000000000000000000000000000000000000000000000000000000000000000"
 #       key_path: "/path/to/operator.key"
+#       # Only for a key nothing else signs with: the monitor then sweeps its
+#       # coins into its address balance every 10 minutes.
+#       # sweep: true
 #   # Pause the bridge when a finding that autopauses is reported.
 #   autopause: true

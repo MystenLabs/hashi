@@ -61,7 +61,8 @@ pub struct PauseConfig {
     /// Hashi shared object used for pause transactions.
     /// Omit to use the published mainnet Hashi object.
     pub object_id: Option<sui_sdk_types::Address>,
-    /// The validators the monitor votes for, each with a funded operator key.
+    /// The validators the monitor votes for, each with an operator key that
+    /// pays from its address balance.
     pub operators: Vec<PauseOperator>,
     /// Pause Hashi when a finding that autopauses is reported.
     #[serde(default)]
@@ -80,8 +81,12 @@ impl PauseConfig {
 pub struct PauseOperator {
     /// The validator to vote for, so another validator's delegation cannot block the key.
     pub validator_address: sui_sdk_types::Address,
-    /// Its operator key file, loaded only when pausing.
+    /// Its operator key file.
     pub key_path: PathBuf,
+    /// Sweep the key's coins into its address balance every 10 minutes. Set it
+    /// only for a key nothing else signs with.
+    #[serde(default)]
+    pub sweep: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]

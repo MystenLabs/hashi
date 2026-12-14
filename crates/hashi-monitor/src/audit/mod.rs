@@ -25,10 +25,12 @@
 //!       This step is first, so each later step sees only open machines and a current pool.
 //!    2. Check Bitcoin when the daily pool check is due.
 //!    3. Check that the UTXO pool backs the hBTC supply.
-//!    4. Report timing violations and stalled deposit approvals, and judge suspect spends. These have no order rule.
-//!    5. Report a source, the daily pool check, or the hBTC supply read that is behind its limit.
-//!       This step comes after steps 2 and 3, so a check that succeeds in this tick is not stale.
-//!    6. Save the snapshot once `SNAPSHOT_SAVE_INTERVAL` seconds have passed since the last save.
+//!    4. Report the pause keys the pause key task last found unable to pay. See `crate::pause_keys`.
+//!    5. Report timing violations and stalled deposit approvals, and judge suspect spends. These have no order rule.
+//!    6. Report a source, the daily pool check, the hBTC supply read, or the pause key check that
+//!       is behind its limit. This step comes after steps 2 and 3, so a check that succeeds in
+//!       this tick is not stale.
+//!    7. Save the snapshot once `SNAPSHOT_SAVE_INTERVAL` seconds have passed since the last save.
 //!       Then report a save that is behind its limit. This step is last.
 //! 7. Check Bitcoin at the first maintenance tick. Repeat successful pool checks after `UTXO_CHECK_INTERVAL` seconds.
 //! 8. Judge suspect spends after the Sui cursor passes the Bitcoin lookup time.
@@ -57,6 +59,7 @@ use crate::metrics::SOURCE_BTC;
 use crate::metrics::SOURCE_GUARDIAN;
 use crate::metrics::SOURCE_SNAPSHOT;
 use crate::metrics::SOURCE_SUI;
+use crate::pause_keys::PauseKeyCheck;
 use crate::rpc::PollCursor;
 use crate::rpc::guardian::GuardianCursor;
 use crate::rpc::sui::package_genesis;
@@ -78,6 +81,7 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::time::Duration;
 use sui_sdk_types::Address;
+use tokio::sync::watch;
 
 mod approval_checks;
 mod autopause;
@@ -106,6 +110,9 @@ const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// How often the snapshot is saved, in seconds. A restart replays the
 /// history since the last save and reports its findings again.
 const SNAPSHOT_SAVE_INTERVAL: u64 = 60 * 60;
+
+/// The `SourceStale` source name of the pause key check.
+const SOURCE_PAUSE_KEYS: &str = "pause_keys";
 
 /// How long snapshot saves may fail before a `SnapshotStale` finding, in
 /// seconds. A failed save costs only a longer replay at the next restart.
@@ -170,6 +177,8 @@ pub struct Auditor {
     hbtc_supply_above_pool_since: Option<UnixSeconds>,
     /// When the hBTC supply was last read. Startup reads it.
     last_hbtc_supply_read: UnixSeconds,
+    /// The pause key task's latest check. `None` without pause operators.
+    pause_key_check: Option<watch::Receiver<PauseKeyCheck>>,
     /// Move's time of the latest Sui `DepositApproved`.
     last_deposit_approval: Option<UnixSeconds>,
     /// The running or last autopause. See `autopause`.
@@ -183,6 +192,7 @@ impl Auditor {
         cfg: &Config,
         metrics: Arc<MonitorMetrics>,
         store: SnapshotStore,
+        pause_key_check: Option<watch::Receiver<PauseKeyCheck>>,
     ) -> anyhow::Result<Self> {
         let (state, pool) = match this_deployments(cfg, store.load().await?)? {
             Some(snapshot) => {
@@ -235,6 +245,7 @@ impl Auditor {
             last_snapshot_save: 0,
             hbtc_supply_above_pool_since: None,
             last_hbtc_supply_read: 0,
+            pause_key_check,
             last_deposit_approval: None,
             pause_task: None,
         };
@@ -487,13 +498,36 @@ impl Auditor {
         self.report_findings("deposits", stall.as_slice());
     }
 
-    /// Report a source, the daily pool check, or the hBTC supply read that is behind its limit.
+    /// Report a source, the daily pool check, the hBTC supply read, or the pause key check that
+    /// is behind its limit.
     fn check_staleness(&mut self) {
         let now = now_timestamp_secs();
         let mut stale = self.rpc_pollers.stale_sources(now);
         stale.extend(self.stale_pool_check(now));
         stale.extend(self.stale_hbtc_supply(now));
+        stale.extend(self.stale_pause_keys(now));
         self.report_findings("progress", &stale);
+    }
+
+    fn check_pause_keys(&mut self) {
+        let findings = self
+            .pause_key_check
+            .as_ref()
+            .map(|check| check.borrow().findings.clone())
+            .unwrap_or_default();
+        self.report_findings("pause_keys", &findings);
+    }
+
+    fn stale_pause_keys(&self, now: UnixSeconds) -> Option<MonitorFinding> {
+        let read_through = self.pause_key_check.as_ref()?.borrow().read_through;
+        let checked_through = read_through.max(self.started_at);
+        (now.saturating_sub(checked_through) > rpc_pollers::SOURCE_STALE_LIMIT).then_some(
+            MonitorFinding::SourceStale {
+                source: SOURCE_PAUSE_KEYS,
+                checked_through,
+                limit_secs: rpc_pollers::SOURCE_STALE_LIMIT,
+            },
+        )
     }
 
     /// Save once `SNAPSHOT_SAVE_INTERVAL` has passed, then report a stale save.
@@ -512,6 +546,7 @@ impl Auditor {
         self.gc_and_update_pool();
         self.check_utxo_pool_if_due();
         self.check_hbtc_supply().await;
+        self.check_pause_keys();
         // These have no order rule.
         self.check_timing();
         self.check_deposit_approvals();
@@ -693,6 +728,7 @@ mod tests {
             last_snapshot_save: approved_at,
             hbtc_supply_above_pool_since: None,
             last_hbtc_supply_read: approved_at,
+            pause_key_check: None,
             last_deposit_approval: None,
             pause_task: None,
         }
@@ -910,6 +946,7 @@ mod tests {
             last_snapshot_save: cursor,
             hbtc_supply_above_pool_since: None,
             last_hbtc_supply_read: cursor,
+            pause_key_check: None,
             last_deposit_approval: None,
             pause_task: None,
         }
