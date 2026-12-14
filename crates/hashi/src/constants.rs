@@ -91,6 +91,20 @@ pub fn sui_network_name(chain_id: &str) -> &'static str {
     }
 }
 
+const PUBLIC_SUI_MAINNET_HOSTS: &[&str] = &["fullnode.mainnet.sui.io", "mysten-rpc.mainnet.sui.io"];
+
+pub fn is_public_sui_mainnet_endpoint(chain_id: &str, sui_rpc: &str) -> bool {
+    chain_id == SUI_MAINNET_CHAIN_ID
+        && sui_rpc
+            .parse::<http::Uri>()
+            .ok()
+            .and_then(|uri| {
+                uri.host()
+                    .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+            })
+            .is_some_and(|host| PUBLIC_SUI_MAINNET_HOSTS.contains(&host.as_str()))
+}
+
 /// Refuse a Sui chain / Bitcoin chain pairing the protocol never deploys:
 /// Bitcoin mainnet if and only if Sui mainnet. On Sui mainnet anything but
 /// Bitcoin mainnet would mint a real `hashi::btc` against free signet or
@@ -176,6 +190,40 @@ mod tests {
     use crate::btc_monitor::config::Network;
     use crate::btc_monitor::config::network_from_chain_id;
     use sui_sdk_types::StructTag;
+
+    #[test]
+    fn only_a_mainnet_node_on_a_shared_endpoint_is_flagged() {
+        for sui_rpc in [
+            "https://fullnode.mainnet.sui.io:443",
+            "https://fullnode.mainnet.sui.io",
+            "https://FULLNODE.Mainnet.sui.io:443/",
+            "https://fullnode.mainnet.sui.io.:443",
+            "https://mysten-rpc.mainnet.sui.io:443",
+        ] {
+            assert!(
+                is_public_sui_mainnet_endpoint(SUI_MAINNET_CHAIN_ID, sui_rpc),
+                "{sui_rpc}"
+            );
+            assert!(
+                !is_public_sui_mainnet_endpoint(SUI_TESTNET_CHAIN_ID, sui_rpc),
+                "{sui_rpc}"
+            );
+        }
+        for sui_rpc in [
+            "http://10.0.0.5:9000",
+            "http://sui-fullnode:9000",
+            "https://fullnode.mainnet.sui.io.example.com:443",
+            "https://example.com/fullnode.mainnet.sui.io",
+            "https://fullnode.testnet.sui.io:443",
+            "https://mysten-rpc.testnet.sui.io:443",
+            "not a url",
+        ] {
+            assert!(
+                !is_public_sui_mainnet_endpoint(SUI_MAINNET_CHAIN_ID, sui_rpc),
+                "{sui_rpc}"
+            );
+        }
+    }
 
     #[test]
     fn hashi_mainnet_ids_keep_their_published_values() {
