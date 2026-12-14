@@ -507,6 +507,7 @@ struct MockP2PChannel {
     current_sender: Address,
     retrieve_calls: Arc<AtomicUsize>,
     withheld_replies: AtomicUsize,
+    reply_after_a_withheld_one: Option<proto::ComplainResponse>,
 }
 
 impl MockP2PChannel {
@@ -516,6 +517,7 @@ impl MockP2PChannel {
             current_sender,
             retrieve_calls: Arc::new(AtomicUsize::new(0)),
             withheld_replies: AtomicUsize::new(0),
+            reply_after_a_withheld_one: None,
         }
     }
 
@@ -567,6 +569,11 @@ impl P2PChannel for MockP2PChannel {
         request: &ComplainRequest,
         response_limit: Option<usize>,
     ) -> ChannelResult<proto::ComplainResponse> {
+        if let Some(reply) = &self.reply_after_a_withheld_one
+            && self.withheld_replies() > 0
+        {
+            return Ok(reply.clone());
+        }
         let mut managers = self.managers.lock().unwrap();
         let manager = managers
             .get_mut(party)
@@ -17604,6 +17611,7 @@ async fn test_run_as_avid_nonce_party_recovers_via_complaint() {
 async fn skips_after_a_complaint_no_responder_answers(
     prepare_responder: impl Fn(&mut MpcManager, Address),
     prepare_victim: impl FnOnce(&TestSetup, &mut MpcManager),
+    reply_after_a_withheld_one: Option<proto::ComplainResponse>,
 ) -> (Address, Vec<LocalSkip>, usize) {
     let setup = TestSetup::new(6);
     let batch_index = 0u32;
@@ -17638,7 +17646,8 @@ async fn skips_after_a_complaint_no_responder_answers(
         prepare_responder(responder, victim);
     }
     let party = Arc::new(FairRwLock::new(victim_mgr));
-    let party_p2p = MockP2PChannel::new(nodes, victim);
+    let mut party_p2p = MockP2PChannel::new(nodes, victim);
+    party_p2p.reply_after_a_withheld_one = reply_after_a_withheld_one;
     let admitted = admitted_from_tob(&mut mock_tob, &party, batch_index, None).await;
     tokio::time::pause();
     let admission = MpcManager::run_as_avid_nonce_party(
@@ -17667,6 +17676,7 @@ async fn test_avid_party_records_a_withheld_complaint_as_the_skip_reason() {
                 ComplaintResponsePolicy::AllowList { dealers: vec![] };
         },
         |_, _| {},
+        None,
     )
     .await;
     assert_eq!(
@@ -17687,6 +17697,7 @@ async fn test_avid_party_records_a_flagged_callers_complaint_as_not_recovered() 
                 .insert(responder.mpc_config.epoch, victim);
         },
         |_, _| {},
+        None,
     )
     .await;
     assert_eq!(withheld_replies, 0);
@@ -17721,6 +17732,7 @@ async fn test_avid_party_does_not_record_a_withheld_complaint_over_its_own_misma
                 .try_sign_avid_nonce_optimistic(setup.address(0), 0, extract_optimistic(to_victim))
                 .unwrap();
         },
+        None,
     )
     .await;
     assert!(withheld_replies > 0);
@@ -17729,6 +17741,53 @@ async fn test_avid_party_does_not_record_a_withheld_complaint_over_its_own_misma
         [LocalSkip {
             dealer,
             reason: LocalSkipReason::NoOutput,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn test_avid_party_counts_a_signer_that_withheld_and_then_sent_an_unusable_response() {
+    let (dealer, skips, withheld_replies) = skips_after_a_complaint_no_responder_answers(
+        |responder, _| {
+            responder.complaint_response_policy =
+                ComplaintResponsePolicy::AllowList { dealers: vec![] };
+        },
+        |_, _| {},
+        Some(proto::ComplainResponse::default()),
+    )
+    .await;
+    assert_eq!(withheld_replies, 1);
+    assert_eq!(
+        skips,
+        [LocalSkip {
+            dealer,
+            reason: LocalSkipReason::ComplaintWithheld,
+        }]
+    );
+}
+
+#[test]
+fn test_nonce_party_phase_names_a_certified_dealer_without_an_output() {
+    let setup = TestSetup::new(6);
+    let mgr = setup.create_manager(1);
+    let outcome = MpcManager::finish_nonce_party_phase(
+        &mgr,
+        0,
+        None,
+        NoncePartyAdmission {
+            certified: HashSet::from([setup.address(0), setup.address(2)]),
+            local_skips: Vec::new(),
+        },
+        1,
+        vec![setup.address(0)],
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        outcome.local_skips,
+        [LocalSkip {
+            dealer: setup.address(2),
+            reason: LocalSkipReason::Unmaterialised,
         }]
     );
 }
