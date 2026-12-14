@@ -1447,15 +1447,23 @@ impl MpcManager {
         dealers: Vec<Address>,
         outputs: Vec<batch_avss_avid::ReceiverOutput>,
     ) -> MpcResult<NoncePartyOutcome> {
-        let mut unmaterialised: Vec<Address> = admission
-            .certified
-            .iter()
-            .filter(|dealer| {
-                !dealers.contains(dealer)
-                    && !Self::dealer_deals_nothing(&mgr.committee, &mgr.mpc_config.nodes, dealer)
-            })
-            .copied()
-            .collect();
+        let mut unmaterialised: Vec<Address> = if dealers.len() == admission.certified.len() {
+            Vec::new()
+        } else {
+            admission
+                .certified
+                .iter()
+                .filter(|dealer| {
+                    !dealers.contains(dealer)
+                        && !Self::dealer_deals_nothing(
+                            &mgr.committee,
+                            &mgr.mpc_config.nodes,
+                            dealer,
+                        )
+                })
+                .copied()
+                .collect()
+        };
         unmaterialised.sort();
         let mut local_skips = admission.local_skips;
         local_skips.extend(unmaterialised.iter().map(|&dealer| LocalSkip {
@@ -4200,6 +4208,7 @@ impl MpcManager {
                 .await
             };
             let Some((response, output)) = result else {
+                withheld += usize::from(withheld_on_some_try);
                 continue;
             };
             verified.push(response);
