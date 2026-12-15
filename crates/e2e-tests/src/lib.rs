@@ -265,6 +265,11 @@ impl TestNetworksBuilder {
         self
     }
 
+    pub fn with_verified_sui_clock_enforced(mut self) -> Self {
+        self.hashi_builder = self.hashi_builder.with_verified_sui_clock_enforced();
+        self
+    }
+
     /// Route the given node's Sui RPC connection through a severable
     /// proxy (`hashi_network.sui_rpc_proxy()`), so a test can simulate a
     /// fullnode outage for that node alone.
@@ -1674,7 +1679,7 @@ mod tests {
         let ids = test_networks.hashi_network().ids();
 
         let (state, _service) =
-            hashi::onchain::OnchainState::new(sui_rpc_url, ids, None, None, None).await?;
+            hashi::onchain::OnchainState::new(sui_rpc_url, ids, None, None, None, None).await?;
 
         assert_eq!(state.state().hashi().committees.committees().len(), 1);
         assert_eq!(state.state().hashi().committees.members().len(), 1);
@@ -1774,7 +1779,7 @@ mod tests {
         let sui_rpc_url = &test_networks.sui_network().rpc_url;
         let ids = test_networks.hashi_network().ids();
         let (state, _service) =
-            hashi::onchain::OnchainState::new(sui_rpc_url, ids, None, None, None).await?;
+            hashi::onchain::OnchainState::new(sui_rpc_url, ids, None, None, None, None).await?;
         assert!(
             !state.deposit_requests().is_empty(),
             "The bootstrap scrape should find the deposit request in the ObjectBag"
@@ -2015,6 +2020,67 @@ mod tests {
             "epoch advanced during restart recovery; local DKG recovery should not need a rotation"
         );
 
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_verified_clock_crosses_a_sui_epoch_change() -> Result<()> {
+        tracing_subscriber::fmt()
+            .with_test_writer()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::from_default_env()
+                    .add_directive(tracing::Level::INFO.into()),
+            )
+            .try_init()
+            .ok();
+
+        let mut test_networks = TestNetworksBuilder::new()
+            .with_nodes(4)
+            .with_verified_sui_clock_enforced()
+            .build()
+            .await?;
+        let futs: Vec<_> = test_networks
+            .hashi_network()
+            .nodes()
+            .iter()
+            .map(|n| n.wait_for_mpc_key(DKG_TIMEOUT))
+            .collect();
+        for (i, r) in futures::future::join_all(futs)
+            .await
+            .into_iter()
+            .enumerate()
+        {
+            r.unwrap_or_else(|e| panic!("Node {i} DKG failed: {e}"));
+        }
+        let dkg_epoch = test_networks.hashi_network().nodes()[0]
+            .current_epoch()
+            .unwrap();
+
+        force_rotate_and_assert_key_agreement(&mut test_networks, dkg_epoch + 1).await;
+
+        let sui_epoch = test_networks.sui_network.current_sui_epoch().await?;
+        for (i, node) in test_networks.hashi_network().nodes().iter().enumerate() {
+            let metrics = &node.hashi().metrics;
+            let checks = |result: &str| {
+                metrics
+                    .sui_checkpoint_checks_total
+                    .with_label_values(&[result])
+                    .get()
+            };
+            assert_eq!(metrics.sui_checkpoint_verification.get(), 2, "node {i}");
+            assert!(checks("verified") > 0, "node {i}");
+            for result in ["mismatch", "invalid", "undecodable", "unverifiable"] {
+                assert_eq!(checks(result), 0, "node {i} counted {result}");
+            }
+            assert!(
+                metrics.sui_verified_committee_epoch.get() >= sui_epoch as i64,
+                "node {i}"
+            );
+            assert!(
+                node.hashi().onchain_state().latest_checkpoint_epoch() >= sui_epoch,
+                "node {i}"
+            );
+        }
         Ok(())
     }
 

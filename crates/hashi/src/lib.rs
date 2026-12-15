@@ -42,6 +42,7 @@ pub mod sui_tx_executor;
 pub mod tls;
 pub mod trm;
 pub mod utxo_pool;
+pub mod verified_reader;
 pub mod withdrawals;
 
 // TODO: Tune based on production workload.
@@ -413,12 +414,61 @@ impl Hashi {
             self.config.tls_private_key().ok(),
             Some(self.config.grpc_max_decoding_message_size()),
             Some(self.metrics.clone()),
+            self.clock_verification()?,
         )
         .await?;
         self.onchain_state
             .set(onchain_state)
             .map_err(|_| anyhow!("OnchainState already initialized"))?;
         Ok(service)
+    }
+
+    fn clock_verification(&self) -> anyhow::Result<Option<onchain::ClockVerification>> {
+        let Some((anchor, mode)) = self.config.sui_checkpoint_verification()? else {
+            tracing::info!(
+                "Not verifying Sui checkpoint signatures: no anchor committee for Sui chain {}",
+                self.config.sui_chain_id()
+            );
+            self.metrics.sui_checkpoint_verification.set(0);
+            return Ok(None);
+        };
+        let anchor_epoch = anchor.epoch;
+        let archive = self.config.sui_archive_rpc.as_deref();
+        let built = self
+            .config
+            .sui_rpc
+            .as_deref()
+            .into_iter()
+            .chain(archive)
+            .map(|url| {
+                sui_rpc_client::new_sui_rpc_client(url)
+                    .map_err(|error| anyhow!("no Sui client for {url}: {error}"))
+            })
+            .collect::<anyhow::Result<_>>()
+            .and_then(|sources| verified_reader::CheckpointVerifier::new(anchor, sources));
+        let verifier = match (built, mode) {
+            (Ok(verifier), _) => verifier,
+            (Err(error), verified_reader::VerificationMode::Enforce) => return Err(error),
+            (Err(error), verified_reader::VerificationMode::Shadow) => {
+                tracing::error!("Not verifying Sui checkpoint signatures: {error:#}");
+                self.metrics.sui_checkpoint_verification.set(0);
+                return Ok(None);
+            }
+        };
+        tracing::info!(
+            ?mode,
+            anchor_epoch,
+            archive,
+            "Verifying Sui checkpoint signatures"
+        );
+        self.metrics.sui_checkpoint_verification.set(match mode {
+            verified_reader::VerificationMode::Shadow => 1,
+            verified_reader::VerificationMode::Enforce => 2,
+        });
+        self.metrics
+            .sui_verified_committee_epoch
+            .set(anchor_epoch as i64);
+        Ok(Some(onchain::ClockVerification { mode, verifier }))
     }
 
     pub fn prepare_encryption_key(&self, epoch: u64) -> anyhow::Result<EncryptionPublicKey> {

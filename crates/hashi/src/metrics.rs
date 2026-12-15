@@ -146,6 +146,13 @@ pub struct Metrics {
     latest_checkpoint_height: IntGauge,
     latest_checkpoint_timestamp_ms: IntGauge,
 
+    // Sui checkpoint verification
+    pub sui_checkpoint_verification: IntGauge,
+    pub sui_checkpoint_checks_total: IntCounterVec,
+    pub sui_verified_checkpoint_height: IntGauge,
+    pub sui_verified_checkpoint_timestamp_ms: IntGauge,
+    pub sui_verified_committee_epoch: IntGauge,
+
     // Hashi Onchain state metrics
     epoch: IntGauge,
     committee_total_weight: IntGauge,
@@ -1126,6 +1133,37 @@ impl Metrics {
             latest_checkpoint_timestamp_ms: register_int_gauge_with_registry!(
                 "hashi_latest_checkpoint_timestamp_ms",
                 "timestamp of latest processed checkpoint in ms",
+                registry,
+            )
+            .unwrap(),
+            sui_checkpoint_verification: register_int_gauge_with_registry!(
+                "hashi_sui_checkpoint_verification",
+                "sui checkpoint signature checks: 0 off, 1 shadow, 2 enforce",
+                registry,
+            )
+            .unwrap(),
+            sui_checkpoint_checks_total: register_int_counter_vec_with_registry!(
+                "hashi_sui_checkpoint_checks_total",
+                "sui checkpoints the clock received, by check result",
+                &["result"],
+                registry,
+            )
+            .unwrap(),
+            sui_verified_checkpoint_height: register_int_gauge_with_registry!(
+                "hashi_sui_verified_checkpoint_height",
+                "newest verified sui checkpoint height",
+                registry,
+            )
+            .unwrap(),
+            sui_verified_checkpoint_timestamp_ms: register_int_gauge_with_registry!(
+                "hashi_sui_verified_checkpoint_timestamp_ms",
+                "timestamp of newest verified sui checkpoint in ms",
+                registry,
+            )
+            .unwrap(),
+            sui_verified_committee_epoch: register_int_gauge_with_registry!(
+                "hashi_sui_verified_committee_epoch",
+                "newest sui epoch whose committee the node holds",
                 registry,
             )
             .unwrap(),

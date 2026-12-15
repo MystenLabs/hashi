@@ -94,6 +94,12 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sui_rpc: Option<String>,
 
+    /// An endpoint that keeps every checkpoint, asked for the end-of-epoch
+    /// checkpoints `sui-rpc` has pruned when the node verifies Sui checkpoint
+    /// signatures. Unset, only `sui-rpc` is asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sui_archive_rpc: Option<String>,
+
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bitcoin_rpc: Option<String>,
 
@@ -134,6 +140,18 @@ pub struct Config {
     /// Can only be set if `sui_chain_id` is not mainnet or testnet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_batch_size_per_weight: Option<u16>,
+
+    /// The Sui committee the node verifies checkpoint signatures from, ratcheting
+    /// forward from its epoch. Can only be set if `sui_chain_id` is not mainnet or
+    /// testnet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_sui_anchor_committee: Option<AnchorCommittee>,
+
+    /// Move the node's Sui clock only on verified checkpoints, rather than
+    /// verifying them alongside. Needs `test_sui_anchor_committee`. Can only be
+    /// set if `sui_chain_id` is not mainnet or testnet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_enforce_verified_sui_clock: Option<bool>,
 
     /// TRM Labs API key used to screen deposits and withdrawals. When not
     /// set, AML screening is skipped. TRM only screens mainnet.
@@ -307,6 +325,68 @@ pub struct MetricsPushConfig {
     /// How often to push. Defaults to 60s if unset (matches sui-node default).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub push_interval_seconds: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde_derive::Deserialize, serde_derive::Serialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct AnchorCommittee {
+    pub epoch: u64,
+    pub members: Vec<AnchorCommitteeMember>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde_derive::Deserialize, serde_derive::Serialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct AnchorCommitteeMember {
+    pub public_key: String,
+    pub stake: u64,
+}
+
+impl AnchorCommittee {
+    pub fn committee(&self) -> anyhow::Result<sui_sdk_types::ValidatorCommittee> {
+        use base64ct::Encoding;
+
+        let members = self
+            .members
+            .iter()
+            .map(|member| {
+                let public_key = base64ct::Base64::decode_vec(&member.public_key)
+                    .map_err(|error| anyhow::anyhow!("{error}"))
+                    .and_then(|bytes| Ok(sui_sdk_types::Bls12381PublicKey::from_bytes(bytes)?))
+                    .with_context(|| {
+                        format!(
+                            "test-sui-anchor-committee key {} is not a base64 BLS12-381 key",
+                            member.public_key
+                        )
+                    })?;
+                Ok(sui_sdk_types::ValidatorCommitteeMember {
+                    public_key,
+                    stake: member.stake,
+                })
+            })
+            .collect::<anyhow::Result<_>>()?;
+        Ok(sui_sdk_types::ValidatorCommittee {
+            epoch: self.epoch,
+            members,
+        })
+    }
+}
+
+impl From<&sui_sdk_types::ValidatorCommittee> for AnchorCommittee {
+    fn from(committee: &sui_sdk_types::ValidatorCommittee) -> Self {
+        use base64ct::Encoding;
+
+        Self {
+            epoch: committee.epoch,
+            members: committee
+                .members
+                .iter()
+                .map(|member| AnchorCommitteeMember {
+                    public_key: base64ct::Base64::encode_string(member.public_key.as_bytes()),
+                    stake: member.stake,
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, serde_derive::Deserialize, serde_derive::Serialize)]
@@ -772,6 +852,42 @@ impl Config {
         self.sui_chain_id.as_deref().unwrap_or(SUI_MAINNET_CHAIN_ID)
     }
 
+    pub fn sui_checkpoint_verification(
+        &self,
+    ) -> anyhow::Result<
+        Option<(
+            sui_sdk_types::ValidatorCommittee,
+            crate::verified_reader::VerificationMode,
+        )>,
+    > {
+        use crate::verified_reader::VerificationMode;
+
+        let chain_id = self.sui_chain_id();
+        let enforce = self.test_enforce_verified_sui_clock.unwrap_or(false);
+        if crate::constants::is_production_sui_chain(chain_id) {
+            anyhow::ensure!(
+                self.test_sui_anchor_committee.is_none()
+                    && self.test_enforce_verified_sui_clock.is_none(),
+                "test-sui-anchor-committee and test-enforce-verified-sui-clock are refused on \
+                 Sui chain {chain_id}"
+            );
+            return Ok(None);
+        }
+        let Some(anchor) = &self.test_sui_anchor_committee else {
+            anyhow::ensure!(
+                !enforce,
+                "test-enforce-verified-sui-clock needs test-sui-anchor-committee"
+            );
+            return Ok(None);
+        };
+        let mode = if enforce {
+            VerificationMode::Enforce
+        } else {
+            VerificationMode::Shadow
+        };
+        Ok(Some((anchor.committee()?, mode)))
+    }
+
     pub fn sui_chain_digest(&self) -> anyhow::Result<sui_sdk_types::Digest> {
         let chain_id = self.sui_chain_id();
         chain_id
@@ -956,6 +1072,7 @@ impl Config {
             bitcoin_chain_id: None,
             hashi_ids: None,
             sui_rpc: None,
+            sui_archive_rpc: None,
             bitcoin_rpc: None,
             bitcoin_rpc_auth: None,
             bitcoin_start_height: None,
@@ -970,6 +1087,8 @@ impl Config {
             force_run_as_leader: None,
             test_weight_divisor: None,
             test_batch_size_per_weight: None,
+            test_sui_anchor_committee: None,
+            test_enforce_verified_sui_clock: None,
             trm_api_key: None,
             trm_per_caller_burst: None,
             trm_per_caller_refill_per_sec: None,
@@ -1154,6 +1273,49 @@ mod tests {
             assert_eq!(ids.package_id, HASHI_MAINNET_PACKAGE_ID, "{chain_id:?}");
             assert_eq!(ids.hashi_object_id, HASHI_MAINNET_OBJECT_ID, "{chain_id:?}");
         }
+    }
+
+    #[test]
+    fn the_sui_anchor_and_enforcement_are_refused_on_mainnet_and_testnet() {
+        use crate::verified_reader::VerificationMode;
+
+        let committee = sui_sdk_types::ValidatorCommittee {
+            epoch: 3,
+            members: vec![sui_sdk_types::ValidatorCommitteeMember {
+                public_key: sui_sdk_types::Bls12381PublicKey::new([5; 96]),
+                stake: 1,
+            }],
+        };
+        let mut config = Config::new_for_testing();
+        config.test_sui_anchor_committee = Some(AnchorCommittee::from(&committee));
+        config.test_enforce_verified_sui_clock = Some(true);
+
+        config.sui_chain_id = Some("AbCdEF12".to_string());
+        let reloaded: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            reloaded.sui_checkpoint_verification().unwrap(),
+            Some((committee, VerificationMode::Enforce))
+        );
+        let configured_anchor = config.test_sui_anchor_committee.clone();
+        for chain_id in [
+            None,
+            Some(SUI_MAINNET_CHAIN_ID),
+            Some(crate::constants::SUI_TESTNET_CHAIN_ID),
+        ] {
+            config.sui_chain_id = chain_id.map(str::to_string);
+            for (anchor, enforce) in [(configured_anchor.clone(), None), (None, Some(false))] {
+                config.test_sui_anchor_committee = anchor;
+                config.test_enforce_verified_sui_clock = enforce;
+                assert!(
+                    config.sui_checkpoint_verification().is_err(),
+                    "{chain_id:?}"
+                );
+            }
+        }
+
+        config.test_sui_anchor_committee = None;
+        config.test_enforce_verified_sui_clock = None;
+        assert_eq!(config.sui_checkpoint_verification().unwrap(), None);
     }
 
     #[test]
