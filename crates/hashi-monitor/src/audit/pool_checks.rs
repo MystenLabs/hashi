@@ -13,23 +13,29 @@
 //!    withdrawal spent it.
 //! 3. Keep the other suspect spends until Sui polling passes their lookup
 //!    completion timestamps.
-//! 4. Clear a spend of an input that a pending withdrawal lists, if that
+//! 4. Re-read in the UTXO set, without the mempool, each of them that a
+//!    pending withdrawal lists. One that is back in it, as after a reorg that
+//!    returns the withdrawal's transaction to the mempool, waits again from
+//!    the re-read's time, so a later tick judges it instead of the next pool
+//!    check.
+//! 5. Clear a spend of an input that a pending withdrawal lists, if that
 //!    withdrawal's transaction is in a block. An output is spent only once,
 //!    so that transaction is the spender. Bitcoin Core cannot name the
 //!    spender of an output. Move locks an input to one withdrawal, so an
 //!    input that two pending withdrawals list is a `WithdrawalInvalid`.
-//! 5. Report the remaining spends as `UtxoUnexpectedSpend`. This includes an
+//! 6. Report the remaining spends as `UtxoUnexpectedSpend`. This includes an
 //!    input of a pending withdrawal that another transaction spent.
-//! 6. Log `DepositNotApproved` for each unapproved deposit whose latest
+//! 7. Log `DepositNotApproved` for each unapproved deposit whose latest
 //!    request is more than `DEPOSIT_REQUEST_WATCH` before the Sui cursor.
 //!    The log repeats at each check until an approval comes.
-//! 7. Report `SourceStale` for the pool check when none has succeeded for
+//! 8. Report `SourceStale` for the pool check when none has succeeded for
 //!    `UTXO_CHECK_INTERVAL` plus `SOURCE_STALE_LIMIT`. Before the first
 //!    success, count from the start of the audit loop, after the first
 //!    catch-up.
 
 use super::Auditor;
 use super::rpc_pollers::SOURCE_STALE_LIMIT;
+use crate::domain::utxo_pool::SuspectSpend;
 use crate::findings::MonitorFinding;
 use crate::findings::WithdrawalInvalidReason;
 use crate::metrics::SOURCE_UTXO;
@@ -125,9 +131,11 @@ impl Auditor {
     }
 
     /// Wait until Sui polling passes the lookup completion time. Then clear
-    /// the spends that a withdrawal explains, and report the others as
-    /// unexpected. Also report each input that two pending withdrawals list.
-    /// See the module doc. Return the spend findings for tests.
+    /// the spends that a withdrawal explains, keep waiting on a pending
+    /// withdrawal's input that is back in the UTXO set, and report the
+    /// others as unexpected. Also report each input that two pending
+    /// withdrawals list. See the module doc. Return the spend findings for
+    /// tests.
     pub fn check_suspect_spends(&mut self) -> Vec<MonitorFinding> {
         let pool = &self.utxo_pool;
         for (outpoint, _) in self
@@ -143,6 +151,33 @@ impl Auditor {
             .collect::<Vec<_>>();
         let (spenders, claims) = self.pending_spenders();
         self.report_findings(SOURCE_UTXO, &claims);
+        let outpoints = ready
+            .iter()
+            .map(|(outpoint, _)| *outpoint)
+            .filter(|outpoint| spenders.contains_key(outpoint))
+            .collect::<Vec<_>>();
+        let unspent = match self.rpc_pollers.btc_client.lookup_unspent(&outpoints) {
+            Ok(unspent) => unspent,
+            Err(error) => {
+                tracing::warn!(?error, "suspect spends wait for the next tick");
+                self.suspect_spends.extend(ready);
+                return Vec::new();
+            }
+        };
+        let reread_at = now_timestamp_secs();
+        let (back, ready): (Vec<_>, Vec<_>) = ready
+            .into_iter()
+            .partition(|(outpoint, _)| unspent.get(outpoint).copied().unwrap_or(false));
+        for (outpoint, suspect) in &back {
+            tracing::info!(%outpoint, "no block holds the spend the pool check saw; checking again at a later tick");
+            self.suspect_spends.insert(
+                *outpoint,
+                SuspectSpend {
+                    checked_at: reread_at,
+                    amount: suspect.amount,
+                },
+            );
+        }
         let txids = ready
             .iter()
             .filter_map(|(outpoint, _)| spenders.get(outpoint))
@@ -178,6 +213,7 @@ impl Auditor {
             tracing::info!(
                 judged,
                 unexpected = findings.len(),
+                back_in_utxo_set = back.len(),
                 waiting_for_sui = self.suspect_spends.len(),
                 "checked the suspect spends"
             );
@@ -219,6 +255,9 @@ mod tests {
     use hashi_types::guardian::WithdrawalID;
     use std::sync::Arc;
     use std::thread::JoinHandle;
+
+    const SPENT: &str = r#"[{"result":null,"error":null,"id":0}]"#;
+    const UNSPENT: &str = r#"[{"result":{"confirmations":7},"error":null,"id":0}]"#;
 
     #[tokio::test]
     async fn a_suspect_spend_waits_while_the_sui_cursor_is_not_past_its_time() {
@@ -288,6 +327,22 @@ mod tests {
             }]
         );
         assert!(auditor.suspect_spends.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_suspect_spend_back_in_the_utxo_set_waits_from_the_re_read() {
+        let mut bodies = synced_btc_node_answers();
+        bodies.push(UNSPENT.to_string());
+        let (mut auditor, outpoint, server) = auditor_with_spent_pending_input(txid(7), bodies);
+        let before = now_timestamp_secs();
+
+        assert!(auditor.check_suspect_spends().is_empty());
+        assert!(auditor.suspect_spends[&outpoint].checked_at >= before);
+        let requests = server.join().unwrap();
+        assert!(
+            requests[2].contains(r#""gettxout""#) && requests[2].contains(",1,false]"),
+            "{requests:?}"
+        );
     }
 
     /// An auditor with a Bitcoin node that answers its requests with
@@ -380,8 +435,9 @@ mod tests {
     #[tokio::test]
     async fn a_pending_input_that_another_transaction_spent_is_unexpected() {
         let not_found = r#"[{"result":null,"error":{"code":-5,"message":"No such mempool or blockchain transaction"},"id":0}]"#;
-        let mut bodies = synced_btc_node_answers();
-        bodies.push(not_found.to_string());
+        let synced = synced_btc_node_answers();
+        let mut bodies = synced.clone();
+        bodies.extend([SPENT.to_string(), synced[0].clone(), not_found.to_string()]);
         let (mut auditor, outpoint, server) = auditor_with_spent_pending_input(txid(7), bodies);
 
         assert_eq!(
@@ -419,8 +475,9 @@ mod tests {
             serialize_hex(&tx),
             "11".repeat(32),
         );
-        let mut bodies = synced_btc_node_answers();
-        bodies.push(body);
+        let synced = synced_btc_node_answers();
+        let mut bodies = synced.clone();
+        bodies.extend([SPENT.to_string(), synced[0].clone(), body]);
         let (mut auditor, _, server) = auditor_with_spent_pending_input(tx.compute_txid(), bodies);
 
         assert!(auditor.check_suspect_spends().is_empty());

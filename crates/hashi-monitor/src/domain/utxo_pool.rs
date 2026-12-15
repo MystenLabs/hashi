@@ -89,11 +89,11 @@ pub struct Utxo {
     pub first_seen: UnixSeconds,
 }
 
-/// A held UTXO that Bitcoin reports spent, which no followed withdrawal
+/// A held UTXO that Bitcoin reported spent, which no followed withdrawal
 /// explains. The auditor judges it once the Sui cursor is past `checked_at`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SuspectSpend {
-    /// When the Bitcoin lookups finished.
+    /// When the pool check, or a later re-read that found it unspent, finished.
     pub checked_at: UnixSeconds,
     pub amount: u64,
 }
