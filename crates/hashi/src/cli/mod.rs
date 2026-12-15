@@ -830,6 +830,23 @@ impl TxOptions {
     }
 }
 
+// The monitor's pause steps bid this, well above the reference price, so
+// ordinary traffic on the Hashi object, nodes' included, can't delay them.
+pub const PAUSE_GAS_PRICE: u64 = 100_000;
+// About 5 times a pause step's cost at PAUSE_GAS_PRICE.
+pub const PAUSE_GAS_BUDGET: u64 = 500_000_000;
+
+pub const PAUSE_TX_OPTIONS: TxOptions = TxOptions {
+    gas_budget: Some(PAUSE_GAS_BUDGET),
+    skip_confirm: true,
+    dry_run: false,
+    serialize_unsigned: false,
+    sender: None,
+    gas_object: None,
+    gas_price: Some(PAUSE_GAS_PRICE),
+    caller: crate::sui_tx_executor::draft_check::Caller::Pause,
+};
+
 #[cfg(test)]
 mod explorer_tx_url_tests {
     use super::explorer_tx_url;

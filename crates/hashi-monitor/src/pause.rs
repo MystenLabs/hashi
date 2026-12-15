@@ -3,14 +3,14 @@
 
 use anyhow::Context;
 use anyhow::ensure;
-use hashi::cli::TxOptions;
+use hashi::cli::PAUSE_GAS_BUDGET;
+use hashi::cli::PAUSE_TX_OPTIONS;
 use hashi::cli::client::CreateProposalParams;
 use hashi::cli::client::HashiClient;
 use hashi::cli::config::CliConfig;
 use hashi::cli::upgrade::extract_proposal_id_from_response;
 use hashi::onchain::types::ProposalType;
 use hashi::sui_tx_executor::TxOutcome;
-use hashi::sui_tx_executor::draft_check::Caller;
 use sui_sdk_types::Address;
 
 use crate::config::Config;
@@ -82,7 +82,7 @@ pub async fn initiate_pause(config: &Config) -> anyhow::Result<bool> {
         .build_execute_proposal_transaction(proposal_id, &ProposalType::EmergencyPause)
         .with_context(proposal_context)?;
     executor
-        .finalize_tx(execute, &TX_OPTIONS)
+        .finalize_tx(execute, &PAUSE_TX_OPTIONS)
         .await
         .with_context(proposal_context)?;
 
@@ -97,24 +97,8 @@ pub async fn initiate_pause(config: &Config) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-// Well above the reference price, so ordinary traffic on the Hashi object,
-// nodes' included, can't delay a pause step.
-pub const PAUSE_GAS_PRICE: u64 = 100_000;
-// About 5 times a pause step's cost at PAUSE_GAS_PRICE, measured on testnet.
-pub const PAUSE_GAS_BUDGET: u64 = 500_000_000;
 // A create's and an execute's budgets, since any key may end up creating.
 pub const PAUSE_KEY_MIN_ADDRESS_BALANCE_MIST: u64 = 2 * PAUSE_GAS_BUDGET;
-
-const TX_OPTIONS: TxOptions = TxOptions {
-    gas_budget: Some(PAUSE_GAS_BUDGET),
-    skip_confirm: true,
-    dry_run: false,
-    serialize_unsigned: false,
-    sender: None,
-    gas_object: None,
-    gas_price: Some(PAUSE_GAS_PRICE),
-    caller: Caller::Pause,
-};
 
 /// A client that signs with `operator`'s key and acts for its validator.
 async fn client(read_config: &CliConfig, operator: &PauseOperator) -> anyhow::Result<HashiClient> {
@@ -138,7 +122,7 @@ async fn create_proposal(
             metadata: vec![],
         })?;
     let TxOutcome::Executed(response) = client
-        .finalize_tx(create, &TX_OPTIONS)
+        .finalize_tx(create, &PAUSE_TX_OPTIONS)
         .await
         .context("creating pause proposal; submission may have landed")?
     else {
@@ -158,7 +142,7 @@ async fn vote(
         proposal_id,
         client.proposal_type_arg(&ProposalType::EmergencyPause)?,
     )?;
-    client.finalize_tx(vote, &TX_OPTIONS).await?;
+    client.finalize_tx(vote, &PAUSE_TX_OPTIONS).await?;
     Ok(())
 }
 
@@ -168,6 +152,7 @@ mod tests {
 
     use super::*;
     use e2e_tests::TestNetworksBuilder;
+    use hashi::cli::PAUSE_GAS_PRICE;
     use hashi_types::move_types::ConfigValue;
     use sui_rpc::Client;
     use sui_rpc::field::FieldMask;
