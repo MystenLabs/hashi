@@ -1659,8 +1659,8 @@ impl Metrics {
             .unwrap(),
             mpc_presig_seal_digest_mismatch_total: register_int_counter_with_registry!(
                 "hashi_mpc_presig_seal_digest_mismatch_total",
-                "Times this node's dealer set for a presig batch it skipped or rebuilt \
-                 differed from the one the batch is sealed or held over",
+                "Times this node's dealer set for a presig batch it skipped, or rebuilt on a \
+                 retry, differed from the one the batch is sealed or held over",
                 registry,
             )
             .unwrap(),
