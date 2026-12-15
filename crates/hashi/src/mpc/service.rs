@@ -150,10 +150,19 @@ struct SkippedBatchRetries {
     last_tried: HashMap<(u64, u32), tokio::time::Instant>,
 }
 
+impl SkippedBatchRetries {
+    fn note_held(&mut self, epoch: u64, batch_index: u32, now: tokio::time::Instant) {
+        self.not_before
+            .get_or_insert(now + SKIPPED_BATCH_RETRY_INTERVAL);
+        self.last_tried.insert((epoch, batch_index), now);
+    }
+}
+
 enum NonceBatchOutcome {
     Built {
         presignatures: Presignatures,
         dealer_set_digest: [u8; 32],
+        dealers: usize,
     },
     Skipped {
         size: usize,
@@ -236,7 +245,11 @@ fn refill_request_waiting(
     refill_rx: &watch::Receiver<RefillRequest>,
     skip_reason: impl FnOnce(RefillRequest) -> Option<String>,
 ) -> bool {
-    refill_rx.has_changed().unwrap_or(false) && skip_reason(*refill_rx.borrow()).is_none()
+    if !refill_rx.has_changed().unwrap_or(false) {
+        return false;
+    }
+    let request = *refill_rx.borrow();
+    skip_reason(request).is_none()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1131,6 +1144,7 @@ impl MpcService {
             NonceBatchOutcome::Built {
                 presignatures,
                 dealer_set_digest,
+                dealers: dealer_count,
             },
         ))
     }
@@ -1143,9 +1157,12 @@ impl MpcService {
         *count
     }
 
-    fn defer_skipped_batch_retries(&self) {
-        self.skipped_batch_retries.lock().unwrap().not_before =
-            Some(tokio::time::Instant::now() + SKIPPED_BATCH_RETRY_INTERVAL);
+    fn note_held_batch(&self, epoch: u64, batch_index: u32) {
+        self.skipped_batch_retries.lock().unwrap().note_held(
+            epoch,
+            batch_index,
+            tokio::time::Instant::now(),
+        );
     }
 
     fn forget_skipped_attempts(&self, epoch: u64, batch_index: u32) {
@@ -1200,6 +1217,7 @@ impl MpcService {
             NonceBatchOutcome::Built {
                 presignatures,
                 dealer_set_digest,
+                ..
             } => (presignatures, dealer_set_digest),
             NonceBatchOutcome::Skipped { skips, .. } => {
                 self.count_skipped_attempt(epoch, 0);
@@ -1401,6 +1419,7 @@ impl MpcService {
                 NonceBatchOutcome::Built {
                     presignatures,
                     dealer_set_digest,
+                    ..
                 } => {
                     self.forget_skipped_attempts(epoch, bidx);
                     anyhow::ensure!(
@@ -1468,9 +1487,7 @@ impl MpcService {
         self.inner.store_signing_manager(signing_manager);
         for bidx in &held {
             self.forget_skipped_attempts(epoch, *bidx);
-        }
-        if !held.is_empty() {
-            self.defer_skipped_batch_retries();
+            self.note_held_batch(epoch, *bidx);
         }
         info!(
             "Recovered presigning state: {retained_count} of {} batch(es) retained from \
@@ -1959,6 +1976,7 @@ impl MpcService {
             NonceBatchOutcome::Built {
                 presignatures,
                 dealer_set_digest,
+                ..
             } => {
                 self.forget_skipped_attempts(epoch, batch_index);
                 signing_manager.set_next_batch(
@@ -1987,7 +2005,7 @@ impl MpcService {
                         )
                     })?;
                 self.forget_skipped_attempts(epoch, batch_index);
-                self.defer_skipped_batch_retries();
+                self.note_held_batch(epoch, batch_index);
                 warn!(
                     "nonce batch {batch_index} for epoch {epoch} skipped {skips}; holding its \
                      place ({size} presigs) and carrying on with later batches"
@@ -2096,11 +2114,12 @@ impl MpcService {
                 },
             )
             .await;
-        let (presignatures, dealer_set_digest) = match built {
+        let (presignatures, dealer_set_digest, dealers) = match built {
             Ok(NonceBatchOutcome::Built {
                 presignatures,
                 dealer_set_digest,
-            }) => (presignatures, dealer_set_digest),
+                dealers,
+            }) => (presignatures, dealer_set_digest, dealers),
             Ok(NonceBatchOutcome::Skipped { skips, .. }) => {
                 info!(
                     "skipped presig batch {batch_index} of epoch {epoch} still cannot be built: \
@@ -2139,10 +2158,16 @@ impl MpcService {
             &pending,
             self.identity_inputs(epoch, batch_size_per_weight),
         );
+        let metrics = &self.inner.metrics;
         match filled {
-            Ok(_) => SkippedBatchRetryEnd::Filled,
+            Ok(_) => {
+                if signing_manager.newest_built_batch_index() == Some(batch_index) {
+                    metrics.mpc_nonce_batch_index.set(i64::from(batch_index));
+                    metrics.mpc_nonce_batch_dealers.set(dealers as i64);
+                }
+                SkippedBatchRetryEnd::Filled
+            }
             Err(refusal) => {
-                let metrics = &self.inner.metrics;
                 match refusal {
                     FillRefusal::DealerSetMismatch => {
                         metrics.mpc_presig_seal_digest_mismatch_total.inc()
@@ -2402,6 +2427,7 @@ impl MpcService {
         Ok(NonceBatchOutcome::Built {
             presignatures,
             dealer_set_digest,
+            dealers: dealer_count,
         })
     }
 
@@ -3349,6 +3375,47 @@ mod skipped_batch_tests {
             assert_eq!(request.batch_index, 2);
             None
         }));
+    }
+
+    #[test]
+    fn a_refill_request_can_be_sent_while_its_skip_reason_is_asked() {
+        let (tx, rx) = watch::channel(RefillRequest::default());
+        let tx = Arc::new(tx);
+        tx.send(RefillRequest {
+            epoch: 1,
+            batch_index: 2,
+        })
+        .unwrap();
+        assert!(refill_request_waiting(&rx, |_| {
+            let (sent_tx, sent_rx) = std::sync::mpsc::channel();
+            let tx = Arc::clone(&tx);
+            std::thread::spawn(move || {
+                let _ = tx.send(RefillRequest {
+                    epoch: 1,
+                    batch_index: 3,
+                });
+                let _ = sent_tx.send(());
+            });
+            sent_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("a send blocked while the skip reason was being asked");
+            None
+        }));
+    }
+
+    #[test]
+    fn holding_another_batch_keeps_the_retry_time_already_set() {
+        let mut retries = SkippedBatchRetries::default();
+        let first_hold = tokio::time::Instant::now();
+        retries.note_held(1, 4, first_hold);
+        let scheduled = retries.not_before;
+        assert!(scheduled.is_some_and(|at| at > first_hold));
+        retries.note_held(1, 5, first_hold + Duration::from_secs(120));
+        assert_eq!(retries.not_before, scheduled);
+        let next = least_recently_tried(&[skipped(5), skipped(4)], |batch_index| {
+            retries.last_tried.get(&(1, batch_index)).copied()
+        });
+        assert_eq!(next.map(|batch| batch.batch_index), Some(4));
     }
 }
 

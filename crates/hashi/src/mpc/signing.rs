@@ -767,6 +767,18 @@ impl SigningManager {
             .map_or(0, |b| b.pool.len())
     }
 
+    pub fn newest_built_batch_index(&self) -> Option<u32> {
+        let state = self.state.read().unwrap();
+        let installed = state
+            .batches
+            .iter()
+            .rev()
+            .find(|b| !b.is_skipped())
+            .map(|b| b.batch_index);
+        let staged = state.next_batch.as_ref().map(|next| next.batch_index);
+        installed.max(staged)
+    }
+
     /// Remaining presignatures in the latest built batch.
     pub fn presignatures_remaining(&self) -> usize {
         self.state
@@ -5391,9 +5403,11 @@ pub(crate) mod tests {
             Err(FillRefusal::EpochChanged)
         );
         assert_eq!(mgr.skipped_batches().len(), 1);
+        assert_eq!(mgr.newest_built_batch_index(), Some(0));
 
         assert_eq!(fill(mgr, digest_for_test(1), epoch), Ok(()));
         assert!(mgr.skipped_batches().is_empty());
+        assert_eq!(mgr.newest_built_batch_index(), Some(1));
         let enabled: Vec<usize> = mgr.state.read().unwrap().batches[1]
             .pool
             .iter()

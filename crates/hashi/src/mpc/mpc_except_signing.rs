@@ -4107,7 +4107,7 @@ impl MpcManager {
                         AvidPullEnd::Complaint {
                             complaint: Box::new(ProtocolComplaint::AvidReveal(complaint)),
                             verified_common: Box::new(verified_common),
-                            public_keys: Self::common_public_keys(&common)?,
+                            public_keys: mgr.dealt_nonce_public_keys(&dealer)?,
                         },
                     ));
                 }
@@ -4124,7 +4124,7 @@ impl MpcManager {
                                 vote_cert: typed_vote_cert,
                             }),
                             verified_common: Box::new(verified_common),
-                            public_keys: Self::common_public_keys(&common)?,
+                            public_keys: mgr.dealt_nonce_public_keys(&dealer)?,
                         },
                     ));
                 }
@@ -4562,10 +4562,14 @@ impl MpcManager {
         publish_dealer_cert(tob_channel, cert, MPC_LABEL_NONCE_GENERATION, metrics).await
     }
 
-    fn common_public_keys(common: &batch_avss_avid::AvssCommonMessage) -> MpcResult<usize> {
-        let bytes = bcs::to_bytes(common).map_err(|e| MpcError::CryptoError(e.to_string()))?;
-        count_check::avss_common_public_keys(&bytes)
-            .map_err(|e| MpcError::CryptoError(e.to_string()))
+    fn dealt_nonce_public_keys(&self, dealer: &Address) -> MpcResult<usize> {
+        let dealer_party_id = Self::member_party_id(&self.committee, dealer, "committee")?;
+        let weight = self
+            .mpc_config
+            .nodes
+            .weight_of(dealer_party_id)
+            .map_err(|e| MpcError::CryptoError(e.to_string()))?;
+        Ok(usize::from(weight) * usize::from(self.batch_size_per_weight))
     }
 
     fn verify_avid_nonce_echo(

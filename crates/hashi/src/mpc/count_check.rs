@@ -267,10 +267,6 @@ pub fn check_avss_complaint_response(bytes: &[u8], responder_weight: u16) -> Cou
     cursor.finish()
 }
 
-pub fn avss_common_public_keys(common: &[u8]) -> CountCheckResult<usize> {
-    Cursor::new(common).length("full_public_keys")
-}
-
 pub fn check_avss_common_message(
     bytes: &[u8],
     shape: AvidShape<'_>,
