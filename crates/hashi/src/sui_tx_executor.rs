@@ -3368,26 +3368,9 @@ pub async fn sweep_to_address_balance(
     metrics: Option<&Metrics>,
     occasion: SweepOccasion,
 ) -> anyhow::Result<usize> {
-    sweep_key_to_address_balance(
-        client,
-        &config.operator_private_key()?,
-        config.sui_chain_digest()?,
-        || onchain_state.latest_checkpoint_epoch(),
-        metrics,
-        occasion,
-    )
-    .await
-}
-
-pub async fn sweep_key_to_address_balance(
-    client: &mut Client,
-    signer: &SimpleKeypair,
-    chain_id: Digest,
-    checkpoint_epoch: impl Fn() -> u64,
-    metrics: Option<&Metrics>,
-    occasion: SweepOccasion,
-) -> anyhow::Result<usize> {
+    let signer = config.operator_private_key()?;
     let sender = signer.verifying_key().derive_address();
+    let chain_id = config.sui_chain_digest()?;
 
     // First we need to sweep any SUI into the account's AB so that subsequent txn can all be done
     // in parallel, using its AB to pay for gas fees.
@@ -3414,7 +3397,15 @@ pub async fn sweep_key_to_address_balance(
     let mut bootstrap_failed = false;
     // Bootstrap its AB from coins that pay their own gas, then merge the rest.
     if balance.address_balance() < SWEEP_BOOTSTRAP_MIST {
-        match bootstrap(client, signer, chain_id, checkpoint_epoch(), metrics).await {
+        match bootstrap(
+            client,
+            &signer,
+            chain_id,
+            onchain_state.latest_checkpoint_epoch(),
+            metrics,
+        )
+        .await
+        {
             Ok(Some(consumed)) => swept += consumed,
             Ok(None) => {}
             Err(e) if matches!(e.downcast_ref(), Some(TxFailure::Submit(_))) => return Err(e),
@@ -3438,10 +3429,10 @@ pub async fn sweep_key_to_address_balance(
         swept += to_merge.len();
         let (consumed, coin_paid) = execute_sweep(
             client,
-            signer,
+            &signer,
             sweep_merge(sender, to_merge),
             chain_id,
-            checkpoint_epoch(),
+            onchain_state.latest_checkpoint_epoch(),
             metrics,
         )
         .await?;

@@ -30,7 +30,6 @@ use crate::domain::SuiDepositApprovedEvent;
 use crate::domain::SuiDepositRequestedEvent;
 use crate::domain::UtxoOrigin;
 use crate::domain::WithdrawalEventType;
-use crate::pause::PAUSE_KEY_MIN_ADDRESS_BALANCE_MIST;
 use crate::time::human_duration;
 use crate::time::human_timestamp_delta;
 use crate::time::utc_timestamp;
@@ -161,6 +160,7 @@ pub enum PauseKeyUnusableReason {
         address: Address,
         address_balance: u64,
         coin_balance: u64,
+        required: u64,
     },
 }
 
@@ -303,8 +303,8 @@ pub enum MonitorFinding {
         last_saved: UnixSeconds,
         limit_secs: u64,
     },
-    /// A pause key can't pay for a create and an execute at the pause gas
-    /// price, so a pause can't count on it.
+    /// A pause key can't pay for every pause step it may sign, so a pause
+    /// can't count on it.
     PauseKeyUnusable {
         validator: Address,
         reason: PauseKeyUnusableReason,
@@ -745,10 +745,11 @@ impl fmt::Display for MonitorFinding {
                         address,
                         address_balance,
                         coin_balance,
+                        required,
                     },
             } => write!(
                 f,
-                "PauseKeyUnusable(Underfunded, validator={validator}, address={address}, address_balance_mist={address_balance}, required_mist={PAUSE_KEY_MIN_ADDRESS_BALANCE_MIST}, coin_balance_mist={coin_balance})"
+                "PauseKeyUnusable(Underfunded, validator={validator}, address={address}, address_balance_mist={address_balance}, required_mist={required}, coin_balance_mist={coin_balance})"
             ),
             Self::GuardianClockSkew {
                 session_id,

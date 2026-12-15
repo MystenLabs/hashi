@@ -63,7 +63,7 @@ act on the other findings. They show a delay or a fault that moves no Bitcoin.
 | `BtcRpcInconsistency` | Yes | A Bitcoin answer contradicts an earlier one: a lying node or a reorg. |
 | `SourceStale` | Yes | Sui, the guardian, or Bitcoin is checked more than 3 hours behind, no daily pool check succeeded for 27 hours, no hBTC supply read succeeded for 3 hours, or no pause key check succeeded for 3 hours. |
 | `SnapshotStale` | Yes | No snapshot save has succeeded for 12 hours. |
-| `PauseKeyUnusable` | Yes | A pause key can't be read, or holds under 1 SUI in its address balance. See [Pause key balances](#pause-key-balances). |
+| `PauseKeyUnusable` | Yes | A pause key can't be read, or its address balance can't cover every pause step it may sign. See [Pause key balances](#pause-key-balances). |
 
 ## Running the monitor
 
@@ -149,34 +149,33 @@ report false findings.
 Configure `pause` to allow the monitor to pause the bridge.
 
 - `pause.transaction_rpc_url`: fullnode endpoint for reading governance state
-  and the pause keys' balances, and for submitting pause transactions and
-  sweeps.
+  and the pause keys' balances, and for submitting pause transactions.
 - `pause.object_id`: Hashi object used for pause transactions.
   Defaults to `HASHI_MAINNET_OBJECT_ID`; set it for other deployments.
 - `pause.operators`: the validators the monitor votes for, each with
   `validator_address` and `key_path`, its operator key file. The monitor
   votes for that validator directly, so another validator that delegates to
-  the same key cannot block it. Each operator is used once; one that fails
-  is skipped. `sweep` is optional; see
-  [Pause key balances](#pause-key-balances).
+  the same key cannot block it. Each operator votes once; one that fails is
+  skipped.
 - `pause.autopause`: set to `true` to enable autopause. Defaults to `false`.
 
 `hashi_monitor::pause::initiate_pause` proposes, approves, and executes a pause,
-then confirms the on-chain paused flag. An already-paused bridge is a no-op.
+then confirms the on-chain paused flag. The creator executes it, or if it
+can't, the first other operator that can. An already-paused bridge is a no-op.
 Calling it without `pause` configured returns a configuration error.
 
 ### Pause key balances
 
 Each pause step bids 100,000 MIST per gas unit with a 0.5 SUI budget, and pays
-only from its key's address balance. Keep at least 1 SUI there, enough for a
-create and an execute. The monitor checks every 5 minutes and reports a key
-below that, or one it can't read, as `PauseKeyUnusable`.
+only from its key's address balance. Keep 0.5 SUI there for each step a key may
+pay for: 1 SUI for a key one configured validator uses, and 0.5 SUI more for
+each other configured validator that shares it. The monitor checks every 5
+minutes from startup and reports a key below that, or one it can't read, as
+`PauseKeyUnusable`.
 
 Coins count only once they are in the address balance. A node moves its key's
-coins there every 10 minutes, so keep a margin for its own calls. Set
-`sweep: true` on a key nothing else signs with, not even another monitor, and
-the monitor does the same. For any other key, deposit with
-`0x2::coin::send_funds`.
+coins there every 10 minutes, so keep a margin for its own calls. For any other
+key, deposit with `0x2::coin::send_funds`.
 
 ### Autopause
 
