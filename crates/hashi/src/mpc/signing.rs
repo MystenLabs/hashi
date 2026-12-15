@@ -76,9 +76,31 @@ struct PresigBatch {
     /// Monotonically increasing batch sequence number.
     batch_index: u32,
     dealer_set_digest: [u8; 32],
+    state: PresigBatchState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresigBatchState {
+    Built,
+    Skipped,
 }
 
 impl PresigBatch {
+    fn skipped(
+        batch_index: u32,
+        start_index: u64,
+        size: usize,
+        dealer_set_digest: [u8; 32],
+    ) -> Self {
+        Self {
+            pool: std::iter::repeat_with(|| None).take(size).collect(),
+            start_index,
+            batch_index,
+            dealer_set_digest,
+            state: PresigBatchState::Skipped,
+        }
+    }
+
     fn end_index(&self) -> u64 {
         self.start_index + self.pool.len() as u64
     }
@@ -87,8 +109,21 @@ impl PresigBatch {
         global_index >= self.start_index && global_index < self.end_index()
     }
 
+    fn is_skipped(&self) -> bool {
+        self.state == PresigBatchState::Skipped
+    }
+
     fn is_fully_consumed(&self) -> bool {
-        self.pool.iter().all(|s| s.is_none())
+        !self.is_skipped() && self.pool.iter().all(|s| s.is_none())
+    }
+
+    fn pending_within(&self, pending: &HashSet<u64>) -> usize {
+        pending.iter().filter(|&&i| self.contains(i)).count()
+    }
+
+    fn is_past_its_refill_point(&self, position: usize, refill_divisor: usize) -> bool {
+        let len = self.pool.len();
+        position + 1 >= len - len / refill_divisor
     }
 
     fn remaining(&self) -> usize {
@@ -207,6 +242,51 @@ struct SigningPoolState {
     batches: Vec<PresigBatch>,
     partial_signing_outputs: HashMap<Address, PartialSigningOutput>,
     next_batch: Option<PrefetchedBatch>,
+}
+
+impl SigningPoolState {
+    fn prune_consumed_batches(&mut self) {
+        while self.batches.len() > 1 && self.batches[0].is_fully_consumed() {
+            self.batches.remove(0);
+        }
+    }
+}
+
+pub enum RetainedPresigs {
+    Built(Presignatures),
+    Skipped { size: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SkippedBatch {
+    pub batch_index: u32,
+    pub start_index: u64,
+    pub size: usize,
+    pub dealer_set_digest: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FillRefusal {
+    EpochChanged,
+    NotSkipped,
+    DealerSetMismatch,
+    SizeMismatch { built: usize, held: usize },
+}
+
+fn gate_recovered_slots(
+    generated: Vec<(Vec<S>, G)>,
+    start_index: u64,
+    num_consumed: u64,
+    pending: &HashSet<u64>,
+) -> Vec<Option<(Vec<S>, G)>> {
+    generated
+        .into_iter()
+        .enumerate()
+        .map(|(i, presig)| {
+            let global = start_index + i as u64;
+            (global >= num_consumed || pending.contains(&global)).then_some(presig)
+        })
+        .collect()
 }
 
 /// A refill result staged for installation, tagged with the batch index it
@@ -385,6 +465,7 @@ impl SigningManager {
             start_index: batch_start_index,
             batch_index,
             dealer_set_digest,
+            state: PresigBatchState::Built,
         };
         let manager = Self {
             config: Arc::new(SigningEpochConfig {
@@ -416,7 +497,7 @@ impl SigningManager {
         key_shares: avss::SharesForNode,
         verifying_key: G,
         share_owners: HashMap<ShareIndex, Address>,
-        retained: Vec<(Presignatures, u32, u64, [u8; 32])>,
+        retained: Vec<(RetainedPresigs, u32, u64, [u8; 32])>,
         num_consumed: u64,
         pending: &HashSet<u64>,
         refill_divisor: usize,
@@ -426,42 +507,44 @@ impl SigningManager {
         let mut batches = Vec::with_capacity(retained.len());
         let mut identities = Vec::with_capacity(retained.len());
         let mut covered_pending = 0usize;
-        for (presignatures, batch_index, start_index, dealer_set_digest) in retained {
-            let generated: Vec<(Vec<S>, G)> = presignatures.collect();
-            let identity =
-                identity_inputs.identity_for(batch_index, generated.iter().map(|(_, n)| n));
-            let pool: Vec<Option<(Vec<S>, G)>> = generated
-                .into_iter()
-                .enumerate()
-                .map(|(i, presig)| {
-                    let global = start_index + i as u64;
-                    let is_pending = pending.contains(&global);
-                    if global >= num_consumed || is_pending {
-                        if is_pending {
-                            covered_pending += 1;
-                        }
-                        Some(presig)
-                    } else {
-                        None
+        for (presigs, batch_index, start_index, dealer_set_digest) in retained {
+            let batch = match presigs {
+                RetainedPresigs::Skipped { size } => {
+                    tracing::warn!(
+                        "Recovered presig batch held as skipped: address={address}, epoch={}, \
+                         batch_index={batch_index}, start_index={start_index}, size={size}, \
+                         dealer_set_digest={}",
+                        identity_inputs.epoch,
+                        hex::encode(dealer_set_digest),
+                    );
+                    PresigBatch::skipped(batch_index, start_index, size, dealer_set_digest)
+                }
+                RetainedPresigs::Built(presignatures) => {
+                    let generated: Vec<(Vec<S>, G)> = presignatures.collect();
+                    let identity =
+                        identity_inputs.identity_for(batch_index, generated.iter().map(|(_, n)| n));
+                    let pool = gate_recovered_slots(generated, start_index, num_consumed, pending);
+                    tracing::info!(
+                        "Recovered presig batch installed: address={address}, epoch={}, \
+                         batch_index={batch_index}, start_index={start_index}, size={}, \
+                         enabled={}, fingerprint={}",
+                        identity.epoch,
+                        pool.len(),
+                        pool.iter().filter(|s| s.is_some()).count(),
+                        identity.short(),
+                    );
+                    identities.push((batch_index, identity));
+                    PresigBatch {
+                        pool,
+                        start_index,
+                        batch_index,
+                        dealer_set_digest,
+                        state: PresigBatchState::Built,
                     }
-                })
-                .collect();
-            tracing::info!(
-                "Recovered presig batch installed: address={address}, epoch={}, \
-                 batch_index={batch_index}, start_index={start_index}, size={}, \
-                 enabled={}, fingerprint={}",
-                identity.epoch,
-                pool.len(),
-                pool.iter().filter(|s| s.is_some()).count(),
-                identity.short(),
-            );
-            identities.push((batch_index, identity));
-            batches.push(PresigBatch {
-                pool,
-                start_index,
-                batch_index,
-                dealer_set_digest,
-            });
+                }
+            };
+            covered_pending += batch.pending_within(pending);
+            batches.push(batch);
         }
         anyhow::ensure!(
             covered_pending == pending.len(),
@@ -535,6 +618,129 @@ impl SigningManager {
             identity: identity.clone(),
         });
         Some(identity)
+    }
+
+    pub fn hold_skipped_batch(
+        &self,
+        batch_index: u32,
+        size: usize,
+        dealer_set_digest: [u8; 32],
+    ) -> Result<u64, String> {
+        let mut state = self.state.write().unwrap();
+        let (next_installable, start_index) = state
+            .batches
+            .last()
+            .map(|latest| (latest.batch_index + 1, latest.end_index()))
+            .ok_or_else(|| "the pool holds no batch".to_string())?;
+        if batch_index != next_installable {
+            return Err(format!("the next installable batch is {next_installable}"));
+        }
+        if state
+            .next_batch
+            .as_ref()
+            .is_some_and(|next| next.batch_index == batch_index)
+        {
+            return Err("it is already staged for installation".to_string());
+        }
+        tracing::warn!(
+            "Presig batch held as skipped: address={}, epoch={}, batch_index={batch_index}, \
+             start_index={start_index}, size={size}, dealer_set_digest={}",
+            self.config.address,
+            self.epoch(),
+            hex::encode(dealer_set_digest),
+        );
+        state.batches.push(PresigBatch::skipped(
+            batch_index,
+            start_index,
+            size,
+            dealer_set_digest,
+        ));
+        Ok(start_index)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_skipped_batch(
+        &self,
+        batch_index: u32,
+        presignatures: Presignatures,
+        dealer_set_digest: [u8; 32],
+        chain_epoch: u64,
+        num_consumed: u64,
+        pending: &HashSet<u64>,
+        identity_inputs: IdentityInputs,
+    ) -> Result<PresigBatchIdentity, FillRefusal> {
+        if chain_epoch != self.epoch() {
+            return Err(FillRefusal::EpochChanged);
+        }
+        let generated: Vec<(Vec<S>, G)> = presignatures.collect();
+        let identity = identity_inputs.identity_for(batch_index, generated.iter().map(|(_, n)| n));
+        let mut state = self.state.write().unwrap();
+        let batch = state
+            .batches
+            .iter_mut()
+            .find(|b| b.batch_index == batch_index && b.is_skipped())
+            .ok_or(FillRefusal::NotSkipped)?;
+        if batch.dealer_set_digest != dealer_set_digest {
+            return Err(FillRefusal::DealerSetMismatch);
+        }
+        if batch.pool.len() != generated.len() {
+            return Err(FillRefusal::SizeMismatch {
+                built: generated.len(),
+                held: batch.pool.len(),
+            });
+        }
+        batch.pool = gate_recovered_slots(generated, batch.start_index, num_consumed, pending);
+        batch.state = PresigBatchState::Built;
+        tracing::info!(
+            "Skipped presig batch filled: address={}, epoch={}, batch_index={batch_index}, \
+             start_index={}, size={}, enabled={}, fingerprint={}",
+            self.config.address,
+            identity.epoch,
+            batch.start_index,
+            batch.pool.len(),
+            batch.remaining(),
+            identity.short(),
+        );
+        Ok(identity)
+    }
+
+    pub fn retire_spent_skipped_batches(&self, num_consumed: u64, pending: &HashSet<u64>) {
+        let spent = |b: &PresigBatch| {
+            b.is_skipped() && b.end_index() <= num_consumed && b.pending_within(pending) == 0
+        };
+        if !self.state.read().unwrap().batches.iter().any(spent) {
+            return;
+        }
+        let mut state = self.state.write().unwrap();
+        for batch in state.batches.iter_mut().filter(|b| spent(b)) {
+            tracing::info!(
+                "Skipped presig batch retired: address={}, epoch={}, batch_index={}, \
+                 start_index={}, size={}",
+                self.config.address,
+                self.config.committee.epoch(),
+                batch.batch_index,
+                batch.start_index,
+                batch.pool.len(),
+            );
+            batch.state = PresigBatchState::Built;
+        }
+        state.prune_consumed_batches();
+    }
+
+    pub fn skipped_batches(&self) -> Vec<SkippedBatch> {
+        self.state
+            .read()
+            .unwrap()
+            .batches
+            .iter()
+            .filter(|b| b.is_skipped())
+            .map(|b| SkippedBatch {
+                batch_index: b.batch_index,
+                start_index: b.start_index,
+                size: b.pool.len(),
+                dealer_set_digest: b.dealer_set_digest,
+            })
+            .collect()
     }
 
     pub fn has_next_batch(&self) -> bool {
@@ -708,6 +914,7 @@ impl SigningManager {
         let mut pending: Vec<InputSigningState> = Vec::with_capacity(inputs.len());
         let mut request_changed: Vec<Address> = Vec::new();
         let mut seal_mismatched: BTreeMap<u32, usize> = BTreeMap::new();
+        let mut skipped: BTreeMap<u32, usize> = BTreeMap::new();
         let mut unsealed = BTreeSet::new();
         for input in inputs {
             match self.prepare_local_partial_signatures(
@@ -743,6 +950,9 @@ impl SigningManager {
                         SigningError::PresigBatchNotSealed { batch_index } => {
                             unsealed.insert(*batch_index);
                         }
+                        SigningError::PresigBatchSkipped { batch_index } => {
+                            *skipped.entry(*batch_index).or_default() += 1
+                        }
                         _ => {}
                     }
                     let _ = result_tx.send((input.signing_id, Err(e)));
@@ -761,6 +971,12 @@ impl SigningManager {
             tracing::error!(
                 "Refused input(s) from presig batches sealed over a different dealer set \
                  (batch index: inputs): {seal_mismatched:?}",
+            );
+        }
+        if !skipped.is_empty() {
+            tracing::warn!(
+                "Refused input(s) from presig batches this node skipped (batch index: inputs): \
+                 {skipped:?}",
             );
         }
         LocalSigning {
@@ -921,6 +1137,7 @@ impl SigningManager {
                                     start_index: next_start,
                                     batch_index: next_batch_index,
                                     dealer_set_digest: next.dealer_set_digest,
+                                    state: PresigBatchState::Built,
                                 });
                             }
                             Some(next) => {
@@ -959,6 +1176,17 @@ impl SigningManager {
                         return Err(SigningError::PoolExhausted);
                     }
                 };
+                if batch.is_skipped() {
+                    let batch_index = batch.batch_index;
+                    let position = (global_presig_index - batch.start_index) as usize;
+                    let asks_for_next = batch
+                        .is_past_its_refill_point(position, config.refill_divisor)
+                        && state.batches.last().map(|b| b.batch_index) == Some(batch_index);
+                    if asks_for_next {
+                        self.request_refill(batch_index + 1);
+                    }
+                    return Err(SigningError::PresigBatchSkipped { batch_index });
+                }
                 let seal =
                     seals
                         .get(&batch.batch_index)
@@ -992,7 +1220,7 @@ impl SigningManager {
                     return Err(SigningError::PoolExhausted);
                 };
                 // Trigger refill based on the latest batch's consumption.
-                if let Some(latest) = state.batches.last() {
+                if let Some(latest) = state.batches.last().filter(|latest| !latest.is_skipped()) {
                     let remaining = latest.remaining();
                     let refill_at = latest.pool.len() / config.refill_divisor;
                     if remaining <= refill_at {
@@ -1002,9 +1230,7 @@ impl SigningManager {
                 // Prune fully-consumed batches, but always keep the last
                 // one so its `end_index()` can anchor the next batch's
                 // start.
-                while state.batches.len() > 1 && state.batches[0].is_fully_consumed() {
-                    state.batches.remove(0);
-                }
+                state.prune_consumed_batches();
                 CacheOrPresig::Presig {
                     presig,
                     randomness: *randomness,
@@ -2389,6 +2615,7 @@ pub(crate) mod tests {
                     start_index: next_start,
                     batch_index: next_batch_index,
                     dealer_set_digest: next.dealer_set_digest,
+                    state: PresigBatchState::Built,
                 });
             }
         }
@@ -2564,8 +2791,18 @@ pub(crate) mod tests {
             vk,
             test_share_owners(4),
             vec![
-                (new_batch(), 0, 0, digest_for_test(0)),
-                (new_batch(), 1, size0, digest_for_test(1)),
+                (
+                    RetainedPresigs::Built(new_batch()),
+                    0,
+                    0,
+                    digest_for_test(0),
+                ),
+                (
+                    RetainedPresigs::Built(new_batch()),
+                    1,
+                    size0,
+                    digest_for_test(1),
+                ),
             ],
             num_consumed,
             &pending,
@@ -2587,8 +2824,18 @@ pub(crate) mod tests {
             vk,
             test_share_owners(4),
             vec![
-                (new_batch(), 0, 0, digest_for_test(0)),
-                (new_batch(), 1, size0, digest_for_test(1)),
+                (
+                    RetainedPresigs::Built(new_batch()),
+                    0,
+                    0,
+                    digest_for_test(0),
+                ),
+                (
+                    RetainedPresigs::Built(new_batch()),
+                    1,
+                    size0,
+                    digest_for_test(1),
+                ),
             ],
             0,
             &HashSet::new(),
@@ -2654,7 +2901,12 @@ pub(crate) mod tests {
             },
             vk,
             test_share_owners(4),
-            vec![(new_batch(), 1, size0, digest_for_test(1))], // batch 0 dropped
+            vec![(
+                RetainedPresigs::Built(new_batch()),
+                1,
+                size0,
+                digest_for_test(1),
+            )], // batch 0 dropped
             num_consumed,
             &pending, // pending {3} lives in the dropped batch 0
             crate::constants::PRESIG_REFILL_DIVISOR,
@@ -4953,6 +5205,252 @@ pub(crate) mod tests {
         assert_eq!(setup.refill_rx.borrow().epoch, setup.managers[0].epoch());
     }
 
+    fn take_at(
+        mgr: &SigningManager,
+        signing_id: Address,
+        global_presig_index: u64,
+    ) -> SigningResult<LocalPartials> {
+        mgr.prepare_local_partial_signatures(
+            signing_id,
+            b"skipped batch",
+            global_presig_index,
+            &S::zero(),
+            &seals_for_test(),
+            None,
+            &test_metrics(),
+        )
+    }
+
+    #[test]
+    fn test_a_batch_after_a_skipped_one_starts_at_its_end() {
+        let setup = SigningTestSetup::new(4);
+        let mgr = &setup.managers[0];
+        let size0 = mgr.initial_presig_count() as u64;
+        assert_eq!(mgr.hold_skipped_batch(1, 8, digest_for_test(1)), Ok(size0));
+        assert!(mgr.hold_skipped_batch(1, 8, digest_for_test(1)).is_err());
+        mgr.set_next_batch(
+            2,
+            setup.build_presignatures().remove(0),
+            digest_for_test(2),
+            IdentityInputs::for_test(),
+        )
+        .unwrap();
+        take_at(mgr, Address::new([1; 32]), size0 + 8).unwrap();
+        let state = mgr.state.read().unwrap();
+        let newest = state.batches.last().unwrap();
+        assert_eq!((newest.batch_index, newest.start_index), (2, size0 + 8));
+
+        let staged = &setup.managers[1];
+        staged
+            .set_next_batch(
+                1,
+                setup.build_presignatures().remove(1),
+                digest_for_test(1),
+                IdentityInputs::for_test(),
+            )
+            .unwrap();
+        assert!(staged.hold_skipped_batch(1, 8, digest_for_test(1)).is_err());
+    }
+
+    #[test]
+    fn test_an_index_in_a_skipped_batch_is_refused_and_takes_nothing() {
+        let setup = SigningTestSetup::new(4);
+        let mgr = &setup.managers[0];
+        let size0 = mgr.initial_presig_count() as u64;
+        mgr.hold_skipped_batch(1, 8, digest_for_test(1)).unwrap();
+        let signing_id = Address::new([2; 32]);
+        let refused = mgr.prepare_local_partial_signatures(
+            signing_id,
+            b"skipped batch",
+            size0 + 2,
+            &S::zero(),
+            &BTreeMap::new(),
+            None,
+            &test_metrics(),
+        );
+        assert!(matches!(
+            refused,
+            Err(SigningError::PresigBatchSkipped { batch_index: 1 })
+        ));
+        assert!(
+            !mgr.state
+                .read()
+                .unwrap()
+                .partial_signing_outputs
+                .contains_key(&signing_id)
+        );
+        assert!(!setup.refill_rx.has_changed().unwrap());
+    }
+
+    #[test]
+    fn test_a_skipped_newest_batch_asks_for_the_next_one_only_past_its_refill_point() {
+        let setup = SigningTestSetup::new(4);
+        let mgr = &setup.managers[0];
+        let size0 = mgr.initial_presig_count() as u64;
+        mgr.hold_skipped_batch(1, 8, digest_for_test(1)).unwrap();
+
+        take_at(mgr, Address::new([3; 32]), 0).unwrap();
+        assert!(!setup.refill_rx.has_changed().unwrap());
+
+        assert!(take_at(mgr, Address::new([4; 32]), size0 + 2).is_err());
+        assert!(!setup.refill_rx.has_changed().unwrap());
+
+        assert!(take_at(mgr, Address::new([5; 32]), size0 + 3).is_err());
+        assert!(setup.refill_rx.has_changed().unwrap());
+        assert_eq!(setup.refill_rx.borrow().batch_index, 2);
+    }
+
+    #[test]
+    fn test_a_skipped_batch_survives_the_prune_until_it_is_retired() {
+        let setup = SigningTestSetup::new(4);
+        let mgr = &setup.managers[0];
+        let size0 = mgr.initial_presig_count() as u64;
+        mgr.hold_skipped_batch(1, 8, digest_for_test(1)).unwrap();
+        mgr.set_next_batch(
+            2,
+            setup.build_presignatures().remove(0),
+            digest_for_test(2),
+            IdentityInputs::for_test(),
+        )
+        .unwrap();
+        take_at(mgr, Address::new([6; 32]), size0 + 8).unwrap();
+        for slot in &mut mgr.state.write().unwrap().batches[0].pool {
+            slot.take();
+        }
+        let batch_indices = || -> Vec<u32> {
+            let state = mgr.state.read().unwrap();
+            state.batches.iter().map(|b| b.batch_index).collect()
+        };
+
+        mgr.state.write().unwrap().prune_consumed_batches();
+        assert_eq!(batch_indices(), [1, 2]);
+
+        mgr.retire_spent_skipped_batches(size0 + 8, &HashSet::from([size0 + 1]));
+        mgr.retire_spent_skipped_batches(size0 + 7, &HashSet::new());
+        assert_eq!(batch_indices(), [1, 2]);
+        assert_eq!(mgr.skipped_batches().len(), 1);
+
+        mgr.retire_spent_skipped_batches(size0 + 8, &HashSet::new());
+        assert_eq!(batch_indices(), [2]);
+        assert!(mgr.skipped_batches().is_empty());
+    }
+
+    #[test]
+    fn test_filling_a_skipped_batch_enables_only_unconsumed_and_pending_slots() {
+        let setup = SigningTestSetup::new(4);
+        let mgr = &setup.managers[0];
+        let size0 = mgr.initial_presig_count();
+        let start = size0 as u64;
+        let epoch = mgr.epoch();
+        let fill = |mgr: &SigningManager, digest: [u8; 32], chain_epoch: u64| {
+            mgr.fill_skipped_batch(
+                1,
+                setup.build_presignatures().remove(0),
+                digest,
+                chain_epoch,
+                start + 3,
+                &HashSet::from([start + 1]),
+                IdentityInputs::for_test(),
+            )
+            .map(|_| ())
+        };
+
+        let wrong_size = &setup.managers[1];
+        wrong_size
+            .hold_skipped_batch(1, size0 + 1, digest_for_test(1))
+            .unwrap();
+        assert_eq!(
+            fill(wrong_size, digest_for_test(1), epoch),
+            Err(FillRefusal::SizeMismatch {
+                built: size0,
+                held: size0 + 1,
+            })
+        );
+
+        mgr.hold_skipped_batch(1, size0, digest_for_test(1))
+            .unwrap();
+        assert_eq!(
+            fill(mgr, digest_for_test(2), epoch),
+            Err(FillRefusal::DealerSetMismatch)
+        );
+        assert_eq!(
+            fill(mgr, digest_for_test(1), epoch + 1),
+            Err(FillRefusal::EpochChanged)
+        );
+        assert_eq!(mgr.skipped_batches().len(), 1);
+
+        assert_eq!(fill(mgr, digest_for_test(1), epoch), Ok(()));
+        assert!(mgr.skipped_batches().is_empty());
+        let enabled: Vec<usize> = mgr.state.read().unwrap().batches[1]
+            .pool
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.is_some())
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            enabled,
+            std::iter::once(1).chain(3..size0).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            fill(mgr, digest_for_test(1), epoch),
+            Err(FillRefusal::NotSkipped)
+        );
+    }
+
+    #[test]
+    fn test_new_recovered_exempts_only_pending_indices_inside_a_skipped_batch() {
+        let setup = SigningTestSetup::new(4);
+        let config = &setup.managers[0].config;
+        let size0 = setup.managers[0].initial_presig_count() as u64;
+        let recover = |pending: HashSet<u64>| {
+            let (refill_tx, _rx) = watch::channel(RefillRequest::default());
+            SigningManager::new_recovered(
+                config.address,
+                config.committee.clone(),
+                config.params,
+                avss::SharesForNode {
+                    shares: config.key_shares.shares.clone(),
+                },
+                config.verifying_key,
+                config.share_owners.clone(),
+                vec![
+                    (
+                        RetainedPresigs::Built(setup.build_presignatures().remove(0)),
+                        0,
+                        0,
+                        digest_for_test(0),
+                    ),
+                    (
+                        RetainedPresigs::Skipped { size: 5 },
+                        1,
+                        size0,
+                        digest_for_test(1),
+                    ),
+                ],
+                size0 + 5,
+                &pending,
+                config.refill_divisor,
+                Arc::new(refill_tx),
+                IdentityInputs::for_test(),
+            )
+            .map(|(mgr, identities)| (mgr.skipped_batches(), identities.len()))
+        };
+
+        let (skipped, built) = recover(HashSet::from([size0 + 2])).unwrap();
+        assert_eq!(
+            skipped,
+            [SkippedBatch {
+                batch_index: 1,
+                start_index: size0,
+                size: 5,
+                dealer_set_digest: digest_for_test(1),
+            }]
+        );
+        assert_eq!(built, 1);
+        assert!(recover(HashSet::from([size0 + 5])).is_err());
+    }
+
     #[test]
     fn test_refill_threshold_triggers_signal() {
         // Consuming past 50% threshold sends refill signal via watch channel.
@@ -5108,6 +5606,7 @@ pub(crate) mod tests {
                 start_index: next_start,
                 batch_index: next_batch_index,
                 dealer_set_digest: next.dealer_set_digest,
+                state: PresigBatchState::Built,
             });
         }
 

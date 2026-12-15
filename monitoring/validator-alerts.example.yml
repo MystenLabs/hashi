@@ -203,10 +203,12 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "discarded a nonce batch it could not build like its peers"
+          summary: "skipped a nonce dealer and could not build the batch like its peers"
           description: >-
-            This node skipped a dealer and threw the nonce batch away.
-            This can delay signing. If the alert keeps firing, fix
+            This node skipped a dealer, so it could not build the nonce batch
+            its peers built. Releases up to 1.1 throw the batch away; later
+            ones may keep its place and retry it, which keeps this alert
+            firing. This can delay signing. If the alert keeps firing, fix
             HashiSuiMirrorStale if that fires too, otherwise tell the operator
             channel.
 

@@ -2707,6 +2707,7 @@ async fn forward_signing_results(
                     crate::mpc::types::SigningError::SealDealerSetMismatch { .. } => {
                         "seal_mismatch"
                     }
+                    crate::mpc::types::SigningError::PresigBatchSkipped { .. } => "batch_skipped",
                     _ => "other",
                 };
                 metrics
@@ -2902,6 +2903,10 @@ mod tests {
         let status =
             withdrawal_input_signing_status(7, SigningError::CryptoError("boom".to_string()));
         assert_eq!(status.code(), tonic::Code::Internal);
+
+        let status =
+            withdrawal_input_signing_status(7, SigningError::PresigBatchSkipped { batch_index: 3 });
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
     }
 
     #[tracing_test::traced_test]

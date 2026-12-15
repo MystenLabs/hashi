@@ -664,6 +664,7 @@ pub(crate) fn signing_error_to_status(err: SigningError) -> Status {
         SigningError::MalformedSealRandomness { .. } => {
             Status::failed_precondition(err.to_string())
         }
+        SigningError::PresigBatchSkipped { .. } => Status::failed_precondition(err.to_string()),
     }
 }
 

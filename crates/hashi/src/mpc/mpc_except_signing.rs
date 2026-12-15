@@ -7,6 +7,8 @@ use crate::communication::OrderedBroadcastChannel;
 use crate::communication::P2PChannel;
 use crate::communication::PublishOutcome;
 use crate::communication::sui_tob::tob_wait_superseded;
+use crate::communication::timeout_and_retry::CALL_TIMEOUT;
+use crate::communication::timeout_and_retry::MAX_RETRIES;
 use crate::communication::with_timeout_and_retry;
 use crate::communication::with_timeout_and_retry_budget;
 use crate::config::ComplaintResponsePolicy;
@@ -200,7 +202,40 @@ enum AvidPullEnd {
     Complaint {
         complaint: Box<ProtocolComplaint>,
         verified_common: Box<batch_avss_avid::VerifiedAvssCommonMessage>,
+        public_keys: usize,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ComplaintTries {
+    WithRetries,
+    Once,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum NoncePartyCaller<'a> {
+    Refill,
+    RestartRebuild,
+    SkippedBatchRetry {
+        gives_way_between_dealers: &'a (dyn Fn() -> bool + Sync),
+    },
+}
+
+pub(crate) struct NoncePartyWatch<'a> {
+    pub chain: Option<(OnchainState, u64)>,
+    pub caller: NoncePartyCaller<'a>,
+}
+
+impl NoncePartyWatch<'_> {
+    fn complaint_tries(watch: &Option<Self>) -> ComplaintTries {
+        match watch {
+            Some(Self {
+                caller: NoncePartyCaller::SkippedBatchRetry { .. },
+                ..
+            }) => ComplaintTries::Once,
+            _ => ComplaintTries::WithRetries,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,7 +247,7 @@ pub enum LocalSkipReason {
     RetrievalFailed,
     DecodeFailed,
     ComplaintNotRecovered,
-    ComplaintWithheld,
+    ComplaintWithheld { verified_public_keys: usize },
     NoOutput,
     Unmaterialised,
 }
@@ -227,7 +262,7 @@ impl LocalSkipReason {
             Self::RetrievalFailed => "retrieval_failed",
             Self::DecodeFailed => "decode_failed",
             Self::ComplaintNotRecovered => "complaint_not_recovered",
-            Self::ComplaintWithheld => "complaint_withheld",
+            Self::ComplaintWithheld { .. } => "complaint_withheld",
             Self::NoOutput => "no_output",
             Self::Unmaterialised => "unmaterialised",
         }
@@ -270,6 +305,31 @@ pub struct NoncePartyAdmission {
 pub struct NoncePartyOutcome {
     pub outputs: Vec<batch_avss_avid::ReceiverOutput>,
     pub local_skips: Vec<LocalSkip>,
+}
+
+impl NoncePartyOutcome {
+    pub(crate) fn skipped_only_over_withheld_complaints(
+        &self,
+        admitted_weight: u32,
+        batch_size_per_weight: u16,
+    ) -> bool {
+        let skipped_keys: Option<usize> = self
+            .local_skips
+            .iter()
+            .map(|skip| match skip.reason {
+                LocalSkipReason::ComplaintWithheld {
+                    verified_public_keys,
+                } => Some(verified_public_keys),
+                _ => None,
+            })
+            .sum();
+        let built_keys: usize = self.outputs.iter().map(|o| o.public_keys.len()).sum();
+        !self.local_skips.is_empty()
+            && skipped_keys.is_some_and(|skipped_keys| {
+                skipped_keys + built_keys
+                    == admitted_weight as usize * usize::from(batch_size_per_weight)
+            })
+    }
 }
 
 struct TargetIdentity {
@@ -1405,7 +1465,7 @@ impl MpcManager {
         batch_index: u32,
         p2p_channel: &impl P2PChannel,
         admitted: &AdmittedNonceDealers,
-        supersede: Option<(OnchainState, u64)>,
+        watch: Option<NoncePartyWatch<'_>>,
         metrics: &Metrics,
     ) -> MpcResult<NoncePartyOutcome> {
         let party_phase = AvidPartyPhaseMark::new(mpc_manager, batch_index);
@@ -1414,7 +1474,7 @@ impl MpcManager {
             batch_index,
             p2p_channel,
             admitted,
-            supersede,
+            watch,
             metrics,
         )
         .await?;
@@ -3869,6 +3929,7 @@ impl MpcManager {
         batch_index: u32,
         nonce_cert: &DealerCertificate,
         p2p_channel: &impl P2PChannel,
+        complaint_tries: ComplaintTries,
         metrics: &Metrics,
     ) -> MpcResult<(CertKind, MessagesHash, Option<LocalSkipReason>)> {
         let (request, signers, shape, dealer_party) = {
@@ -4046,6 +4107,7 @@ impl MpcManager {
                         AvidPullEnd::Complaint {
                             complaint: Box::new(ProtocolComplaint::AvidReveal(complaint)),
                             verified_common: Box::new(verified_common),
+                            public_keys: Self::common_public_keys(&common)?,
                         },
                     ));
                 }
@@ -4062,6 +4124,7 @@ impl MpcManager {
                                 vote_cert: typed_vote_cert,
                             }),
                             verified_common: Box::new(verified_common),
+                            public_keys: Self::common_public_keys(&common)?,
                         },
                     ));
                 }
@@ -4080,16 +4143,19 @@ impl MpcManager {
             AvidPullEnd::Complaint {
                 complaint,
                 verified_common,
+                public_keys,
             } => Self::recover_avid_nonce_shares_via_complaint(
                 mpc_manager,
                 dealer,
                 cert_epoch,
                 batch_index,
                 *verified_common,
+                public_keys,
                 *complaint,
                 expected,
                 complaint_signers,
                 p2p_channel,
+                complaint_tries,
                 metrics,
             )
             .await
@@ -4105,10 +4171,12 @@ impl MpcManager {
         epoch: u64,
         batch_index: u32,
         verified_common: batch_avss_avid::VerifiedAvssCommonMessage,
+        verified_public_keys: usize,
         complaint: ProtocolComplaint,
         expected_common: MessagesHash,
         signers: Vec<Address>,
         p2p_channel: &impl P2PChannel,
+        tries: ComplaintTries,
         metrics: &Metrics,
     ) -> Result<(), LocalSkipReason> {
         let request = ComplainRequest {
@@ -4142,7 +4210,7 @@ impl MpcManager {
         let asked = signers.len();
         let mut withheld = 0usize;
         let calls = signers.into_iter().map(|signer| (signer, None)).collect();
-        let mut futures = fan_out_complaints(calls, p2p_channel, &request);
+        let mut futures = fan_out_complaints(calls, p2p_channel, &request, tries);
         while let Some(ComplaintReply {
             signer,
             result,
@@ -4240,7 +4308,9 @@ impl MpcManager {
             verified.len()
         );
         Err(if withheld > 0 {
-            LocalSkipReason::ComplaintWithheld
+            LocalSkipReason::ComplaintWithheld {
+                verified_public_keys,
+            }
         } else {
             LocalSkipReason::ComplaintNotRecovered
         })
@@ -4251,13 +4321,15 @@ impl MpcManager {
         batch_index: u32,
         p2p_channel: &impl P2PChannel,
         admitted: &AdmittedNonceDealers,
-        supersede: Option<(OnchainState, u64)>,
+        watch: Option<NoncePartyWatch<'_>>,
         metrics: &Metrics,
     ) -> MpcResult<NoncePartyAdmission> {
         let mut certified_dealers = HashSet::new();
         let mut local_skips = Vec::new();
+        let complaint_tries = NoncePartyWatch::complaint_tries(&watch);
         for entry in &admitted.dealers {
-            Self::bail_if_avid_phase_superseded(&supersede)?;
+            Self::bail_if_avid_phase_superseded(&watch)?;
+            Self::give_way_if_asked(&watch)?;
             let dealer = entry.dealer;
             let kind = entry.kind;
             let mut skip = |reason| local_skips.push(LocalSkip { dealer, reason });
@@ -4350,6 +4422,7 @@ impl MpcManager {
                                 batch_index,
                                 nonce_cert,
                                 p2p_channel,
+                                complaint_tries,
                                 metrics,
                             )
                             .await;
@@ -4424,15 +4497,19 @@ impl MpcManager {
                 .inc();
             certified_dealers.insert(dealer);
         }
-        Self::bail_if_avid_phase_superseded(&supersede)?;
+        Self::bail_if_avid_phase_superseded(&watch)?;
         Ok(NoncePartyAdmission {
             certified: certified_dealers,
             local_skips,
         })
     }
 
-    fn bail_if_avid_phase_superseded(supersede: &Option<(OnchainState, u64)>) -> MpcResult<()> {
-        let Some((onchain_state, epoch)) = supersede else {
+    fn bail_if_avid_phase_superseded(watch: &Option<NoncePartyWatch<'_>>) -> MpcResult<()> {
+        let Some(NoncePartyWatch {
+            chain: Some((onchain_state, epoch)),
+            ..
+        }) = watch
+        else {
             return Ok(());
         };
         let (onchain_epoch, pending) = {
@@ -4454,6 +4531,21 @@ impl MpcManager {
         Ok(())
     }
 
+    fn give_way_if_asked(watch: &Option<NoncePartyWatch<'_>>) -> MpcResult<()> {
+        match watch {
+            Some(NoncePartyWatch {
+                caller:
+                    NoncePartyCaller::SkippedBatchRetry {
+                        gives_way_between_dealers,
+                    },
+                ..
+            }) if gives_way_between_dealers() => Err(MpcError::ProtocolFailed(
+                "AVID nonce party phase gave way between dealers".into(),
+            )),
+            _ => Ok(()),
+        }
+    }
+
     async fn publish_nonce_generation_cert<T: crate::mpc::types::NonceCertPayload>(
         tob_channel: &mut impl OrderedBroadcastChannel<CertificateV1>,
         batch_index: u32,
@@ -4468,6 +4560,12 @@ impl MpcManager {
             timestamp_ms: 0,
         };
         publish_dealer_cert(tob_channel, cert, MPC_LABEL_NONCE_GENERATION, metrics).await
+    }
+
+    fn common_public_keys(common: &batch_avss_avid::AvssCommonMessage) -> MpcResult<usize> {
+        let bytes = bcs::to_bytes(common).map_err(|e| MpcError::CryptoError(e.to_string()))?;
+        count_check::avss_common_public_keys(&bytes)
+            .map_err(|e| MpcError::CryptoError(e.to_string()))
     }
 
     fn verify_avid_nonce_echo(
@@ -5024,7 +5122,12 @@ impl MpcManager {
         let receiver = Arc::new(receiver);
         let mut responses = Vec::new();
         let calls = avss_complaint_calls(&signers, &weights);
-        let mut futures = fan_out_complaints(calls, p2p_channel, &complaint_request);
+        let mut futures = fan_out_complaints(
+            calls,
+            p2p_channel,
+            &complaint_request,
+            ComplaintTries::WithRetries,
+        );
         while let Some(ComplaintReply { signer, result, .. }) = futures.next().await {
             let response = match result {
                 Ok(r) => r,
@@ -5136,7 +5239,12 @@ impl MpcManager {
                 let receiver = Arc::new(ctx.receiver);
                 let message = ctx.message;
                 let mut responses: Vec<avss::VerifiedComplaintResponse> = Vec::new();
-                let mut futures = fan_out_complaints(calls, p2p_channel, &ctx.request);
+                let mut futures = fan_out_complaints(
+                    calls,
+                    p2p_channel,
+                    &ctx.request,
+                    ComplaintTries::WithRetries,
+                );
                 while let Some(ComplaintReply { signer, result, .. }) = futures.next().await {
                     let response = match result {
                         Ok(response) => response,
@@ -7260,13 +7368,15 @@ fn fan_out_complaints<'a, P: P2PChannel + 'a>(
     signers: Vec<(Address, Option<usize>)>,
     p2p_channel: &'a P,
     request: &'a ComplainRequest,
+    tries: ComplaintTries,
 ) -> FuturesUnordered<impl Future<Output = ComplaintReply> + 'a> {
     signers
         .into_iter()
         .map(move |(signer, response_limit)| async move {
-            let (result, withheld_on_some_try) = retry_noting_a_withheld_reply(|| {
-                p2p_channel.complain(&signer, request, response_limit)
-            })
+            let (result, withheld_on_some_try) = retry_noting_a_withheld_reply(
+                || p2p_channel.complain(&signer, request, response_limit),
+                tries,
+            )
             .await;
             ComplaintReply {
                 signer,
@@ -7279,22 +7389,30 @@ fn fan_out_complaints<'a, P: P2PChannel + 'a>(
 
 async fn retry_noting_a_withheld_reply<T, Fut>(
     mut call: impl FnMut() -> Fut,
+    tries: ComplaintTries,
 ) -> (ChannelResult<T>, bool)
 where
     Fut: Future<Output = ChannelResult<T>>,
 {
     let withheld = AtomicBool::new(false);
-    let result = with_timeout_and_retry(|| {
-        let attempt = call();
-        let withheld = &withheld;
-        async move {
-            attempt.await.inspect_err(|e| {
-                if matches!(e, ChannelError::ComplaintWithheld(_)) {
-                    withheld.store(true, Ordering::Relaxed);
-                }
-            })
-        }
-    })
+    let result = with_timeout_and_retry_budget(
+        || {
+            let attempt = call();
+            let withheld = &withheld;
+            async move {
+                attempt.await.inspect_err(|e| {
+                    if matches!(e, ChannelError::ComplaintWithheld(_)) {
+                        withheld.store(true, Ordering::Relaxed);
+                    }
+                })
+            }
+        },
+        CALL_TIMEOUT,
+        match tries {
+            ComplaintTries::WithRetries => MAX_RETRIES,
+            ComplaintTries::Once => 0,
+        },
+    )
     .await;
     (result, withheld.into_inner())
 }

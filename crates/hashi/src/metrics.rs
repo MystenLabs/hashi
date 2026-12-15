@@ -278,6 +278,8 @@ pub struct Metrics {
     pub mpc_nonce_decided_set_exhausted_below_floor_total: IntCounter,
     pub mpc_nonce_decided_set_window_closed_below_floor_total: IntCounter,
     pub mpc_nonce_local_skip_batches_total: IntCounter,
+    pub mpc_presig_skipped_batches: IntGauge,
+    pub mpc_presig_seal_digest_mismatch_total: IntCounter,
     pub mpc_presig_batch_repair_total: IntCounterVec,
     pub mpc_nonce_cutoff_unsettled_total: IntCounter,
     pub mpc_nonce_size_mismatch_total: IntCounter,
@@ -1643,8 +1645,22 @@ impl Metrics {
             .unwrap(),
             mpc_nonce_local_skip_batches_total: register_int_counter_with_registry!(
                 "hashi_mpc_nonce_local_skip_batches_total",
-                "Nonce batches discarded because this node skipped a dealer for a \
-                 node-local reason, so the batch cannot match the one its peers built",
+                "Attempts to build a nonce batch that ended with this node skipping a dealer \
+                 for a node-local reason, so the batch cannot match the one its peers built",
+                registry,
+            )
+            .unwrap(),
+            mpc_presig_skipped_batches: register_int_gauge_with_registry!(
+                "hashi_mpc_presig_skipped_batches",
+                "Presig batches of the current epoch whose place this node holds without \
+                 having built them, and still retries",
+                registry,
+            )
+            .unwrap(),
+            mpc_presig_seal_digest_mismatch_total: register_int_counter_with_registry!(
+                "hashi_mpc_presig_seal_digest_mismatch_total",
+                "Times this node's dealer set for a presig batch it skipped or rebuilt \
+                 differed from the one the batch is sealed or held over",
                 registry,
             )
             .unwrap(),
