@@ -1143,13 +1143,6 @@ impl MpcService {
         *count
     }
 
-    fn reconfig_due(&self) -> bool {
-        let onchain_state = self.inner.onchain_state();
-        self.get_pending_epoch_change().is_some()
-            || (onchain_state.epoch() < onchain_state.latest_checkpoint_epoch()
-                && !self.reconfig_held())
-    }
-
     fn defer_skipped_batch_retries(&self) {
         self.skipped_batch_retries.lock().unwrap().not_before =
             Some(tokio::time::Instant::now() + SKIPPED_BATCH_RETRY_INTERVAL);
@@ -1174,17 +1167,28 @@ impl MpcService {
             .get(&batch_index)
             .map(|seal| seal.dealer_set_digest.as_slice());
         let decision = hold_decision(attempts, sealed, dealer_set_digest);
-        if decision == HoldDecision::SealMismatch {
-            self.inner
-                .metrics
-                .mpc_presig_seal_digest_mismatch_total
-                .inc();
-            error!(
-                "nonce batch {batch_index} for epoch {epoch}: this node skipped it over dealer \
-                 set {}, but it is sealed over {}; not holding its place",
-                hex::encode(dealer_set_digest),
-                sealed.map(hex::encode).unwrap_or_default(),
-            );
+        match decision {
+            HoldDecision::SealMismatch => {
+                self.inner
+                    .metrics
+                    .mpc_presig_seal_digest_mismatch_total
+                    .inc();
+                error!(
+                    "nonce batch {batch_index} for epoch {epoch}: this node skipped it over \
+                     dealer set {}, but it is sealed over {}; not holding its place",
+                    hex::encode(dealer_set_digest),
+                    sealed.map(hex::encode).unwrap_or_default(),
+                );
+            }
+            HoldDecision::NotYet => info!(
+                "nonce batch {batch_index} for epoch {epoch}: skipped on attempt {attempts}; not \
+                 holding its place before attempt {SKIPPED_ATTEMPTS_BEFORE_HOLDING}"
+            ),
+            HoldDecision::NoSeal => warn!(
+                "nonce batch {batch_index} for epoch {epoch}: skipped on attempt {attempts} and \
+                 not sealed on chain yet; not holding its place"
+            ),
+            HoldDecision::Hold => {}
         }
         decision
     }
@@ -2039,7 +2043,7 @@ impl MpcService {
                 signing_manager.refill_skip_reason(request)
             })
         };
-        if self.reconfig_due() || refill_waiting() {
+        if self.get_pending_epoch_change().is_some() || refill_waiting() {
             return;
         }
         let end = self
@@ -2063,7 +2067,7 @@ impl MpcService {
         };
         let beat_and_check = || {
             self.inner.metrics.task_heartbeat("mpc_service");
-            self.reconfig_due() || refill_waiting()
+            refill_waiting()
         };
         let (batch_size_per_weight, params) = {
             let mgr = mpc_manager.read().unwrap();
@@ -2104,7 +2108,7 @@ impl MpcService {
                 );
                 return SkippedBatchRetryEnd::SkippedAgain;
             }
-            Err(e) if self.reconfig_due() || refill_waiting() => {
+            Err(e) if self.get_pending_epoch_change().is_some() || refill_waiting() => {
                 info!(
                     "retry of skipped presig batch {batch_index} of epoch {epoch} cut short: {e}"
                 );

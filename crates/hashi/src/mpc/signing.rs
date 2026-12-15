@@ -767,13 +767,15 @@ impl SigningManager {
             .map_or(0, |b| b.pool.len())
     }
 
-    /// Remaining presignatures in the latest batch (used for refill checks).
+    /// Remaining presignatures in the latest built batch.
     pub fn presignatures_remaining(&self) -> usize {
         self.state
             .read()
             .unwrap()
             .batches
-            .last()
+            .iter()
+            .rev()
+            .find(|b| !b.is_skipped())
             .map_or(0, |b| b.remaining())
     }
 
@@ -5280,6 +5282,17 @@ pub(crate) mod tests {
                 .contains_key(&signing_id)
         );
         assert!(!setup.refill_rx.has_changed().unwrap());
+    }
+
+    #[test]
+    fn test_the_remaining_count_reads_the_newest_built_batch_past_a_skipped_one() {
+        let setup = SigningTestSetup::new(4);
+        let mgr = &setup.managers[0];
+        take_at(mgr, Address::new([5; 32]), 0).unwrap();
+        let remaining = mgr.presignatures_remaining();
+        assert_eq!(remaining, mgr.initial_presig_count() - 1);
+        mgr.hold_skipped_batch(1, 8, digest_for_test(1)).unwrap();
+        assert_eq!(mgr.presignatures_remaining(), remaining);
     }
 
     #[test]
