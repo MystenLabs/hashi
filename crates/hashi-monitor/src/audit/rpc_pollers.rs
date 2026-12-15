@@ -45,7 +45,7 @@ use tokio::time::Instant;
 /// seconds. The guardian cursor is the start of the current hour directory,
 /// which is finished 10 minutes after the hour, at the next poll. So it
 /// normally lags up to about 75 minutes. Sui and Bitcoin lag a few minutes.
-pub(super) const SOURCE_STALE_LIMIT: u64 = 3 * 60 * 60;
+pub(crate) const SOURCE_STALE_LIMIT: u64 = 3 * 60 * 60;
 
 pub struct RpcPollers {
     pub guardian_poller: GuardianWithdrawalsPoller,

@@ -304,6 +304,33 @@ fn load_keys(dir: &Path) -> Result<NetworkKeys> {
 
 impl SuiNetworkHandle {
     pub async fn fund(&mut self, requests: &[(Address, u64)]) -> Result<()> {
+        self.fund_with(requests, |coin, recipient| {
+            sui_sdk_types::Command::TransferObjects(TransferObjects {
+                objects: vec![coin],
+                address: recipient,
+            })
+        })
+        .await
+    }
+
+    pub async fn fund_address_balances(&mut self, requests: &[(Address, u64)]) -> Result<()> {
+        self.fund_with(requests, |coin, recipient| {
+            sui_sdk_types::Command::MoveCall(MoveCall {
+                package: Address::TWO,
+                module: Identifier::from_static("coin"),
+                function: Identifier::from_static("send_funds"),
+                type_arguments: vec![StructTag::sui().into()],
+                arguments: vec![coin, recipient],
+            })
+        })
+        .await
+    }
+
+    async fn fund_with(
+        &mut self,
+        requests: &[(Address, u64)],
+        send: impl Fn(Argument, Argument) -> sui_sdk_types::Command,
+    ) -> Result<()> {
         let private_key = self.user_keys.first().unwrap();
         let sender = private_key.public_key().derive_address();
         let price = self.client.get_reference_gas_price().await?;
@@ -324,10 +351,10 @@ impl SuiNetworkHandle {
             .map(|(i, request)| {
                 (
                     Input::Pure(request.0.to_bcs().unwrap()),
-                    sui_sdk_types::Command::TransferObjects(TransferObjects {
-                        objects: vec![Argument::NestedResult(0, i as u16)],
-                        address: Argument::Input(i as u16),
-                    }),
+                    send(
+                        Argument::NestedResult(0, i as u16),
+                        Argument::Input(i as u16),
+                    ),
                 )
             })
             .unzip();

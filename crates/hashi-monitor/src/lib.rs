@@ -25,7 +25,7 @@ pub mod config;
 /// Explicit, dormant emergency-pause governance capability.
 pub mod pause;
 
-/// The check of the pause keys, and sweeps of the marked ones.
+/// The check that each pause key can pay for its pause steps.
 pub mod pause_keys;
 
 /// Timing bounds of the withdrawal and deposit flows.

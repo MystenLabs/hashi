@@ -1,132 +1,182 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use hashi::sui_tx_executor::SweepOccasion;
+use hashi::cli::PAUSE_GAS_BUDGET;
 use hashi_types::guardian::time::UnixSeconds;
 use hashi_types::guardian::time::now_timestamp_secs;
 use sui_rpc::Client;
 use sui_rpc::proto::sui::rpc::v2::GetBalanceRequest;
-use sui_rpc::proto::sui::rpc::v2::GetServiceInfoRequest;
+use sui_sdk_types::Address;
 use sui_sdk_types::StructTag;
-use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 
+use crate::audit::SOURCE_STALE_LIMIT;
+use crate::audit::log_findings;
 use crate::config::Config;
 use crate::config::PauseConfig;
 use crate::findings::MonitorFinding;
 use crate::findings::PauseKeyUnusableReason;
-use crate::pause::PAUSE_KEY_MIN_ADDRESS_BALANCE_MIST;
+use crate::metrics::MonitorMetrics;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
-const SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
+const SOURCE_PAUSE_KEYS: &str = "pause_keys";
+
+pub async fn run(cfg: Config, metrics: Arc<MonitorMetrics>) {
+    let Some(pause) = cfg
+        .pause
+        .clone()
+        .filter(|pause| !pause.operators.is_empty())
+    else {
+        return;
+    };
+    let started_at = now_timestamp_secs();
+    let mut client = None;
+    let mut check = PauseKeyCheck::default();
+    let mut checks = tokio::time::interval(CHECK_INTERVAL);
+    checks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        checks.tick().await;
+        if client.is_none() {
+            client = hashi::sui_rpc_client::new_sui_rpc_client(&pause.transaction_rpc_url)
+                .inspect_err(|error| {
+                    tracing::error!(
+                        "pause keys unchecked: no client for the pause endpoint: {error:#}"
+                    )
+                })
+                .ok();
+        }
+        if let Some(client) = &client {
+            let (pause, mut client, previous) = (pause.clone(), client.clone(), check.clone());
+            let mut task =
+                tokio::spawn(async move { check_keys(&pause, &mut client, &previous).await });
+            match tokio::time::timeout(CHECK_INTERVAL, &mut task).await {
+                Ok(Ok(next)) => check = next,
+                Ok(Err(error)) => tracing::error!("pause key check failed: {error}"),
+                Err(_) => {
+                    task.abort();
+                    tracing::error!("pause key check timed out");
+                }
+            }
+        }
+        let now = now_timestamp_secs();
+        let mut findings = check.findings();
+        findings.extend(check.stale(started_at, now));
+        log_findings("pause_keys", "balances", &findings, cfg.alert_mode);
+        metrics.record_findings(
+            findings
+                .iter()
+                .filter(|finding| finding.alerts_in(cfg.alert_mode)),
+            now,
+        );
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct PauseKeyCheck {
-    pub findings: Vec<MonitorFinding>,
-    pub read_through: UnixSeconds,
+    by_operator: Vec<Option<MonitorFinding>>,
+    read_through: UnixSeconds,
 }
 
-pub fn spawn(cfg: &Config) -> Option<watch::Receiver<PauseKeyCheck>> {
-    let pause = cfg
-        .pause
-        .clone()
-        .filter(|pause| !pause.operators.is_empty())?;
-    let (sender, receiver) = watch::channel(PauseKeyCheck::default());
-    tokio::spawn(run(pause, sender));
-    Some(receiver)
-}
+impl PauseKeyCheck {
+    pub fn findings(&self) -> Vec<MonitorFinding> {
+        self.by_operator.iter().flatten().cloned().collect()
+    }
 
-async fn run(pause: PauseConfig, check: watch::Sender<PauseKeyCheck>) {
-    let mut client = match hashi::sui_rpc_client::new_sui_rpc_client(&pause.transaction_rpc_url) {
-        Ok(client) => client,
-        Err(error) => {
-            tracing::error!("pause keys unchecked: no client for the pause endpoint: {error:#}");
-            return;
-        }
-    };
-    let sweeping = pause.operators.iter().any(|operator| operator.sweep);
-    let mut checks = tokio::time::interval(CHECK_INTERVAL);
-    checks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut sweeps = tokio::time::interval(SWEEP_INTERVAL);
-    sweeps.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            biased;
-            _ = sweeps.tick(), if sweeping => {
-                if let Err(error) = sweep_marked_keys(&pause, &mut client).await {
-                    tracing::warn!("pause key sweep failed: {error:#}");
-                }
-            }
-            _ = checks.tick() => {
-                let read_through = check.borrow().read_through;
-                check.send_replace(check_keys(&pause, &mut client, read_through).await);
-            }
-        }
+    fn stale(&self, started_at: UnixSeconds, now: UnixSeconds) -> Option<MonitorFinding> {
+        let checked_through = self.read_through.max(started_at);
+        (now.saturating_sub(checked_through) > SOURCE_STALE_LIMIT).then_some(
+            MonitorFinding::SourceStale {
+                source: SOURCE_PAUSE_KEYS,
+                checked_through,
+                limit_secs: SOURCE_STALE_LIMIT,
+            },
+        )
     }
 }
 
 pub async fn check_keys(
     pause: &PauseConfig,
     client: &mut Client,
-    read_through: UnixSeconds,
+    previous: &PauseKeyCheck,
 ) -> PauseKeyCheck {
-    let mut findings = Vec::new();
+    let addresses = pause
+        .operators
+        .iter()
+        .map(|operator| {
+            operator
+                .key_address()
+                .inspect_err(|error| tracing::warn!("{error:#}"))
+        })
+        .collect::<Vec<_>>();
+    // One step per validator a key serves, plus an execute.
+    let mut steps = BTreeMap::<Address, u64>::new();
+    for address in addresses.iter().flatten() {
+        *steps.entry(*address).or_insert(1) += 1;
+    }
     let mut read_all = true;
-    for operator in &pause.operators {
+    let mut read = BTreeMap::<Address, (u64, u64)>::new();
+    let mut by_operator = Vec::with_capacity(addresses.len());
+    for (index, (operator, address)) in pause.operators.iter().zip(addresses).enumerate() {
         let validator = operator.validator_address;
-        let address = match hashi::keys::load_keypair_from_path(&operator.key_path) {
-            Ok(key) => key.verifying_key().derive_address(),
-            Err(error) => {
-                tracing::warn!(
-                    %validator,
-                    key = %operator.key_path.display(),
-                    "pause key unreadable: {error:#}"
-                );
-                findings.push(MonitorFinding::PauseKeyUnusable {
-                    validator,
-                    reason: PauseKeyUnusableReason::Unreadable,
-                });
-                continue;
-            }
+        let Ok(address) = address else {
+            by_operator.push(Some(MonitorFinding::PauseKeyUnusable {
+                validator,
+                reason: PauseKeyUnusableReason::Unreadable,
+            }));
+            continue;
         };
-        match balances(client, address).await {
-            Ok((address_balance, coin_balance))
-                if address_balance < PAUSE_KEY_MIN_ADDRESS_BALANCE_MIST =>
-            {
-                findings.push(MonitorFinding::PauseKeyUnusable {
+        let required = PAUSE_GAS_BUDGET * steps[&address];
+        let balance = match read.get(&address) {
+            Some(balance) => Ok(*balance),
+            None => balances(client, address)
+                .await
+                .inspect(|balance| _ = read.insert(address, *balance)),
+        };
+        by_operator.push(match balance {
+            Ok((address_balance, coin_balance)) => {
+                (address_balance < required).then_some(MonitorFinding::PauseKeyUnusable {
                     validator,
                     reason: PauseKeyUnusableReason::Underfunded {
                         address,
                         address_balance,
                         coin_balance,
+                        required,
                     },
                 })
             }
-            Ok(_) => {}
             Err(error) => {
                 read_all = false;
                 tracing::warn!(%validator, %address, "pause key balance read failed: {error:#}");
+                previous
+                    .by_operator
+                    .get(index)
+                    .cloned()
+                    .flatten()
+                    .filter(|finding| {
+                        matches!(finding, MonitorFinding::PauseKeyUnusable {
+                            reason: PauseKeyUnusableReason::Underfunded { address: held, .. },
+                            ..
+                        } if *held == address)
+                    })
             }
-        }
+        });
     }
     PauseKeyCheck {
-        findings,
+        by_operator,
         read_through: if read_all {
             now_timestamp_secs()
         } else {
-            read_through
+            previous.read_through
         },
     }
 }
 
-async fn balances(
-    client: &mut Client,
-    owner: sui_sdk_types::Address,
-) -> anyhow::Result<(u64, u64)> {
+async fn balances(client: &mut Client, owner: Address) -> anyhow::Result<(u64, u64)> {
     let balance = client
         .state_client()
         .get_balance(
@@ -144,142 +194,170 @@ async fn balances(
     ))
 }
 
-pub async fn sweep_marked_keys(pause: &PauseConfig, client: &mut Client) -> anyhow::Result<()> {
-    let info = client
-        .ledger_client()
-        .get_service_info(GetServiceInfoRequest::default())
-        .await?
-        .into_inner();
-    let chain = info
-        .chain_id()
-        .parse()
-        .context("the pause endpoint reported an invalid chain ID")?;
-    let epoch = info
-        .epoch_opt()
-        .context("the pause endpoint reported no epoch")?;
-
-    let mut swept = BTreeSet::new();
-    for operator in pause.operators.iter().filter(|operator| operator.sweep) {
-        let key = match hashi::keys::load_keypair_from_path(&operator.key_path) {
-            Ok(key) => key,
-            Err(error) => {
-                tracing::warn!(
-                    validator = %operator.validator_address,
-                    key = %operator.key_path.display(),
-                    "pause key unreadable: {error:#}"
-                );
-                continue;
-            }
-        };
-        let address = key.verifying_key().derive_address();
-        if !swept.insert(address) {
-            continue;
-        }
-        match hashi::sui_tx_executor::sweep_key_to_address_balance(
-            client,
-            &key,
-            chain,
-            || epoch,
-            None,
-            SweepOccasion::Routine,
-        )
-        .await
-        {
-            Ok(0) => {}
-            Ok(coin_objects) => tracing::info!(
-                %address,
-                coin_objects,
-                "swept a pause key's coins into its address balance"
-            ),
-            Err(error) => tracing::warn!(%address, "pause key sweep failed: {error:#}"),
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use e2e_tests::TestNetworksBuilder;
     use sui_crypto::ed25519::Ed25519PrivateKey;
     use sui_crypto::simple::SimpleKeypair;
-    use sui_sdk_types::Address;
 
     use super::*;
     use crate::config::PauseOperator;
 
-    const COINS: u64 = 3_000_000_000;
+    #[test]
+    fn an_unreadable_pause_key_error_names_neither_its_path_nor_its_contents() {
+        let operator = PauseOperator {
+            validator_address: Address::from_static("0xb"),
+            key_path: "-----BEGIN PRIVATE KEY----- secret".into(),
+        };
+        let error = format!("{:#}", operator.key_address().unwrap_err());
+        assert!(!error.contains("secret"), "{error}");
+        assert!(error.contains("not found"), "{error}");
+    }
 
-    fn underfunded(validator: Address, address: Address) -> MonitorFinding {
+    #[tokio::test]
+    async fn the_check_reports_its_findings_without_the_auditor() -> anyhow::Result<()> {
+        let keys = tempfile::tempdir()?;
+        let mut cfg = Config::for_tests();
+        cfg.pause = Some(pause_config(
+            "http://127.0.0.1:9",
+            vec![PauseOperator {
+                validator_address: Address::from_static("0xb"),
+                key_path: keys.path().join("missing.pem"),
+            }],
+        ));
+        let metrics = Arc::new(MonitorMetrics::new());
+        let task = tokio::spawn(run(cfg, metrics.clone()));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !metrics.render().contains("kind=\"PauseKeyUnusable\"") {
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "no finding recorded"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        task.abort();
+        Ok(())
+    }
+
+    fn pause_config(rpc_url: &str, operators: Vec<PauseOperator>) -> PauseConfig {
+        PauseConfig {
+            transaction_rpc_url: rpc_url.to_owned(),
+            operators,
+            object_id: None,
+            autopause: false,
+        }
+    }
+
+    fn underfunded(
+        validator: Address,
+        address: Address,
+        coin_balance: u64,
+        required: u64,
+    ) -> MonitorFinding {
         MonitorFinding::PauseKeyUnusable {
             validator,
             reason: PauseKeyUnusableReason::Underfunded {
                 address,
                 address_balance: 0,
-                coin_balance: 2 * COINS,
+                coin_balance,
+                required,
             },
         }
     }
 
     #[tokio::test]
-    async fn a_pause_key_that_cannot_pay_is_reported_until_its_coins_are_swept()
-    -> anyhow::Result<()> {
+    async fn a_pause_key_must_hold_a_budget_for_every_step_it_may_sign() -> anyhow::Result<()> {
         let mut networks = TestNetworksBuilder::new().with_nodes(4).build().await?;
-        let ids = networks.hashi_network().ids();
         let rpc_url = networks.sui_network().rpc_url.clone();
         let keys = tempfile::tempdir()?;
-        let swept = Address::from_static("0x9");
-        let kept = Address::from_static("0xa");
+        let node_path = keys.path().join("node.pem");
+        let node_validator = {
+            let node = networks.hashi_network().nodes()[0].config();
+            std::fs::write(&node_path, node.operator_private_key.clone().unwrap())?;
+            node.validator_address()?
+        };
+        let shared_key = SimpleKeypair::from(Ed25519PrivateKey::new([9; 32]));
+        let address = shared_key.verifying_key().derive_address();
+        networks
+            .sui_network_mut()
+            .fund(&[(address, 4 * PAUSE_GAS_BUDGET)])
+            .await?;
+        let shared_path = keys.path().join("shared.pem");
+        std::fs::write(&shared_path, shared_key.to_pem()?)?;
+        let shared = [Address::from_static("0x9"), Address::from_static("0xa")];
         let unreadable = Address::from_static("0xb");
-        let mut operators = Vec::new();
-        let mut addresses = Vec::new();
-        for (validator_address, seed, sweep) in [(swept, 9, true), (kept, 10, false)] {
-            let key = SimpleKeypair::from(Ed25519PrivateKey::new([seed; 32]));
-            let address = key.verifying_key().derive_address();
-            networks
-                .sui_network_mut()
-                .fund(&[(address, COINS), (address, COINS)])
-                .await?;
-            let key_path = keys.path().join(format!("{seed}.pem"));
-            std::fs::write(&key_path, key.to_pem()?)?;
-            operators.push(PauseOperator {
+        let mut operators = shared
+            .map(|validator_address| PauseOperator {
                 validator_address,
-                key_path,
-                sweep,
-            });
-            addresses.push(address);
-        }
+                key_path: shared_path.clone(),
+            })
+            .to_vec();
         operators.push(PauseOperator {
             validator_address: unreadable,
             key_path: keys.path().join("missing.pem"),
-            sweep: false,
         });
-        let pause = PauseConfig {
-            transaction_rpc_url: rpc_url.clone(),
-            operators,
-            object_id: Some(ids.hashi_object_id),
-            autopause: false,
-        };
-        let unreadable_key = MonitorFinding::PauseKeyUnusable {
-            validator: unreadable,
-            reason: PauseKeyUnusableReason::Unreadable,
-        };
+        operators.push(PauseOperator {
+            validator_address: node_validator,
+            key_path: node_path,
+        });
+        let pause = pause_config(&rpc_url, operators);
         let mut client = hashi::sui_rpc_client::new_sui_rpc_client(&rpc_url)?;
 
-        let before = check_keys(&pause, &mut client, 0).await;
+        let check = check_keys(&pause, &mut client, &PauseKeyCheck::default()).await;
         assert_eq!(
-            before.findings,
+            check.findings(),
             vec![
-                underfunded(swept, addresses[0]),
-                underfunded(kept, addresses[1]),
-                unreadable_key.clone(),
+                underfunded(
+                    shared[0],
+                    address,
+                    4 * PAUSE_GAS_BUDGET,
+                    3 * PAUSE_GAS_BUDGET
+                ),
+                underfunded(
+                    shared[1],
+                    address,
+                    4 * PAUSE_GAS_BUDGET,
+                    3 * PAUSE_GAS_BUDGET
+                ),
+                MonitorFinding::PauseKeyUnusable {
+                    validator: unreadable,
+                    reason: PauseKeyUnusableReason::Unreadable,
+                },
             ]
         );
-        assert!(before.read_through > 0);
-        sweep_marked_keys(&pause, &mut client).await?;
-        assert_eq!(
-            check_keys(&pause, &mut client, 0).await.findings,
-            vec![underfunded(kept, addresses[1]), unreadable_key]
+        assert!(check.read_through > 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_pause_key_keeps_its_finding_while_its_balance_is_unread() -> anyhow::Result<()> {
+        let keys = tempfile::tempdir()?;
+        let key = SimpleKeypair::from(Ed25519PrivateKey::new([9; 32]));
+        let key_path = keys.path().join("key.pem");
+        std::fs::write(&key_path, key.to_pem()?)?;
+        let validator_address = Address::from_static("0x9");
+        let pause = pause_config(
+            "http://127.0.0.1:9",
+            vec![PauseOperator {
+                validator_address,
+                key_path,
+            }],
         );
+        let finding = underfunded(
+            validator_address,
+            key.verifying_key().derive_address(),
+            0,
+            2 * PAUSE_GAS_BUDGET,
+        );
+        let previous = PauseKeyCheck {
+            by_operator: vec![Some(finding.clone())],
+            read_through: 7,
+        };
+        let mut client = hashi::sui_rpc_client::new_sui_rpc_client(&pause.transaction_rpc_url)?;
+
+        let check = check_keys(&pause, &mut client, &previous).await;
+        assert_eq!(check.findings(), vec![finding]);
+        assert_eq!(check.read_through, 7);
         Ok(())
     }
 }

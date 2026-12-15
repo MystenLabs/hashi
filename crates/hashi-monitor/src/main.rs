@@ -7,8 +7,8 @@
 //! 1. It loads the config file, binds the metrics port, and monitors from
 //!    where its snapshot says the last run stopped, or on a first run from
 //!    the bridge's genesis on Sui.
-//! 2. With pause operators, it checks their keys and sweeps the marked ones.
-//!    See `pause_keys`.
+//! 2. With pause operators, it checks from startup that their keys can pay for
+//!    a pause. See `pause_keys`.
 //!
 //! Assumptions:
 //! - The metrics port must bind before the audit starts, since alerting
@@ -69,9 +69,8 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     });
-    let pause_key_check = hashi_monitor::pause_keys::spawn(&cfg);
-    let mut auditor =
-        hashi_monitor::audit::Auditor::new(&cfg, metrics, store, pause_key_check).await?;
+    tokio::spawn(hashi_monitor::pause_keys::run(cfg.clone(), metrics.clone()));
+    let mut auditor = hashi_monitor::audit::Auditor::new(&cfg, metrics, store).await?;
     auditor.run().await?;
 
     Ok(())

@@ -83,10 +83,23 @@ pub struct PauseOperator {
     pub validator_address: sui_sdk_types::Address,
     /// Its operator key file.
     pub key_path: PathBuf,
-    /// Sweep the key's coins into its address balance every 10 minutes. Set it
-    /// only for a key nothing else signs with.
-    #[serde(default)]
-    pub sweep: bool,
+}
+
+impl PauseOperator {
+    pub fn key_address(&self) -> anyhow::Result<sui_sdk_types::Address> {
+        hashi::keys::load_keypair_from_path(&self.key_path)
+            .map(|key| key.verifying_key().derive_address())
+            .map_err(|error| {
+                let reason = error
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+                    .map_or_else(|| "not a key".to_owned(), |error| error.kind().to_string());
+                anyhow::anyhow!(
+                    "the pause key of validator {} is unreadable: {reason}",
+                    self.validator_address
+                )
+            })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
