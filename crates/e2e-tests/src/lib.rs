@@ -3319,6 +3319,162 @@ mod tests {
         run_complaint_recovery_after_allowlist_update(true).await
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_a_node_carries_on_past_a_presig_batch_it_skipped() -> Result<()> {
+        use hashi::mpc::types::SigningError;
+        use std::time::Duration;
+        use tokio::time::Instant;
+
+        tracing_subscriber::fmt()
+            .with_test_writer()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::from_default_env()
+                    .add_directive(tracing::Level::INFO.into()),
+            )
+            .try_init()
+            .ok();
+
+        const VICTIM: usize = 3;
+        const BAD_DEALERS: [usize; 2] = [0, 1];
+        let poll = Duration::from_millis(500);
+        let request_id = |index: u64| {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&index.to_be_bytes());
+            sui_sdk_types::Address::new(bytes)
+        };
+        let past_refill_point = |start: u64, size: usize| {
+            start..=start + (size - size / hashi::constants::PRESIG_REFILL_DIVISOR) as u64
+        };
+
+        let mut test_networks = fault_tolerant_builder().build().await?;
+        let nodes = test_networks.hashi_network().nodes();
+        let epoch = nodes[0].hashi().onchain_state().epoch();
+        wait_for_signing_manager(nodes, epoch, Duration::from_secs(120)).await?;
+        let victim_address = nodes[VICTIM].validator_address();
+
+        for i in BAD_DEALERS {
+            let bad_dealer = &mut test_networks.hashi_network_mut().nodes_mut()[i];
+            bad_dealer.config_mut().test_corrupt_shares_for = Some(victim_address);
+            bad_dealer.restart().await?;
+        }
+        let nodes = test_networks.hashi_network().nodes();
+        wait_for_signing_manager(nodes, epoch, Duration::from_secs(120)).await?;
+
+        let victim = nodes[VICTIM]
+            .hashi()
+            .signing_manager_for(epoch)
+            .expect("just waited for it");
+        let pool_size = victim.initial_presig_count();
+        for index in past_refill_point(0, pool_size) {
+            let results =
+                sign_on_all_nodes(nodes, b"batch 0", epoch, request_id(index), index, None).await;
+            assert_all_signatures_match(results);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(420);
+        let mut next_batch_0_index = *past_refill_point(0, pool_size).end() + 1;
+        let mut last_nudge = Instant::now();
+        while victim.skipped_batches().is_empty() {
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "the victim never held batch 1's place; it is on batch {}",
+                victim.batch_index()
+            );
+            if last_nudge.elapsed() > Duration::from_secs(30) {
+                let results = sign_on_all_nodes(
+                    nodes,
+                    b"batch 0",
+                    epoch,
+                    request_id(next_batch_0_index),
+                    next_batch_0_index,
+                    None,
+                )
+                .await;
+                assert_all_signatures_match(results);
+                next_batch_0_index += 1;
+                last_nudge = Instant::now();
+            }
+            tokio::time::sleep(poll).await;
+        }
+        let held = victim.skipped_batches();
+        assert_eq!(held.len(), 1);
+        let hole = held[0];
+        assert_eq!((hole.batch_index, hole.start_index), (1, pool_size as u64));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while nodes[VICTIM]
+            .hashi()
+            .metrics
+            .mpc_presig_skipped_batches
+            .get()
+            != 1
+        {
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "the victim's skipped-batch gauge never reached 1"
+            );
+            tokio::time::sleep(poll).await;
+        }
+
+        for i in BAD_DEALERS {
+            let bad_dealer = &mut test_networks.hashi_network_mut().nodes_mut()[i];
+            bad_dealer.config_mut().test_corrupt_shares_for = None;
+            bad_dealer.restart().await?;
+        }
+        let nodes = test_networks.hashi_network().nodes();
+        wait_for_signing_manager(nodes, epoch, Duration::from_secs(120)).await?;
+        let restarted: Vec<_> = BAD_DEALERS
+            .iter()
+            .map(|&i| {
+                nodes[i]
+                    .hashi()
+                    .signing_manager_for(epoch)
+                    .expect("just waited for it")
+            })
+            .collect();
+        for manager in &restarted {
+            manager.trigger_refill();
+        }
+        let deadline = Instant::now() + Duration::from_secs(240);
+        while !restarted.iter().all(|manager| manager.has_next_batch()) {
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "the restarted dealers never rebuilt batch 1"
+            );
+            tokio::time::sleep(poll).await;
+        }
+
+        for index in past_refill_point(hole.start_index, hole.size) {
+            let mut results =
+                sign_on_all_nodes(nodes, b"batch 1", epoch, request_id(index), index, None).await;
+            assert!(matches!(
+                results.remove(VICTIM),
+                Err(SigningError::PresigBatchSkipped { batch_index: 1 })
+            ));
+            assert_all_signatures_match(results);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(300);
+        while !nodes.iter().all(|node| {
+            node.hashi()
+                .signing_manager_for(epoch)
+                .is_some_and(|manager| manager.prefetched_batch_index() == Some(2))
+        }) {
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "batch 2 was not built on every node; the victim is on batch {}",
+                victim.batch_index()
+            );
+            tokio::time::sleep(poll).await;
+        }
+        let index = hole.start_index + hole.size as u64;
+        let results =
+            sign_on_all_nodes(nodes, b"batch 2", epoch, request_id(index), index, None).await;
+        assert_all_signatures_match(results);
+        assert_eq!(victim.batch_index(), 2);
+        assert_eq!(victim.skipped_batches(), vec![hole]);
+        Ok(())
+    }
+
     async fn build_and_rotate_once(builder: TestNetworksBuilder) -> Result<TestNetworks> {
         let mut test_networks = builder.build().await?;
         let initial_epoch = {

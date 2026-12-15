@@ -1519,6 +1519,9 @@ pub enum SigningError {
 
     #[error("Presig batch {batch_index} was sealed with randomness that is not 32 bytes")]
     MalformedSealRandomness { batch_index: u32 },
+
+    #[error("Presig batch {batch_index} was skipped by this node")]
+    PresigBatchSkipped { batch_index: u32 },
 }
 
 pub type SigningResult<T> = Result<T, SigningError>;

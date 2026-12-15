@@ -36,12 +36,18 @@ use crate::mpc::MpcManager;
 use crate::mpc::MpcOutput;
 use crate::mpc::RefillRequest;
 use crate::mpc::SigningManager;
+use crate::mpc::mpc_except_signing::LocalSkip;
+use crate::mpc::mpc_except_signing::NoncePartyCaller;
+use crate::mpc::mpc_except_signing::NoncePartyWatch;
 use crate::mpc::mpc_except_signing::VerifiedNonceCerts;
 use crate::mpc::mpc_except_signing::describe_local_skips;
 use crate::mpc::mpc_except_signing::spawn_blocking;
 use crate::mpc::presig_seal;
 use crate::mpc::rpc::RpcP2PChannel;
+use crate::mpc::signing::FillRefusal;
 use crate::mpc::signing::IdentityInputs;
+use crate::mpc::signing::RetainedPresigs;
+use crate::mpc::signing::SkippedBatch;
 use crate::mpc::types::CertificateV1;
 use crate::mpc::types::MpcOutputRecoveryOutcome;
 use crate::mpc::types::NonceCertToVerify;
@@ -60,6 +66,8 @@ use hashi_types::move_types;
 use hashi_types::move_types::ReconfigCompletionMessage;
 
 const RETRY_INTERVAL: Duration = Duration::from_secs(10);
+const SKIPPED_BATCH_RETRY_INTERVAL: Duration = Duration::from_secs(300);
+const SKIPPED_ATTEMPTS_BEFORE_HOLDING: u32 = 3;
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PROTOCOL_ATTEMPTS: u32 = 3;
 const START_RECONFIG_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -132,6 +140,103 @@ pub struct MpcService {
     recovery_backup_epoch: Mutex<Option<u64>>,
     replacement_keys_target_epoch: Mutex<Option<u64>>,
     presig_seal_tasks: Mutex<tokio::task::JoinSet<()>>,
+    skipped_attempts: Mutex<HashMap<(u64, u32), u32>>,
+    skipped_batch_retries: Mutex<SkippedBatchRetries>,
+}
+
+#[derive(Default)]
+struct SkippedBatchRetries {
+    not_before: Option<tokio::time::Instant>,
+    last_tried: HashMap<(u64, u32), tokio::time::Instant>,
+}
+
+enum NonceBatchOutcome {
+    Built {
+        presignatures: Presignatures,
+        dealer_set_digest: [u8; 32],
+    },
+    Skipped {
+        size: usize,
+        dealer_set_digest: [u8; 32],
+        skips: String,
+    },
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct NonceCertsUnreadable(anyhow::Error);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HoldDecision {
+    NotYet,
+    NoSeal,
+    SealMismatch,
+    Hold,
+}
+
+fn hold_decision(
+    skipped_attempts: u32,
+    sealed_digest: Option<&[u8]>,
+    attempt_digest: &[u8; 32],
+) -> HoldDecision {
+    match sealed_digest {
+        Some(sealed) if sealed != attempt_digest.as_slice() => HoldDecision::SealMismatch,
+        _ if skipped_attempts < SKIPPED_ATTEMPTS_BEFORE_HOLDING => HoldDecision::NotYet,
+        None => HoldDecision::NoSeal,
+        Some(_) => HoldDecision::Hold,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SkippedBatchRetryEnd {
+    Filled,
+    FillRefused,
+    SkippedAgain,
+    CutShort,
+    CertsUnreadable,
+    Failed,
+}
+
+fn skipped_batch_retry_delay(end: SkippedBatchRetryEnd) -> Duration {
+    match end {
+        SkippedBatchRetryEnd::CutShort | SkippedBatchRetryEnd::CertsUnreadable => RETRY_INTERVAL,
+        SkippedBatchRetryEnd::Filled
+        | SkippedBatchRetryEnd::FillRefused
+        | SkippedBatchRetryEnd::SkippedAgain
+        | SkippedBatchRetryEnd::Failed => SKIPPED_BATCH_RETRY_INTERVAL,
+    }
+}
+
+fn least_recently_tried(
+    skipped: &[SkippedBatch],
+    last_tried: impl Fn(u32) -> Option<tokio::time::Instant>,
+) -> Option<SkippedBatch> {
+    skipped
+        .iter()
+        .min_by_key(|batch| (last_tried(batch.batch_index), batch.batch_index))
+        .copied()
+}
+
+fn describe_skips(local_skips: &[LocalSkip]) -> String {
+    format!(
+        "{} dealer(s) for node-local reasons ({})",
+        local_skips.len(),
+        describe_local_skips(local_skips),
+    )
+}
+
+fn discarded_nonce_batch(epoch: u64, batch_index: u32, skips: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "nonce batch {batch_index} for epoch {epoch} skipped {skips}; discarding so this node \
+         does not install a batch its peers did not build"
+    )
+}
+
+fn refill_request_waiting(
+    refill_rx: &watch::Receiver<RefillRequest>,
+    skip_reason: impl FnOnce(RefillRequest) -> Option<String>,
+) -> bool {
+    refill_rx.has_changed().unwrap_or(false) && skip_reason(*refill_rx.borrow()).is_none()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -212,6 +317,8 @@ impl MpcService {
             recovery_backup_epoch: Mutex::new(None),
             replacement_keys_target_epoch: Mutex::new(None),
             presig_seal_tasks: Mutex::new(tokio::task::JoinSet::new()),
+            skipped_attempts: Mutex::new(HashMap::new()),
+            skipped_batch_retries: Mutex::new(SkippedBatchRetries::default()),
         };
         let handle = MpcHandle { key_ready_rx };
         (service, handle)
@@ -288,12 +395,17 @@ impl MpcService {
             // RECONCILE_TICK): the signing-time update in
             // `forward_signing_results` alone leaves the gauge frozen — at 0
             // after a restart — whenever no withdrawals are flowing.
-            if let Some(manager) = self.inner.current_signing_manager() {
+            let manager = self.inner.current_signing_manager();
+            if let Some(manager) = &manager {
                 self.inner
                     .metrics
                     .presig_pool_remaining
                     .set(manager.presignatures_remaining() as i64);
             }
+            self.inner
+                .metrics
+                .mpc_presig_skipped_batches
+                .set(manager.map_or(0, |manager| manager.skipped_batches().len() as i64));
             // Check for pending reconfig before blocking on `recv()`.
             if let Some(epoch) = self.get_pending_epoch_change() {
                 self.drive_reconfig(epoch).await;
@@ -873,7 +985,7 @@ impl MpcService {
         &self,
         epoch: u64,
         batch_index: u32,
-    ) -> anyhow::Result<(RuntimeCommittee, Presignatures, u16, Parameters, [u8; 32])> {
+    ) -> anyhow::Result<(RuntimeCommittee, u16, Parameters, NonceBatchOutcome)> {
         let onchain_state = self.inner.onchain_state().clone();
         let committee = onchain_state
             .state()
@@ -951,22 +1063,15 @@ impl MpcService {
             batch_index,
             &p2p_channel,
             &admitted,
-            Some((onchain_state_for_certs.clone(), epoch)),
+            Some(NoncePartyWatch {
+                chain: Some((onchain_state_for_certs.clone(), epoch)),
+                caller: NoncePartyCaller::Refill,
+            }),
             metrics,
         )
         .await;
         drop(_timer);
         let outcome = nonce_result.map_err(|e| anyhow::anyhow!("Nonce generation failed: {e}"))?;
-        if !outcome.local_skips.is_empty() {
-            metrics.mpc_nonce_local_skip_batches_total.inc();
-            anyhow::bail!(
-                "nonce batch {batch_index} for epoch {epoch} skipped {} dealer(s) for \
-                 node-local reasons ({}); discarding so this node does not install a batch its peers did not build",
-                outcome.local_skips.len(),
-                describe_local_skips(&outcome.local_skips),
-            );
-        }
-        let dealer_count = outcome.outputs.len();
         let (batch_size_per_weight, params) = {
             let mgr = mpc_manager.read().unwrap();
             (
@@ -977,6 +1082,24 @@ impl MpcService {
                 },
             )
         };
+        if !outcome.local_skips.is_empty() {
+            metrics.mpc_nonce_local_skip_batches_total.inc();
+            let skips = describe_skips(&outcome.local_skips);
+            if outcome.skipped_only_over_withheld_complaints(served_weight, batch_size_per_weight) {
+                return Ok((
+                    committee,
+                    batch_size_per_weight,
+                    params,
+                    NonceBatchOutcome::Skipped {
+                        size: presig_count(served_weight as usize, params, batch_size_per_weight),
+                        dealer_set_digest,
+                        skips,
+                    },
+                ));
+            }
+            return Err(discarded_nonce_batch(epoch, batch_index, &skips));
+        }
+        let dealer_count = outcome.outputs.len();
         let _timer = metrics
             .mpc_presig_conversion_duration_seconds
             .with_label_values(&[MPC_LABEL_NONCE_GENERATION])
@@ -1003,16 +1126,83 @@ impl MpcService {
         );
         Ok((
             committee,
-            presignatures,
             batch_size_per_weight,
             params,
-            dealer_set_digest,
+            NonceBatchOutcome::Built {
+                presignatures,
+                dealer_set_digest,
+            },
         ))
     }
 
+    fn count_skipped_attempt(&self, epoch: u64, batch_index: u32) -> u32 {
+        let mut attempts = self.skipped_attempts.lock().unwrap();
+        attempts.retain(|(e, _), _| *e == epoch);
+        let count = attempts.entry((epoch, batch_index)).or_default();
+        *count += 1;
+        *count
+    }
+
+    fn reconfig_due(&self) -> bool {
+        let onchain_state = self.inner.onchain_state();
+        self.get_pending_epoch_change().is_some()
+            || (onchain_state.epoch() < onchain_state.latest_checkpoint_epoch()
+                && !self.reconfig_held())
+    }
+
+    fn defer_skipped_batch_retries(&self) {
+        self.skipped_batch_retries.lock().unwrap().not_before =
+            Some(tokio::time::Instant::now() + SKIPPED_BATCH_RETRY_INTERVAL);
+    }
+
+    fn forget_skipped_attempts(&self, epoch: u64, batch_index: u32) {
+        self.skipped_attempts
+            .lock()
+            .unwrap()
+            .remove(&(epoch, batch_index));
+    }
+
+    fn decide_to_hold(
+        &self,
+        epoch: u64,
+        batch_index: u32,
+        dealer_set_digest: &[u8; 32],
+    ) -> HoldDecision {
+        let attempts = self.count_skipped_attempt(epoch, batch_index);
+        let seals = self.inner.onchain_state().presig_seals(epoch);
+        let sealed = seals
+            .get(&batch_index)
+            .map(|seal| seal.dealer_set_digest.as_slice());
+        let decision = hold_decision(attempts, sealed, dealer_set_digest);
+        if decision == HoldDecision::SealMismatch {
+            self.inner
+                .metrics
+                .mpc_presig_seal_digest_mismatch_total
+                .inc();
+            error!(
+                "nonce batch {batch_index} for epoch {epoch}: this node skipped it over dealer \
+                 set {}, but it is sealed over {}; not holding its place",
+                hex::encode(dealer_set_digest),
+                sealed.map(hex::encode).unwrap_or_default(),
+            );
+        }
+        decision
+    }
+
     async fn prepare_signing(&self, epoch: u64, output: &MpcOutput) -> anyhow::Result<()> {
-        let (committee, presignatures, batch_size_per_weight, params, dealer_set_digest) =
+        let (committee, batch_size_per_weight, params, batch) =
             self.generate_presignatures(epoch, 0).await?;
+        let (presignatures, dealer_set_digest) = match batch {
+            NonceBatchOutcome::Built {
+                presignatures,
+                dealer_set_digest,
+            } => (presignatures, dealer_set_digest),
+            NonceBatchOutcome::Skipped { skips, .. } => {
+                self.count_skipped_attempt(epoch, 0);
+                return Err(discarded_nonce_batch(epoch, 0, &skips));
+            }
+        };
+        self.forget_skipped_attempts(epoch, 0);
         let address = self.inner.config.validator_address()?;
         let share_owners = self.share_owners_for_epoch(epoch)?;
         let (signing_manager, _identity) = SigningManager::new(
@@ -1075,38 +1265,44 @@ impl MpcService {
         )
     }
 
-    async fn recover_presigning_state(&self, output: &MpcOutput) -> anyhow::Result<PresigRecovery> {
-        let (num_consumed, epoch, committee, pending) = {
-            let state = self.inner.onchain_state().state();
-            let hashi = state.hashi();
-            let num_consumed = hashi.num_consumed_presigs;
-            let epoch = hashi.committees.epoch();
-            let committee = hashi
-                .committees
-                .committees()
-                .get(&epoch)
-                .ok_or_else(|| anyhow::anyhow!("No committee found for epoch {epoch}"))?
-                .clone();
-            let mut pending: HashSet<u64> = HashSet::new();
-            for txn in hashi.bitcoin().withdrawal_queue.withdrawal_txns().values() {
-                if txn.signing_epoch() != epoch {
-                    continue;
-                }
-                for signature in &txn.signing.signatures {
-                    if let move_types::MpcSig::Pending(index) = signature {
-                        anyhow::ensure!(
-                            *index < num_consumed,
-                            "pending presig index {index} is not below allocation cursor {num_consumed}",
-                        );
-                        anyhow::ensure!(
-                            pending.insert(*index),
-                            "pending presig index {index} is assigned more than once",
-                        );
-                    }
+    fn presig_cursor_and_pending(&self) -> anyhow::Result<(u64, u64, HashSet<u64>)> {
+        let state = self.inner.onchain_state().state();
+        let hashi = state.hashi();
+        let num_consumed = hashi.num_consumed_presigs;
+        let epoch = hashi.committees.epoch();
+        let mut pending: HashSet<u64> = HashSet::new();
+        for txn in hashi.bitcoin().withdrawal_queue.withdrawal_txns().values() {
+            if txn.signing_epoch() != epoch {
+                continue;
+            }
+            for signature in &txn.signing.signatures {
+                if let move_types::MpcSig::Pending(index) = signature {
+                    anyhow::ensure!(
+                        *index < num_consumed,
+                        "pending presig index {index} is not below allocation cursor {num_consumed}",
+                    );
+                    anyhow::ensure!(
+                        pending.insert(*index),
+                        "pending presig index {index} is assigned more than once",
+                    );
                 }
             }
-            (num_consumed, epoch, committee, pending)
-        };
+        }
+        Ok((epoch, num_consumed, pending))
+    }
+
+    async fn recover_presigning_state(&self, output: &MpcOutput) -> anyhow::Result<PresigRecovery> {
+        let (epoch, num_consumed, pending) = self.presig_cursor_and_pending()?;
+        let committee = self
+            .inner
+            .onchain_state()
+            .state()
+            .hashi()
+            .committees
+            .committees()
+            .get(&epoch)
+            .ok_or_else(|| anyhow::anyhow!("No committee found for epoch {epoch}"))?
+            .clone();
         let mpc_manager = self
             .inner
             .mpc_manager()
@@ -1182,24 +1378,53 @@ impl MpcService {
                 pending.iter().any(|&p| p >= start && p < end)
             })
             .unwrap_or_else(|| boundaries.len().saturating_sub(1));
-        let mut retained: Vec<(Presignatures, u32, u64, [u8; 32])> = Vec::new();
+        let mut retained: Vec<(RetainedPresigs, u32, u64, [u8; 32])> = Vec::new();
+        let mut held: Vec<u32> = Vec::new();
         // TODO(IOP-529): Avoid the double cert-fetch in presig recovery.
         for &(bidx, start, size) in boundaries.iter().skip(first_pending) {
             self.bail_if_reconfig_pending()?;
-            let (presigs, dealer_set_digest) = self
+            let batch = self
                 .recover_presignatures_from_certs(
                     &mpc_manager,
                     epoch,
                     bidx,
                     batch_size_per_weight,
                     params,
+                    NoncePartyCaller::RestartRebuild,
                 )
                 .await?;
-            anyhow::ensure!(
-                presigs.len() == size,
-                "batch {bidx} boundary size {size} (Phase 1) != reconstructed len {} (Phase 2)",
-                presigs.len(),
-            );
+            let (presigs, dealer_set_digest) = match batch {
+                NonceBatchOutcome::Built {
+                    presignatures,
+                    dealer_set_digest,
+                } => {
+                    self.forget_skipped_attempts(epoch, bidx);
+                    anyhow::ensure!(
+                        presignatures.len() == size,
+                        "batch {bidx} boundary size {size} (Phase 1) != reconstructed len {} (Phase 2)",
+                        presignatures.len(),
+                    );
+                    (RetainedPresigs::Built(presignatures), dealer_set_digest)
+                }
+                NonceBatchOutcome::Skipped {
+                    size: skipped_size,
+                    dealer_set_digest,
+                    skips,
+                } => {
+                    anyhow::ensure!(
+                        self.decide_to_hold(epoch, bidx, &dealer_set_digest) == HoldDecision::Hold,
+                        "AVID nonce recovery for epoch {epoch} batch {bidx} skipped {skips}; \
+                         cannot rebuild the original batch",
+                    );
+                    anyhow::ensure!(
+                        skipped_size == size,
+                        "batch {bidx} boundary size {size} (Phase 1) != skipped batch size \
+                         {skipped_size} (Phase 2)",
+                    );
+                    held.push(bidx);
+                    (RetainedPresigs::Skipped { size }, dealer_set_digest)
+                }
+            };
             retained.push((presigs, bidx, start, dealer_set_digest));
         }
         anyhow::ensure!(
@@ -1237,10 +1462,16 @@ impl MpcService {
             self.identity_inputs(epoch, batch_size_per_weight),
         )?;
         self.inner.store_signing_manager(signing_manager);
+        for bidx in &held {
+            self.forget_skipped_attempts(epoch, *bidx);
+        }
+        if !held.is_empty() {
+            self.defer_skipped_batch_retries();
+        }
         info!(
             "Recovered presigning state: {retained_count} of {} batch(es) retained from \
              first_pending_batch={first_pending}, recovered_end={recovered_end}, \
-             num_consumed_presigs={num_consumed}, pending={}",
+             num_consumed_presigs={num_consumed}, pending={}, held as skipped: {held:?}",
             boundaries.len(),
             pending.len(),
         );
@@ -1336,8 +1567,9 @@ impl MpcService {
             Err(_) => return,
         };
         let epoch = self.inner.onchain_state().epoch();
-        if self.inner.signing_manager_for(epoch).is_some() {
+        if let Some(signing_manager) = self.inner.signing_manager_for(epoch) {
             self.restore_current_manager(epoch).await;
+            self.tend_skipped_batches(epoch, &signing_manager).await;
             return;
         }
         if self.get_pending_epoch_change().is_some() {
@@ -1714,18 +1946,219 @@ impl MpcService {
             return Ok(());
         }
         let batch_index = request.batch_index;
-        let (_, presignatures, batch_size_per_weight, _, dealer_set_digest) =
+        let (_, batch_size_per_weight, _, batch) =
             self.generate_presignatures(epoch, batch_index).await?;
         if self.inner.onchain_state().epoch() != epoch {
             return Err(anyhow::anyhow!("Epoch changed during presignature refill"));
         }
-        signing_manager.set_next_batch(
+        match batch {
+            NonceBatchOutcome::Built {
+                presignatures,
+                dealer_set_digest,
+            } => {
+                self.forget_skipped_attempts(epoch, batch_index);
+                signing_manager.set_next_batch(
+                    batch_index,
+                    presignatures,
+                    dealer_set_digest,
+                    self.identity_inputs(epoch, batch_size_per_weight),
+                );
+                Ok(())
+            }
+            NonceBatchOutcome::Skipped {
+                size,
+                dealer_set_digest,
+                skips,
+            } => {
+                if self.decide_to_hold(epoch, batch_index, &dealer_set_digest) != HoldDecision::Hold
+                {
+                    return Err(discarded_nonce_batch(epoch, batch_index, &skips));
+                }
+                signing_manager
+                    .hold_skipped_batch(batch_index, size, dealer_set_digest)
+                    .map_err(|reason| {
+                        anyhow::anyhow!(
+                            "nonce batch {batch_index} for epoch {epoch} skipped {skips}; not \
+                             holding its place because {reason}"
+                        )
+                    })?;
+                self.forget_skipped_attempts(epoch, batch_index);
+                self.defer_skipped_batch_retries();
+                warn!(
+                    "nonce batch {batch_index} for epoch {epoch} skipped {skips}; holding its \
+                     place ({size} presigs) and carrying on with later batches"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    async fn tend_skipped_batches(&self, epoch: u64, signing_manager: &Arc<SigningManager>) {
+        if signing_manager.skipped_batches().is_empty() {
+            *self.skipped_batch_retries.lock().unwrap() = SkippedBatchRetries::default();
+            return;
+        }
+        let now = tokio::time::Instant::now;
+        if self
+            .skipped_batch_retries
+            .lock()
+            .unwrap()
+            .not_before
+            .is_some_and(|not_before| now() < not_before)
+        {
+            return;
+        }
+        let (num_consumed, pending) = match self.presig_cursor_and_pending() {
+            Ok((chain_epoch, num_consumed, pending)) if chain_epoch == epoch => {
+                (num_consumed, pending)
+            }
+            Ok(_) => return,
+            Err(e) => {
+                warn!("skipped presig batches of epoch {epoch} not tended: {e}");
+                self.skipped_batch_retries.lock().unwrap().not_before =
+                    Some(now() + RETRY_INTERVAL);
+                return;
+            }
+        };
+        signing_manager.retire_spent_skipped_batches(num_consumed, &pending);
+        let skipped = signing_manager.skipped_batches();
+        let batch = {
+            let mut retries = self.skipped_batch_retries.lock().unwrap();
+            retries.last_tried.retain(|(e, batch_index), _| {
+                *e == epoch && skipped.iter().any(|b| b.batch_index == *batch_index)
+            });
+            least_recently_tried(&skipped, |batch_index| {
+                retries.last_tried.get(&(epoch, batch_index)).copied()
+            })
+        };
+        let Some(batch) = batch else {
+            return;
+        };
+        let refill_waiting = || {
+            refill_request_waiting(&self.refill_rx, |request| {
+                signing_manager.refill_skip_reason(request)
+            })
+        };
+        if self.reconfig_due() || refill_waiting() {
+            return;
+        }
+        let end = self
+            .retry_skipped_batch(epoch, signing_manager, batch, &refill_waiting)
+            .await;
+        let mut retries = self.skipped_batch_retries.lock().unwrap();
+        retries.last_tried.insert((epoch, batch.batch_index), now());
+        retries.not_before = Some(now() + skipped_batch_retry_delay(end));
+    }
+
+    async fn retry_skipped_batch(
+        &self,
+        epoch: u64,
+        signing_manager: &Arc<SigningManager>,
+        batch: SkippedBatch,
+        refill_waiting: &(dyn Fn() -> bool + Sync),
+    ) -> SkippedBatchRetryEnd {
+        let batch_index = batch.batch_index;
+        let Some(mpc_manager) = self.inner.mpc_manager() else {
+            return SkippedBatchRetryEnd::Failed;
+        };
+        let beat_and_check = || {
+            self.inner.metrics.task_heartbeat("mpc_service");
+            self.reconfig_due() || refill_waiting()
+        };
+        let (batch_size_per_weight, params) = {
+            let mgr = mpc_manager.read().unwrap();
+            if let Err(e) = mgr.ensure_manager_epoch(epoch) {
+                warn!("skipped presig batch {batch_index} of epoch {epoch} not retried: {e}");
+                return SkippedBatchRetryEnd::Failed;
+            }
+            (
+                mgr.batch_size_per_weight,
+                Parameters {
+                    t: mgr.mpc_config.threshold,
+                    f: mgr.mpc_config.max_faulty,
+                },
+            )
+        };
+        info!("retrying skipped presig batch {batch_index} of epoch {epoch}");
+        let built = self
+            .recover_presignatures_from_certs(
+                &mpc_manager,
+                epoch,
+                batch_index,
+                batch_size_per_weight,
+                params,
+                NoncePartyCaller::SkippedBatchRetry {
+                    gives_way_between_dealers: &beat_and_check,
+                },
+            )
+            .await;
+        let (presignatures, dealer_set_digest) = match built {
+            Ok(NonceBatchOutcome::Built {
+                presignatures,
+                dealer_set_digest,
+            }) => (presignatures, dealer_set_digest),
+            Ok(NonceBatchOutcome::Skipped { skips, .. }) => {
+                info!(
+                    "skipped presig batch {batch_index} of epoch {epoch} still cannot be built: \
+                     skipped {skips}"
+                );
+                return SkippedBatchRetryEnd::SkippedAgain;
+            }
+            Err(e) if self.reconfig_due() || refill_waiting() => {
+                info!(
+                    "retry of skipped presig batch {batch_index} of epoch {epoch} cut short: {e}"
+                );
+                return SkippedBatchRetryEnd::CutShort;
+            }
+            Err(e) if e.is::<NonceCertsUnreadable>() => {
+                warn!("retry of skipped presig batch {batch_index} of epoch {epoch}: {e}");
+                return SkippedBatchRetryEnd::CertsUnreadable;
+            }
+            Err(e) => {
+                warn!("retry of skipped presig batch {batch_index} of epoch {epoch} failed: {e}");
+                return SkippedBatchRetryEnd::Failed;
+            }
+        };
+        let (chain_epoch, num_consumed, pending) = match self.presig_cursor_and_pending() {
+            Ok(read) => read,
+            Err(e) => {
+                warn!("skipped presig batch {batch_index} of epoch {epoch} not filled: {e}");
+                return SkippedBatchRetryEnd::Failed;
+            }
+        };
+        let filled = signing_manager.fill_skipped_batch(
             batch_index,
             presignatures,
             dealer_set_digest,
+            chain_epoch,
+            num_consumed,
+            &pending,
             self.identity_inputs(epoch, batch_size_per_weight),
         );
-        Ok(())
+        match filled {
+            Ok(_) => SkippedBatchRetryEnd::Filled,
+            Err(refusal) => {
+                let metrics = &self.inner.metrics;
+                match refusal {
+                    FillRefusal::DealerSetMismatch => {
+                        metrics.mpc_presig_seal_digest_mismatch_total.inc()
+                    }
+                    FillRefusal::SizeMismatch { .. } => metrics.mpc_nonce_size_mismatch_total.inc(),
+                    FillRefusal::EpochChanged | FillRefusal::NotSkipped => {}
+                }
+                match refusal {
+                    FillRefusal::EpochChanged | FillRefusal::NotSkipped => info!(
+                        "skipped presig batch {batch_index} of epoch {epoch} was rebuilt but \
+                         not filled: {refusal:?}"
+                    ),
+                    FillRefusal::DealerSetMismatch | FillRefusal::SizeMismatch { .. } => error!(
+                        "skipped presig batch {batch_index} of epoch {epoch} was rebuilt but \
+                         not filled: {refusal:?}"
+                    ),
+                }
+                SkippedBatchRetryEnd::FillRefused
+            }
+        }
     }
 
     async fn fetch_final_nonce_certs(
@@ -1864,7 +2297,8 @@ impl MpcService {
         batch_index: u32,
         batch_size_per_weight: u16,
         params: Parameters,
-    ) -> anyhow::Result<(Presignatures, [u8; 32])> {
+        caller: NoncePartyCaller<'_>,
+    ) -> anyhow::Result<NonceBatchOutcome> {
         let onchain_state = self.inner.onchain_state().clone();
         let p2p_channel = RpcP2PChannel::new(
             self.inner.onchain_state().clone(),
@@ -1879,11 +2313,13 @@ impl MpcService {
             false,
             &self.inner.metrics,
         )
-        .await?;
+        .await
+        .map_err(NonceCertsUnreadable)?;
         if certs.is_empty() {
-            return Err(anyhow::anyhow!(
+            return Err(NonceCertsUnreadable(anyhow::anyhow!(
                 "No nonce gen certificates on TOB for epoch {epoch} batch {batch_index}"
-            ));
+            ))
+            .into());
         }
         let (outputs, served_weight, dealer_set_digest) = {
             let avid_certs = nonce_certificates(&certs, epoch, batch_index);
@@ -1909,18 +2345,29 @@ impl MpcService {
                 batch_index,
                 &p2p_channel,
                 &admitted,
-                Some((onchain_state.clone(), epoch)),
+                Some(NoncePartyWatch {
+                    chain: Some((onchain_state.clone(), epoch)),
+                    caller,
+                }),
                 &self.inner.metrics,
             )
             .await
             .map_err(|e| anyhow::anyhow!("AVID nonce recovery from certs failed: {e}"))?;
             if !outcome.local_skips.is_empty() {
                 self.inner.metrics.mpc_nonce_local_skip_batches_total.inc();
+                let skips = describe_skips(&outcome.local_skips);
+                if outcome
+                    .skipped_only_over_withheld_complaints(admitted.weight, batch_size_per_weight)
+                {
+                    return Ok(NonceBatchOutcome::Skipped {
+                        size: presig_count(admitted.weight as usize, params, batch_size_per_weight),
+                        dealer_set_digest,
+                        skips,
+                    });
+                }
                 anyhow::bail!(
-                    "AVID nonce recovery for epoch {epoch} batch {batch_index} skipped {} \
-                     dealer(s) for node-local reasons ({}); cannot rebuild the original batch",
-                    outcome.local_skips.len(),
-                    describe_local_skips(&outcome.local_skips),
+                    "AVID nonce recovery for epoch {epoch} batch {batch_index} skipped {skips}; \
+                     cannot rebuild the original batch",
                 );
             }
             (outcome.outputs, admitted.weight, dealer_set_digest)
@@ -1944,9 +2391,14 @@ impl MpcService {
                 presignatures.len(),
             );
         }
-        metrics.mpc_nonce_batch_index.set(batch_index as i64);
-        metrics.mpc_nonce_batch_dealers.set(dealer_count as i64);
-        Ok((presignatures, dealer_set_digest))
+        if matches!(caller, NoncePartyCaller::RestartRebuild) {
+            metrics.mpc_nonce_batch_index.set(batch_index as i64);
+            metrics.mpc_nonce_batch_dealers.set(dealer_count as i64);
+        }
+        Ok(NonceBatchOutcome::Built {
+            presignatures,
+            dealer_set_digest,
+        })
     }
 
     async fn try_submit_start_reconfig(&self, sui_epoch: u64) {
@@ -2810,6 +3262,89 @@ fn classify_reconfig_execution_error(error: &ExecutionError) -> ReconfigSubmissi
             Some(RECONFIG_E_NOT_RECONFIGURING | RECONFIG_E_WINDOW_CLOSED | RECONFIG_E_WRONG_EPOCH),
         ) => ReconfigSubmissionErrorKind::ReconfigTargetDead,
         _ => ReconfigSubmissionErrorKind::NonRetryableMoveAbort,
+    }
+}
+
+#[cfg(test)]
+mod skipped_batch_tests {
+    use super::*;
+
+    fn skipped(batch_index: u32) -> SkippedBatch {
+        SkippedBatch {
+            batch_index,
+            start_index: 0,
+            size: 1,
+            dealer_set_digest: [0; 32],
+        }
+    }
+
+    #[test]
+    fn a_skipped_batch_is_held_from_the_third_skip_under_a_matching_seal() {
+        let digest = [7u8; 32];
+        let other = [8u8; 32];
+        assert_eq!(
+            hold_decision(2, Some(&digest), &digest),
+            HoldDecision::NotYet
+        );
+        assert_eq!(hold_decision(2, None, &digest), HoldDecision::NotYet);
+        assert_eq!(hold_decision(3, None, &digest), HoldDecision::NoSeal);
+        for attempts in [1, 3] {
+            assert_eq!(
+                hold_decision(attempts, Some(&other), &digest),
+                HoldDecision::SealMismatch
+            );
+        }
+        assert_eq!(hold_decision(3, Some(&digest), &digest), HoldDecision::Hold);
+        assert_eq!(hold_decision(9, Some(&digest), &digest), HoldDecision::Hold);
+    }
+
+    #[test]
+    fn a_retry_that_was_cut_short_runs_again_soon_and_any_other_waits() {
+        use SkippedBatchRetryEnd::*;
+        for end in [CutShort, CertsUnreadable] {
+            assert_eq!(skipped_batch_retry_delay(end), RETRY_INTERVAL);
+        }
+        for end in [Filled, FillRefused, SkippedAgain, Failed] {
+            assert_eq!(skipped_batch_retry_delay(end), SKIPPED_BATCH_RETRY_INTERVAL);
+        }
+    }
+
+    #[test]
+    fn the_skipped_batch_tried_least_recently_goes_first() {
+        let batches = [skipped(4), skipped(2), skipped(7)];
+        let earlier = tokio::time::Instant::now();
+        let later = earlier + Duration::from_secs(1);
+        let pick = |tried: &[(u32, tokio::time::Instant)]| {
+            least_recently_tried(&batches, |batch_index| {
+                tried
+                    .iter()
+                    .find(|(tried_index, _)| *tried_index == batch_index)
+                    .map(|(_, at)| *at)
+            })
+            .map(|batch| batch.batch_index)
+        };
+        assert_eq!(pick(&[]), Some(2));
+        assert_eq!(pick(&[(2, earlier), (4, later)]), Some(7));
+        assert_eq!(pick(&[(2, later), (4, earlier), (7, later)]), Some(4));
+        assert_eq!(least_recently_tried(&[], |_| None), None);
+    }
+
+    #[test]
+    fn a_refill_request_waits_only_if_the_pool_would_act_on_it() {
+        let (tx, rx) = watch::channel(RefillRequest::default());
+        assert!(!refill_request_waiting(&rx, |_| None));
+        tx.send(RefillRequest {
+            epoch: 1,
+            batch_index: 2,
+        })
+        .unwrap();
+        assert!(!refill_request_waiting(&rx, |_| Some(
+            "it is already staged for installation".to_string()
+        )));
+        assert!(refill_request_waiting(&rx, |request| {
+            assert_eq!(request.batch_index, 2);
+            None
+        }));
     }
 }
 

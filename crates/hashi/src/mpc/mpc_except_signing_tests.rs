@@ -15682,6 +15682,47 @@ async fn test_avid_party_rejects_a_cached_output_derived_from_a_different_common
 }
 
 #[tokio::test]
+async fn test_avid_party_gives_way_to_a_waiting_refill_only_between_dealers() {
+    let setup = TestSetup::with_weights(&[6, 1, 6, 1, 1, 1]);
+    let batch_index = 0u32;
+    for gives_way_after_all_dealers in [false, true] {
+        let fx = cut_off_confirmer_fixture(&setup, batch_index);
+        let party = Arc::new(FairRwLock::new(fx.party));
+        let party_p2p = MockP2PChannel::new(fx.peers, setup.address(5));
+        let mut mock_tob = MockOrderedBroadcastChannel::new(fx.certs);
+        let admitted = admitted_from_tob(&mut mock_tob, &party, batch_index, None).await;
+        assert!(admitted.dealers.len() > 1);
+        let waits_from_call = match gives_way_after_all_dealers {
+            false => 1,
+            true => admitted.dealers.len(),
+        };
+        let calls = AtomicUsize::new(0);
+        let gives_way = || calls.fetch_add(1, Ordering::Relaxed) >= waits_from_call;
+        let result = MpcManager::run_as_avid_nonce_party(
+            &party,
+            batch_index,
+            &party_p2p,
+            &admitted,
+            Some(NoncePartyWatch {
+                chain: None,
+                caller: NoncePartyCaller::SkippedBatchRetry {
+                    gives_way_between_dealers: &gives_way,
+                },
+            }),
+            &test_metrics(),
+        )
+        .await;
+        match gives_way_after_all_dealers {
+            false => assert!(matches!(
+                result,
+                Err(MpcError::ProtocolFailed(reason)) if reason.contains("gave way")
+            )),
+            true => assert!(result.is_ok()),
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_avid_party_does_not_pull_for_a_confirm_cert_over_a_different_common() {
     let mut rng = rand::thread_rng();
     let setup = TestSetup::with_weights(&[6, 1, 6, 1, 1, 1]);
@@ -17612,7 +17653,7 @@ async fn skips_after_a_complaint_no_responder_answers(
     prepare_responder: impl Fn(&mut MpcManager, Address),
     prepare_victim: impl FnOnce(&TestSetup, &mut MpcManager),
     reply_after_a_withheld_one: Option<proto::ComplainResponse>,
-) -> (Address, Vec<LocalSkip>, usize) {
+) -> (Address, usize, Vec<LocalSkip>, usize) {
     let setup = TestSetup::new(6);
     let batch_index = 0u32;
     let dealer_addr = setup.address(0);
@@ -17641,6 +17682,12 @@ async fn skips_after_a_complaint_no_responder_answers(
     };
     nodes.insert(dealer_addr, dealer.into_inner().unwrap());
     let mut victim_mgr = nodes.remove(&victim).unwrap();
+    let dealer_public_keys = {
+        let party =
+            MpcManager::certified_dealer_party_id(&victim_mgr.committee, &dealer_addr).unwrap();
+        usize::from(victim_mgr.mpc_config.nodes.weight_of(party).unwrap())
+            * usize::from(victim_mgr.batch_size_per_weight)
+    };
     prepare_victim(&setup, &mut victim_mgr);
     for responder in nodes.values_mut() {
         prepare_responder(responder, victim);
@@ -17663,6 +17710,7 @@ async fn skips_after_a_complaint_no_responder_answers(
     assert!(!admission.certified.contains(&dealer_addr));
     (
         dealer_addr,
+        dealer_public_keys,
         admission.local_skips,
         party_p2p.withheld_replies(),
     )
@@ -17670,7 +17718,7 @@ async fn skips_after_a_complaint_no_responder_answers(
 
 #[tokio::test]
 async fn test_avid_party_records_a_withheld_complaint_as_the_skip_reason() {
-    let (dealer, skips, _) = skips_after_a_complaint_no_responder_answers(
+    let (dealer, dealer_public_keys, skips, _) = skips_after_a_complaint_no_responder_answers(
         |responder, _| {
             responder.complaint_response_policy =
                 ComplaintResponsePolicy::AllowList { dealers: vec![] };
@@ -17683,14 +17731,16 @@ async fn test_avid_party_records_a_withheld_complaint_as_the_skip_reason() {
         skips,
         [LocalSkip {
             dealer,
-            reason: LocalSkipReason::ComplaintWithheld,
+            reason: LocalSkipReason::ComplaintWithheld {
+                verified_public_keys: dealer_public_keys,
+            },
         }]
     );
 }
 
 #[tokio::test]
 async fn test_avid_party_records_a_flagged_callers_complaint_as_not_recovered() {
-    let (dealer, skips, withheld_replies) = skips_after_a_complaint_no_responder_answers(
+    let (dealer, _, skips, withheld_replies) = skips_after_a_complaint_no_responder_answers(
         |responder, victim| {
             responder
                 .identified_bad_nodes
@@ -17713,7 +17763,7 @@ async fn test_avid_party_records_a_flagged_callers_complaint_as_not_recovered() 
 #[tokio::test]
 async fn test_avid_party_does_not_record_a_withheld_complaint_over_its_own_mismatched_round_state()
 {
-    let (dealer, skips, withheld_replies) = skips_after_a_complaint_no_responder_answers(
+    let (dealer, _, skips, withheld_replies) = skips_after_a_complaint_no_responder_answers(
         |responder, _| {
             responder.complaint_response_policy =
                 ComplaintResponsePolicy::AllowList { dealers: vec![] };
@@ -17746,22 +17796,61 @@ async fn test_avid_party_does_not_record_a_withheld_complaint_over_its_own_misma
 }
 
 #[tokio::test]
-async fn test_avid_party_counts_a_signer_that_withheld_and_then_sent_an_unusable_response() {
-    let (dealer, skips, withheld_replies) = skips_after_a_complaint_no_responder_answers(
+async fn test_avid_party_with_another_weight_table_never_reaches_a_withheld_complaint() {
+    let (dealer, _, skips, withheld_replies) = skips_after_a_complaint_no_responder_answers(
         |responder, _| {
             responder.complaint_response_policy =
                 ComplaintResponsePolicy::AllowList { dealers: vec![] };
         },
-        |_, _| {},
-        Some(proto::ComplainResponse::default()),
+        |setup, victim| {
+            let dealer_party =
+                MpcManager::certified_dealer_party_id(&victim.committee, &setup.address(0))
+                    .unwrap();
+            let reweighted = victim
+                .mpc_config
+                .nodes
+                .iter()
+                .map(|n| Node {
+                    id: n.id,
+                    pk: n.pk.clone(),
+                    weight: n.weight + u16::from(n.id == dealer_party),
+                })
+                .collect();
+            victim.mpc_config.nodes = Nodes::new(reweighted).unwrap();
+        },
+        None,
     )
     .await;
+    assert_eq!(withheld_replies, 0);
+    assert_eq!(
+        skips,
+        [LocalSkip {
+            dealer,
+            reason: LocalSkipReason::RetrievalFailed,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn test_avid_party_counts_a_signer_that_withheld_and_then_sent_an_unusable_response() {
+    let (dealer, dealer_public_keys, skips, withheld_replies) =
+        skips_after_a_complaint_no_responder_answers(
+            |responder, _| {
+                responder.complaint_response_policy =
+                    ComplaintResponsePolicy::AllowList { dealers: vec![] };
+            },
+            |_, _| {},
+            Some(proto::ComplainResponse::default()),
+        )
+        .await;
     assert_eq!(withheld_replies, 1);
     assert_eq!(
         skips,
         [LocalSkip {
             dealer,
-            reason: LocalSkipReason::ComplaintWithheld,
+            reason: LocalSkipReason::ComplaintWithheld {
+                verified_public_keys: dealer_public_keys,
+            },
         }]
     );
 }
@@ -17795,36 +17884,89 @@ fn test_nonce_party_phase_names_a_certified_dealer_without_an_output() {
 #[tokio::test(start_paused = true)]
 async fn test_a_withheld_reply_is_noted_whatever_the_later_tries_return() {
     let tries = AtomicUsize::new(0);
-    let (result, withheld) = retry_noting_a_withheld_reply(|| {
-        let reply = match tries.fetch_add(1, Ordering::Relaxed) {
-            0 => ChannelError::ComplaintWithheld("first".into()),
-            _ => ChannelError::ResponseTooLarge("later".into()),
-        };
-        async move { Err::<(), _>(reply) }
-    })
+    let (result, withheld) = retry_noting_a_withheld_reply(
+        || {
+            let reply = match tries.fetch_add(1, Ordering::Relaxed) {
+                0 => ChannelError::ComplaintWithheld("first".into()),
+                _ => ChannelError::ResponseTooLarge("later".into()),
+            };
+            async move { Err::<(), _>(reply) }
+        },
+        ComplaintTries::WithRetries,
+    )
     .await;
     assert!(matches!(result, Err(ChannelError::ResponseTooLarge(_))));
     assert!(withheld);
     assert!(tries.load(Ordering::Relaxed) > 1);
 
-    let tries = AtomicUsize::new(0);
-    let (result, withheld) = retry_noting_a_withheld_reply(|| {
+    let withheld_then_answered = |tries: &AtomicUsize| {
         let outcome = match tries.fetch_add(1, Ordering::Relaxed) {
             0 => Err(ChannelError::ComplaintWithheld("first".into())),
             _ => Ok(7u8),
         };
         async move { outcome }
-    })
+    };
+    let tries = AtomicUsize::new(0);
+    let (result, withheld) = retry_noting_a_withheld_reply(
+        || withheld_then_answered(&tries),
+        ComplaintTries::WithRetries,
+    )
     .await;
     assert!(matches!(result, Ok(7)));
     assert!(withheld);
 
-    let (result, withheld) = retry_noting_a_withheld_reply(|| async {
-        Err::<(), _>(ChannelError::RequestFailed("refused".into()))
-    })
+    let tries = AtomicUsize::new(0);
+    let (result, withheld) =
+        retry_noting_a_withheld_reply(|| withheld_then_answered(&tries), ComplaintTries::Once)
+            .await;
+    assert!(matches!(result, Err(ChannelError::ComplaintWithheld(_))));
+    assert!(withheld);
+    assert_eq!(tries.load(Ordering::Relaxed), 1);
+
+    let (result, withheld) = retry_noting_a_withheld_reply(
+        || async { Err::<(), _>(ChannelError::RequestFailed("refused".into())) },
+        ComplaintTries::WithRetries,
+    )
     .await;
     assert!(matches!(result, Err(ChannelError::RequestFailed(_))));
     assert!(!withheld);
+}
+
+#[test]
+fn test_a_skipped_batchs_key_counts_must_add_up() {
+    let withheld = |keys: usize| LocalSkip {
+        dealer: Address::new([1; 32]),
+        reason: LocalSkipReason::ComplaintWithheld {
+            verified_public_keys: keys,
+        },
+    };
+    let built = |keys: usize| batch_avss_avid::ReceiverOutput {
+        my_shares: batch_avss_avid::SharesForNode { shares: vec![] },
+        public_keys: vec![<G as fastcrypto::groups::GroupElement>::generator(); keys],
+    };
+    let adds_up = |outputs, local_skips| {
+        NoncePartyOutcome {
+            outputs,
+            local_skips,
+        }
+        .skipped_only_over_withheld_complaints(3, 10)
+    };
+
+    assert!(adds_up(vec![built(10)], vec![withheld(20)]));
+    assert!(adds_up(vec![], vec![withheld(10), withheld(20)]));
+    assert!(!adds_up(vec![built(10)], vec![withheld(19)]));
+    assert!(!adds_up(vec![built(10)], vec![withheld(21)]));
+    assert!(!adds_up(vec![built(30)], vec![]));
+    assert!(!adds_up(
+        vec![built(10)],
+        vec![
+            withheld(20),
+            LocalSkip {
+                dealer: Address::new([2; 32]),
+                reason: LocalSkipReason::NoOutput,
+            },
+        ],
+    ));
 }
 
 #[test]
