@@ -453,6 +453,17 @@ impl BtcRpcClient {
         Ok(mined)
     }
 
+    pub fn lookup_unspent(
+        &self,
+        outpoints: &[OutPoint],
+    ) -> anyhow::Result<HashMap<OutPoint, bool>> {
+        if outpoints.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.synced_height()?;
+        self.transport.lookup_unspent(outpoints, false)
+    }
+
     /// The state of each outpoint on Bitcoin. The transactions are fetched
     /// fresh, and the confirmation cache is not touched. `include_mempool`
     /// also counts a spend in the mempool.
