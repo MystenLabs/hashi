@@ -12,9 +12,12 @@ use std::time::Instant;
 use fastcrypto::groups::secp256k1::schnorr::SIGNATURE_SIZE_IN_BYTES;
 use fastcrypto::traits::ToFromBytes;
 use futures::StreamExt;
+use hashi::cli::PAUSE_GAS_BUDGET;
+use hashi::cli::PAUSE_TX_OPTIONS;
 use hashi::cli::client::CreateProposalParams;
 use hashi::cli::client::build_create_proposal_transaction;
 use hashi::cli::client::build_vote_transaction;
+use hashi::cli::client::get_proposal_type_arg;
 use hashi::cli::upgrade::build_execute_proposal_transaction;
 use hashi::config::Config;
 use hashi::config::HashiIds;
@@ -130,6 +133,9 @@ const CREATE_PROPOSAL_FROM_THE_CLI: &str = "create_proposal_from_the_cli";
 const CREATE_PROPOSAL_FROM_THE_CLI_AS_MEMBER: &str = "create_proposal_from_the_cli_as_member";
 const VOTE_FROM_THE_CLI: &str = "vote_from_the_cli";
 const EXECUTE_PROPOSAL_FROM_THE_CLI: &str = "execute_proposal_from_the_cli";
+const CREATE_PAUSE_FROM_THE_MONITOR: &str = "create_pause_from_the_monitor";
+const VOTE_PAUSE_FROM_THE_MONITOR: &str = "vote_pause_from_the_monitor";
+const EXECUTE_PAUSE_FROM_THE_MONITOR: &str = "execute_pause_from_the_monitor";
 
 #[test]
 #[ignore = "simulates against Sui testnet"]
@@ -337,6 +343,52 @@ async fn cli_proposal_as(
         signer,
         draft_check::Caller::Cli,
     )
+}
+
+async fn monitor_pause_as(
+    network: &Network,
+    client: &Client,
+    call_package: Address,
+    validator: Address,
+    signer: Address,
+) -> anyhow::Result<[draft_check::Draft; 3]> {
+    let version = hashi::cli::client::fetch_initial_shared_version(
+        &mut client.clone(),
+        network.ids.hashi_object_id,
+    )
+    .await?;
+    let proposal = Address::from_static("0x1d");
+    let pause = |builder| {
+        draft_check::Draft::new(builder, signer, PAUSE_TX_OPTIONS.caller)
+            .map(|draft| draft.with_gas(PAUSE_TX_OPTIONS.gas_overrides()))
+    };
+    Ok([
+        pause(build_create_proposal_transaction(
+            network.ids,
+            version,
+            call_package,
+            validator,
+            CreateProposalParams::EmergencyPause {
+                pause: true,
+                metadata: vec![],
+            },
+        ))?,
+        pause(build_vote_transaction(
+            network.ids,
+            version,
+            call_package,
+            validator,
+            proposal,
+            get_proposal_type_arg(network.ids.package_id, &ProposalType::EmergencyPause)?,
+        ))?,
+        pause(build_execute_proposal_transaction(
+            network.ids,
+            version,
+            proposal,
+            call_package,
+            "emergency_pause",
+        )?)?,
+    ])
 }
 
 fn signed<T: hashi_types::intent::IntentMessage>(epoch: u64, message: T) -> SignedMessage<T> {
@@ -1344,26 +1396,41 @@ async fn check_every_signing_path(network: &Network) {
         )),
     }
     let committee = reader.current_committee();
-    let proposer = members
-        .iter()
-        .filter(|member| {
-            committee
-                .as_ref()
-                .is_some_and(|committee| committee.index_of(member.validator_address()).is_some())
-        })
-        .filter_map(|member| {
-            let signer = match *member.operator_address() {
-                Address::ZERO => *member.validator_address(),
-                operator => operator,
-            };
-            let balance = *balance_of.get(&signer)?;
+    let seated_signers = || {
+        members
+            .iter()
+            .filter(|member| {
+                committee.as_ref().is_some_and(|committee| {
+                    committee.index_of(member.validator_address()).is_some()
+                })
+            })
+            .filter_map(|member| {
+                let signer = match *member.operator_address() {
+                    Address::ZERO => *member.validator_address(),
+                    operator => operator,
+                };
+                Some((
+                    signer,
+                    *member.validator_address(),
+                    *balance_of.get(&signer)?,
+                ))
+            })
+    };
+    let proposer = seated_signers()
+        .filter_map(|(signer, validator_address, balance)| {
             let funding = funding_of(balance);
             (funding.address_balance || funding.coins).then_some((
                 balance.0.saturating_add(balance.1),
                 signer,
-                *member.validator_address(),
+                validator_address,
                 funding,
             ))
+        })
+        .max();
+    let pauser = seated_signers()
+        .filter(|(_, _, (address_balance, _))| *address_balance >= 2 * PAUSE_GAS_BUDGET)
+        .map(|(signer, validator_address, balance)| {
+            (balance.0, signer, validator_address, funding_of(balance))
         })
         .max();
     let call_package = reader
@@ -1395,6 +1462,48 @@ async fn check_every_signing_path(network: &Network) {
              creation went unchecked"
                 .to_owned(),
         ),
+    }
+    match pauser {
+        Some((_, signer, validator_address, funding)) => match before(
+            advisory_deadline,
+            retry(advisory_deadline, || {
+                monitor_pause_as(network, &client, call_package, validator_address, signer)
+            }),
+        )
+        .await
+        {
+            Ok(drafts) => advisory.extend(
+                [
+                    (
+                        CREATE_PAUSE_FROM_THE_MONITOR,
+                        Grading::FailsWhenOverAThirdOfAClassFails,
+                        NO_ABORTS,
+                    ),
+                    (VOTE_PAUSE_FROM_THE_MONITOR, Grading::Warns, FIXTURE_ABORTS),
+                    (
+                        EXECUTE_PAUSE_FROM_THE_MONITOR,
+                        Grading::Warns,
+                        FIXTURE_ABORTS,
+                    ),
+                ]
+                .into_iter()
+                .zip(drafts)
+                .map(|((path, grading, aborts), draft)| Job {
+                    path,
+                    signer,
+                    funding,
+                    grading,
+                    aborts,
+                    draft,
+                }),
+            ),
+            Err(e) => warnings.push(format!("the monitor's pause path not drafted: {e:#}")),
+        },
+        None => warnings.push(format!(
+            "no current committee member's signer was read as holding {} MIST in its address \
+             balance, so the monitor's pause path went unchecked",
+            2 * PAUSE_GAS_BUDGET
+        )),
     }
     if !coin_only_bootstrap {
         match before(advisory_deadline, coin_holder(&client, advisory_deadline)).await {
