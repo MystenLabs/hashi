@@ -17,7 +17,7 @@ required-features = ["backup-assemble-cert"]
 
 [dependencies]
 sui-sdk-types.workspace = true
-sui-crypto.workspace = true
+sui-crypto = { workspace = true, features = ["bls12381"] }
 sui-rpc.workspace = true
 sui-http.workspace = true
 sui-transaction-builder.workspace = true

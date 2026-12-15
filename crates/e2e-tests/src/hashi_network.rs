@@ -4,6 +4,7 @@
 use anyhow::Result;
 use hashi::Hashi;
 use hashi::ServerVersion;
+use hashi::config::AnchorCommittee;
 use hashi::config::ComplaintResponsePolicy;
 use hashi::config::Config as HashiConfig;
 use hashi::config::HashiIds;
@@ -11,9 +12,14 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use sui_futures::service::Service;
+use sui_rpc::field::FieldMask;
+use sui_rpc::field::FieldMaskUtil;
+use sui_rpc::proto::sui::rpc::v2::Epoch;
+use sui_rpc::proto::sui::rpc::v2::GetEpochRequest;
 use sui_rpc::proto::sui::rpc::v2::GetServiceInfoRequest;
 use sui_sdk_types::Address;
 use sui_sdk_types::Identifier;
+use sui_sdk_types::ValidatorCommittee;
 use sui_transaction_builder::Function;
 use sui_transaction_builder::TransactionBuilder;
 use tracing::debug;
@@ -469,6 +475,7 @@ pub struct HashiNetworkBuilder {
     /// [`TcpProxy`](crate::tcp_proxy::TcpProxy), so tests can simulate a
     /// fullnode outage for that node alone.
     pub sui_rpc_proxy_node: Option<usize>,
+    pub enforce_verified_sui_clock: bool,
 }
 
 impl HashiNetworkBuilder {
@@ -484,6 +491,7 @@ impl HashiNetworkBuilder {
             test_corrupt_shares_target: None,
             complaint_response_policy: None,
             sui_rpc_proxy_node: None,
+            enforce_verified_sui_clock: false,
         }
     }
 
@@ -514,6 +522,11 @@ impl HashiNetworkBuilder {
 
     pub fn with_sui_rpc_proxy_for_node(mut self, node_index: usize) -> Self {
         self.sui_rpc_proxy_node = Some(node_index);
+        self
+    }
+
+    pub fn with_verified_sui_clock_enforced(mut self) -> Self {
+        self.enforce_verified_sui_clock = true;
         self
     }
 
@@ -568,6 +581,19 @@ impl HashiNetworkBuilder {
             .get_service_info(GetServiceInfoRequest::default())
             .await?
             .into_inner();
+        let genesis = sui
+            .client
+            .clone()
+            .ledger_client()
+            .get_epoch(
+                GetEpochRequest::new(0).with_read_mask(FieldMask::from_paths([
+                    Epoch::path_builder().committee().finish(),
+                ])),
+            )
+            .await?
+            .into_inner();
+        let anchor =
+            AnchorCommittee::from(&ValidatorCommittee::try_from(genesis.epoch().committee())?);
 
         // Resolve the corrupt shares target index to a validator address.
         let corrupt_target_address = self.test_corrupt_shares_target.map(|idx| {
@@ -587,6 +613,9 @@ impl HashiNetworkBuilder {
             config.withdrawal_batching_delay_ms = self.withdrawal_batching_delay_ms;
             config.withdrawal_max_batch_size = self.withdrawal_max_batch_size;
             config.max_mempool_chain_depth = self.max_mempool_chain_depth;
+            config.test_sui_anchor_committee = Some(anchor.clone());
+            config.test_enforce_verified_sui_clock =
+                self.enforce_verified_sui_clock.then_some(true);
             // All nodes EXCEPT the target corrupt shares for the target.
             if let Some(target_addr) = corrupt_target_address
                 && Some(i) != self.test_corrupt_shares_target

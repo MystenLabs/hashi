@@ -111,6 +111,8 @@ pub mod version;
 mod versioned_decode;
 mod watcher;
 
+pub use watcher::ClockVerification;
+
 fn parse_encryption_public_key(bytes: &[u8]) -> Option<crate::mpc::EncryptionGroupElement> {
     let array: [u8; 32] = bytes.try_into().ok()?;
     crate::mpc::EncryptionGroupElement::from_byte_array(&array).ok()
@@ -148,7 +150,7 @@ pub enum Notification {
 }
 
 /// Information about the latest processed checkpoint
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CheckpointInfo {
     /// The checkpoint height
     pub height: u64,
@@ -164,7 +166,7 @@ struct Inner {
     client: Client,
     sender: broadcast::Sender<Notification>,
     /// The clock position: the latest checkpoint the unfiltered clock
-    /// stream has observed. Drives the leader tick, timestamps, and Sui
+    /// stream has applied. Drives the leader tick, timestamps, and Sui
     /// epoch-change detection; advances regardless of Hashi activity.
     checkpoint: watch::Sender<CheckpointInfo>,
     /// The state watermark: the checkpoint through which the object
@@ -251,6 +253,7 @@ impl OnchainState {
         tls_private_key: Option<ed25519_dalek::SigningKey>,
         grpc_max_decoding_message_size: Option<usize>,
         metrics: Option<Arc<crate::metrics::Metrics>>,
+        clock_verification: Option<ClockVerification>,
     ) -> Result<(Self, Service)> {
         let (state, start) = retry_boot_scrape(BOOT_SCRAPE_RETRY_WINDOW, || {
             Self::scrape_into_state(
@@ -279,7 +282,15 @@ impl OnchainState {
         // The watcher rebuilds its client on every reconnect, so hand it the URL.
         let sui_rpc_url = sui_rpc_url.to_owned();
         let service = Service::new().spawn_aborting(async move {
-            watcher::watcher(sui_rpc_url, watcher_state, seed, asks, metrics).await;
+            watcher::watcher(
+                sui_rpc_url,
+                watcher_state,
+                seed,
+                asks,
+                metrics,
+                clock_verification,
+            )
+            .await;
             Ok(())
         });
 

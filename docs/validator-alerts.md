@@ -3,8 +3,8 @@
 Recommended Prometheus alerts for hashi validator operators. A ready-to-use
 rules file lives at [`monitoring/validator-alerts.example.yml`](../monitoring/validator-alerts.example.yml).
 [`monitoring/validator-alerts.test.yml`](../monitoring/validator-alerts.test.yml) has `promtool`
-tests for the peer, pause, MPC work, MPC refusal, nonce batch, Sui transaction refusal
-and Sui coin sweep alerts.
+tests for the peer, pause, MPC work, MPC refusal, nonce batch, Sui transaction refusal,
+Sui coin sweep and Sui checkpoint alerts.
 
 > **On the 1.0 releases.** `mainnet-1.0` and `testnet-1.0` do not export the
 > metrics behind 12 of these rules, so on 1.0 they never fire:
@@ -24,6 +24,10 @@ and Sui coin sweep alerts.
 > `hashi_sui_tx_refused_total`, `hashi_sui_rpc_public_endpoint` or
 > `hashi_sui_coin_balance` either. Check that your node's metrics include them
 > before relying on these alerts.
+
+> **`HashiSuiCheckpointInvalid` and `HashiSuiCheckpointsUnverified` need a
+> release later than 1.1 too,** and fire only on a node that verifies
+> checkpoints.
 
 Two principles shape this list:
 
@@ -49,6 +53,8 @@ Two principles shape this list:
 | Sui transaction refused | `hashi_sui_tx_refused_total > 0` | Your node refused to sign a Sui transaction because its endpoint's simulation changed the transaction the node built, or chose gas or expiry outside the node's limits, and it cannot write to Sui while this continues. The error log names the check that failed. If only your node fires, switch to another Sui endpoint and restart. If many nodes fire at once, the cause is shared: a hashi or Sui release, a reference gas price above 10,000 MIST, or a shared endpoint provider; tell the operator channel. Only a restart clears this alert, and it fires again at the next refusal if the cause remains. |
 | Public Sui endpoint | `hashi_sui_rpc_public_endpoint == 1` | Your Mainnet node reads from `fullnode.mainnet.sui.io` or `mysten-rpc.mainnet.sui.io`, both shared Sui endpoints. It trusts what it reads there, and every member on the same endpoint trusts the same operator and stalls with it. Run your own fullnode ([Sui RPC](../design/docs/validators/prerequisites.mdx#sui-rpc)), point `sui-rpc` at it and restart. |
 | Sui coins not swept | `hashi_sui_balance >= 1e9 and hashi_sui_balance - hashi_sui_coin_balance < 1e9` for 30m | For 30 minutes your node's account has held at least 1 SUI, but less than 1 SUI of it in the address balance, so its sweeps are not moving the rest in from coins, and it refuses any node call the address balance cannot cover rather than pay with coins. Check the node's log for `Failed to sweep SUI coin objects into address balance` or `SUI sweep bootstrap failed` and fix what it reports; if it reports too little SUI, send SUI to the operator address. |
+| Sui checkpoint invalid | `hashi_sui_checkpoint_checks_total{result=~"invalid\|mismatch\|undecodable"} > 0` | The Sui endpoint sent a checkpoint that failed verification: unsigned or in an impossible epoch (`invalid`), missing or undecodable (`undecodable`), or with fields that disagree with its bytes (`mismatch`). The error log names it. Point `sui-rpc` at another fullnode, restart, and tell the operator channel; if many nodes fire at once, suspect a release instead. Only a restart clears this alert. |
+| Sui checkpoints unverified | `hashi_latest_checkpoint_timestamp_ms - hashi_sui_verified_checkpoint_timestamp_ms > 600000` for 10m, while `hashi_sui_checkpoint_verification == 1` | The newest Sui checkpoint your node could verify has been over 10 minutes behind its clock for 10 minutes. The warning log `Sui checkpoint not verified` usually names why: an end-of-epoch checkpoint it could not fetch from `sui-rpc` or `sui-archive-rpc`, or a format change that needs a hashi release. If many nodes fire at once, tell the operator channel. |
 | Binary behind chain     | `hashi_package_version_unsupported == 1`                              | The chain moved to a package version this binary does not implement; autonomous writes are halted. Upgrade the binary immediately.                                                                                        |
 | Database poisoned       | `hashi_db_poisoned == 1`                                              | fjall refuses every write after a failed flush or fsync (usually a full disk) until the process restarts, while reads and signing carry on looking healthy. Free the disk, then restart.                                  |
 | Crash looping           | `changes(process_start_time_seconds{job="<your-node>"}[1h]) > 3`      | Uses the standard process exporter if you run one; any restart-count source works.                                                                                                                                        |

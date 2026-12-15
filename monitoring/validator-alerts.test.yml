@@ -863,3 +863,110 @@ tests:
       - eval_time: 60m
         alertname: HashiSigningRequestedWhilePaused
         exp_alerts: []
+
+  - name: an-invalid-sui-checkpoint-alerts-until-a-restart
+    interval: 1m
+    input_series:
+      - series: 'hashi_sui_checkpoint_checks_total{result="verified",instance="n1",job="hashi"}'
+        values: '0+240x49 _x3 0+240x20'
+      - series: 'hashi_sui_checkpoint_checks_total{result="invalid",instance="n1",job="hashi"}'
+        values: '_x30 1x19'
+    alert_rule_test:
+      - eval_time: 29m
+        alertname: HashiSuiCheckpointInvalid
+        exp_alerts: []
+      - eval_time: 31m
+        alertname: HashiSuiCheckpointInvalid
+        exp_alerts:
+          - exp_labels: {result: invalid, instance: n1, job: hashi, severity: critical}
+            exp_annotations:
+              summary: the Sui endpoint's checkpoints failed verification
+              description: &sui_checkpoint_invalid >-
+                The Sui endpoint sent a checkpoint that failed verification: unsigned
+                or in an impossible epoch ("invalid"), missing or undecodable
+                ("undecodable"), or with fields that disagree with its bytes
+                ("mismatch"). The error log names it. Point sui-rpc at another fullnode,
+                restart, and tell the operator channel; if many nodes fire at once,
+                suspect a release instead. Only a restart clears this alert.
+      - eval_time: 60m
+        alertname: HashiSuiCheckpointInvalid
+        exp_alerts: []
+
+  - name: a-sui-checkpoint-mismatch-or-undecodable-alerts-too
+    interval: 1m
+    input_series:
+      - series: 'hashi_sui_checkpoint_checks_total{result="mismatch",instance="n1",job="hashi"}'
+        values: '2x10'
+      - series: 'hashi_sui_checkpoint_checks_total{result="undecodable",instance="n1",job="hashi"}'
+        values: '1x10'
+      - series: 'hashi_sui_checkpoint_checks_total{result="unverifiable",instance="n1",job="hashi"}'
+        values: '9x10'
+      - series: 'hashi_sui_checkpoint_checks_total{result="skipped",instance="n1",job="hashi"}'
+        values: '9x10'
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: HashiSuiCheckpointInvalid
+        exp_alerts:
+          - exp_labels: {result: mismatch, instance: n1, job: hashi, severity: critical}
+            exp_annotations:
+              summary: the Sui endpoint's checkpoints failed verification
+              description: *sui_checkpoint_invalid
+          - exp_labels: {result: undecodable, instance: n1, job: hashi, severity: critical}
+            exp_annotations:
+              summary: the Sui endpoint's checkpoints failed verification
+              description: *sui_checkpoint_invalid
+
+  - name: sui-checkpoints-unverified-for-ten-minutes-warn
+    interval: 1m
+    input_series:
+      - series: 'hashi_sui_checkpoint_verification{instance="n1",job="hashi"}'
+        values: '1x60'
+      - series: 'hashi_latest_checkpoint_timestamp_ms{instance="n1",job="hashi"}'
+        values: '1000000+60000x60'
+      - series: 'hashi_sui_verified_checkpoint_timestamp_ms{instance="n1",job="hashi"}'
+        values: '1000000+60000x10 1600000x50'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: HashiSuiCheckpointsUnverified
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: HashiSuiCheckpointsUnverified
+        exp_alerts:
+          - exp_labels: {instance: n1, job: hashi, severity: warning}
+            exp_annotations:
+              summary: Sui checkpoint signatures unverified for 10 minutes
+              description: >-
+                The newest Sui checkpoint this node could verify has been over 10
+                minutes behind its clock for 10 minutes. The warning log "Sui
+                checkpoint not verified" usually names why: an end-of-epoch checkpoint
+                it could not fetch from sui-rpc or sui-archive-rpc, or a format change
+                that needs a hashi release. If many nodes fire at once, tell the
+                operator channel.
+
+  - name: a-node-that-does-not-verify-sui-checkpoints-never-warns
+    interval: 1m
+    input_series:
+      - series: 'hashi_sui_checkpoint_verification{instance="n1",job="hashi"}'
+        values: '0x60'
+      - series: 'hashi_latest_checkpoint_timestamp_ms{instance="n1",job="hashi"}'
+        values: '1000000+60000x60'
+      - series: 'hashi_sui_verified_checkpoint_timestamp_ms{instance="n1",job="hashi"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: HashiSuiCheckpointsUnverified
+        exp_alerts: []
+
+  - name: an-enforcing-node-never-warns-about-unverified-sui-checkpoints
+    interval: 1m
+    input_series:
+      - series: 'hashi_sui_checkpoint_verification{instance="n1",job="hashi"}'
+        values: '2x60'
+      - series: 'hashi_latest_checkpoint_timestamp_ms{instance="n1",job="hashi"}'
+        values: '1000000+60000x60'
+      - series: 'hashi_sui_verified_checkpoint_timestamp_ms{instance="n1",job="hashi"}'
+        values: '0x60'
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: HashiSuiCheckpointsUnverified
+        exp_alerts: []
