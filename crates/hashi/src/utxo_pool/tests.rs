@@ -1164,6 +1164,39 @@ fn prop_inputs_pass_chain_depth_filter(
     }
 }
 
+/// Every successful selection stays within `MAX_PENDING_PACKAGE_TXS` unique
+/// pending ancestors across all selected inputs combined.
+#[proptest]
+fn prop_aggregate_pending_ancestors_within_package_limit(
+    #[strategy(prop::collection::vec(arb_pending_utxo(), 1..=20))] pending: Vec<UtxoCandidate>,
+    #[strategy(prop::collection::vec(arb_confirmed_utxo(), 0..=5))] confirmed: Vec<UtxoCandidate>,
+    #[strategy(prop::collection::vec(arb_withdrawal_request(), 1..=5))] requests: Vec<
+        WithdrawalRequest,
+    >,
+    #[strategy(arb_fee_rate())] fee_rate: FeeRate,
+) {
+    let mut utxos = pending;
+    utxos.extend(confirmed);
+    let params = default_params();
+    if let Ok(r) = select_coins(&utxos, &requests, &params, fee_rate) {
+        let unique_ancestors: std::collections::HashSet<Address> = r
+            .inputs
+            .iter()
+            .filter_map(|u| match &u.status {
+                UtxoStatus::Confirmed => None,
+                UtxoStatus::Pending { chain } => Some(chain.iter().map(|a| a.id)),
+            })
+            .flatten()
+            .collect();
+        assert!(
+            fits_pending_package_limit(unique_ancestors.len()),
+            "selected inputs have {} unique pending ancestors, exceeding package limit {}",
+            unique_ancestors.len(),
+            MAX_PENDING_PACKAGE_TXS,
+        );
+    }
+}
+
 /// The selected requests are a subset of the input requests, and all
 /// outputs cover their request amount after fee deduction.
 #[proptest]
@@ -2055,6 +2088,201 @@ fn test_ancestor_package_weight_limit_rejects_oversized_cluster() {
     assert_eq!(selected_inputs, 2);
     assert_eq!(pending_inputs, 2);
     assert_eq!(unconfirmed_ancestors, 2);
+}
+
+/// Pending inputs that individually pass `max_mempool_chain_depth` but
+/// jointly exceed `MAX_PENDING_PACKAGE_TXS` must be rejected when no other
+/// UTXOs can cover the batch, and skipped when a confirmed UTXO can.
+#[test]
+fn test_aggregate_ancestor_count_enforced_in_coin_selection() {
+    // Five independent 5-ancestor chains: each passes default depth 5, but
+    // selecting all five gives 25 + 1 = 26 > 25.
+    let pending: Vec<UtxoCandidate> = (1..=5)
+        .map(|n| pending_utxo_deep(n, 300_000, 5, 10_000))
+        .collect();
+    let requests = vec![make_request(1, 1_300_000, 0)];
+
+    let err = select_coins(&pending, &requests, &default_params(), default_fee_rate())
+        .expect_err("five independent 5-ancestor inputs must exceed the 25-tx package limit");
+    assert!(
+        matches!(
+            err,
+            CoinSelectionError::ExceedsMaxAncestorCount {
+                max_package_txs: 25,
+                selected_inputs: 4,
+                pending_inputs: 4,
+                pending_ancestors: 20,
+                attempted_package_txs: 26,
+            }
+        ),
+        "expected ExceedsMaxAncestorCount, got {err:?}"
+    );
+
+    // Adding a confirmed UTXO lets selection skip the fifth pending UTXO and succeed.
+    let mut with_confirmed = pending;
+    with_confirmed.push(confirmed_utxo(6, 200_000));
+    let result = select_coins(
+        &with_confirmed,
+        &requests,
+        &default_params(),
+        default_fee_rate(),
+    )
+    .expect(
+        "confirmed UTXO should fund the remainder after skipping the overflowing pending input",
+    );
+    assert_eq!(result.inputs.len(), 5);
+    assert!(result.inputs.iter().any(|u| u.id == make_utxo_id(6)));
+    assert_conservation(&result);
+}
+
+#[test]
+fn test_aggregate_ancestor_count_two_deep_chains_rejected() {
+    let params = CoinSelectionParams {
+        max_mempool_chain_depth: 15,
+        ..default_params()
+    };
+    let a = pending_utxo_deep(1, 600_000, 14, 10_000);
+    let b = pending_utxo_deep(2, 600_000, 14, 10_000);
+    let requests = vec![make_request(1, 1_000_000, 0)];
+
+    let err = select_coins(&[a, b], &requests, &params, default_fee_rate())
+        .expect_err("two independent 14-ancestor chains (29 txs) must be rejected");
+    assert!(
+        matches!(
+            err,
+            CoinSelectionError::ExceedsMaxAncestorCount {
+                max_package_txs: 25,
+                selected_inputs: 1,
+                pending_inputs: 1,
+                pending_ancestors: 14,
+                attempted_package_txs: 29,
+            }
+        ),
+        "expected ExceedsMaxAncestorCount, got {err:?}"
+    );
+}
+
+#[test]
+fn test_aggregate_ancestor_count_exact_boundary() {
+    let requests = vec![make_request(1, 1_300_000, 0)];
+
+    // 4 × 5 + 4 = 24 unique ancestors (+ 1 = 25) must succeed.
+    let mut at_limit: Vec<UtxoCandidate> = (1..=4)
+        .map(|n| pending_utxo_deep(n, 300_000, 5, 10_000))
+        .collect();
+    at_limit.push(pending_utxo_deep(5, 300_000, 4, 10_000));
+    let result = select_coins(&at_limit, &requests, &default_params(), default_fee_rate())
+        .expect("24 unique ancestors plus the new transaction (25) must succeed");
+    assert_eq!(result.inputs.len(), 5);
+    assert_conservation(&result);
+
+    // 5 × 5 = 25 unique ancestors (+ 1 = 26) must fail.
+    let over_limit: Vec<UtxoCandidate> = (1..=5)
+        .map(|n| pending_utxo_deep(n, 300_000, 5, 10_000))
+        .collect();
+    let err = select_coins(
+        &over_limit,
+        &requests,
+        &default_params(),
+        default_fee_rate(),
+    )
+    .expect_err("25 unique ancestors plus the new transaction (26) must fail");
+    assert!(
+        matches!(err, CoinSelectionError::ExceedsMaxAncestorCount { .. }),
+        "expected ExceedsMaxAncestorCount, got {err:?}"
+    );
+}
+
+#[test]
+fn test_aggregate_ancestor_count_skips_overflowing_for_shared_ancestor_utxo() {
+    // Four independent 5-ancestor inputs (20 ancestors), a fifth independent
+    // 5-ancestor input (would reach 25 -> skipped), and a sixth pending input
+    // that shares input 1's ancestors (0 new ancestors -> stays at 20).
+    let mut utxos: Vec<UtxoCandidate> = (1..=4)
+        .map(|n| pending_utxo_deep(n, 300_000, 5, 10_000))
+        .collect();
+    utxos.push(pending_utxo_deep(5, 250_000, 5, 10_000));
+    let mut shared = pending_utxo_deep(1, 200_000, 5, 10_000);
+    shared.id = make_utxo_id(6);
+    utxos.push(shared);
+
+    let requests = vec![make_request(1, 1_350_000, 0)];
+    let result = select_coins(&utxos, &requests, &default_params(), default_fee_rate())
+        .expect("shared-ancestor pending UTXO should fund the remainder after skipping input 5");
+    assert_eq!(result.inputs.len(), 5);
+    assert!(result.inputs.iter().all(|u| u.id != make_utxo_id(5)));
+    assert!(result.inputs.iter().any(|u| u.id == make_utxo_id(6)));
+    assert_conservation(&result);
+}
+
+#[test]
+fn test_aggregate_ancestor_count_deduplicates_shared_ancestors() {
+    // Five pending UTXOs all sharing the exact same 5 ancestors -> 5 total, not 25.
+    let utxos: Vec<UtxoCandidate> = (1..=5)
+        .map(|n| {
+            let mut u = pending_utxo_deep(1, 300_000, 5, 10_000);
+            u.id = make_utxo_id(n);
+            u
+        })
+        .collect();
+    let requests = vec![make_request(1, 1_300_000, 0)];
+
+    let result = select_coins(&utxos, &requests, &default_params(), default_fee_rate())
+        .expect("shared ancestors across inputs must be counted once");
+    assert_eq!(result.inputs.len(), 5);
+    assert_conservation(&result);
+}
+
+#[test]
+fn test_aggregate_ancestor_count_includes_confirmed_sui_pending_ancestors() {
+    // Five inputs whose ancestors each have 1 confirmation (still pending on Sui):
+    // mempool_chain_depth is 0 so max_mempool_chain_depth = 0 allows them individually,
+    // but all five together have 25 Sui-pending ancestors and must be rejected to match validators.
+    let confirmed_ancestors = [(1, 1_000, 10_000); 5];
+    let utxos: Vec<UtxoCandidate> = (1..=5)
+        .map(|n| pending_utxo_mixed(n, 300_000, &confirmed_ancestors))
+        .collect();
+    let params = CoinSelectionParams {
+        max_mempool_chain_depth: 0,
+        ..default_params()
+    };
+    let requests = vec![make_request(1, 1_300_000, 0)];
+
+    let err = select_coins(&utxos, &requests, &params, default_fee_rate())
+        .expect_err("25 Sui-pending ancestors must be rejected even with 1+ confirmations");
+    assert!(
+        matches!(err, CoinSelectionError::ExceedsMaxAncestorCount { .. }),
+        "expected ExceedsMaxAncestorCount, got {err:?}"
+    );
+
+    // A single UTXO with 25 confirmed-but-uncleared Sui ancestors is excluded from the pool.
+    let too_many_single = pending_utxo_mixed(1, 1_500_000, &[(1, 1_000, 10_000); 25]);
+    let err = select_coins(&[too_many_single], &requests, &params, default_fee_rate())
+        .expect_err("single UTXO with 25 Sui-pending ancestors must be filtered out");
+    assert!(
+        matches!(
+            err,
+            CoinSelectionError::InsufficientFunds { available: 0, .. }
+        ),
+        "expected InsufficientFunds with available=0, got {err:?}"
+    );
+}
+
+#[test]
+fn test_genuine_insufficient_funds_not_mislabeled_as_ancestor_count() {
+    // Total pool is 1_500_000, request is 2_000_000: even though input 5 is skipped
+    // for the ancestor limit, the pool couldn't cover 2_000_000 anyway.
+    let utxos: Vec<UtxoCandidate> = (1..=5)
+        .map(|n| pending_utxo_deep(n, 300_000, 5, 10_000))
+        .collect();
+    let requests = vec![make_request(1, 2_000_000, 0)];
+
+    let err = select_coins(&utxos, &requests, &default_params(), default_fee_rate())
+        .expect_err("request exceeding total pool value must fail");
+    assert!(
+        matches!(err, CoinSelectionError::InsufficientFunds { .. }),
+        "expected InsufficientFunds, got {err:?}"
+    );
 }
 
 /// Selection is largest-first, so an unspendable pending UTXO would be
