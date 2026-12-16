@@ -88,7 +88,8 @@ The build pins its base images, sets `SOURCE_DATE_EPOCH=0`, links statically, an
 sha256sum out/hashi
 ```
 
-**CA certificates.** HTTPS Sui RPC endpoints require a readable system CA
+**CA certificates.** HTTPS Sui RPC endpoints, including the default Sui archive
+on Mainnet and Testnet in releases after 1.1, require a readable system CA
 certificate store, even when remote backups are disabled. For direct binary
 deployments or custom images, install your platform's CA bundle (for example,
 `ca-certificates` on Debian/Ubuntu). The published Hashi image includes it.

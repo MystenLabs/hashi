@@ -45,6 +45,15 @@ impl SignedSummary {
         ]
     }
 
+    pub fn carried_by(checkpoint: &Checkpoint) -> bool {
+        let bytes = checkpoint
+            .summary
+            .as_ref()
+            .and_then(|summary| summary.bcs.as_ref())
+            .is_some_and(|bcs| bcs.value.is_some());
+        bytes && checkpoint.signature.is_some()
+    }
+
     pub fn from_proto(checkpoint: &Checkpoint) -> anyhow::Result<Self> {
         let bcs = checkpoint
             .summary
@@ -185,6 +194,12 @@ impl<S: SummarySource> CheckpointVerifier<S> {
         self.committees
             .last_key_value()
             .map_or(0, |(epoch, _)| *epoch)
+    }
+
+    pub fn committee(&self, epoch: u64) -> Option<&ValidatorCommittee> {
+        self.committees
+            .get(&epoch)
+            .map(ValidatorCommitteeSignatureVerifier::committee)
     }
 
     pub async fn start(

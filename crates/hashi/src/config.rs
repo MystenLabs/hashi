@@ -96,7 +96,8 @@ pub struct Config {
 
     /// An endpoint that keeps every checkpoint, asked for the end-of-epoch
     /// checkpoints `sui-rpc` has pruned when the node verifies Sui checkpoint
-    /// signatures. Unset, only `sui-rpc` is asked.
+    /// signatures. Unset, mainnet and testnet ask `archive.<network>.sui.io`,
+    /// and other chains ask only `sui-rpc`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sui_archive_rpc: Option<String>,
 
@@ -356,7 +357,7 @@ impl AnchorCommittee {
                     .and_then(|bytes| Ok(sui_sdk_types::Bls12381PublicKey::from_bytes(bytes)?))
                     .with_context(|| {
                         format!(
-                            "test-sui-anchor-committee key {} is not a base64 BLS12-381 key",
+                            "anchor committee key {} is not a base64 BLS12-381 key",
                             member.public_key
                         )
                     })?;
@@ -858,7 +859,7 @@ impl Config {
         &self,
     ) -> anyhow::Result<
         Option<(
-            sui_sdk_types::ValidatorCommittee,
+            anyhow::Result<sui_sdk_types::ValidatorCommittee>,
             crate::verified_reader::VerificationMode,
         )>,
     > {
@@ -873,21 +874,38 @@ impl Config {
                 "test-sui-anchor-committee and test-enforce-verified-sui-clock are refused on \
                  Sui chain {chain_id}"
             );
-            return Ok(None);
         }
-        let Some(anchor) = &self.test_sui_anchor_committee else {
-            anyhow::ensure!(
-                !enforce,
-                "test-enforce-verified-sui-clock needs test-sui-anchor-committee"
-            );
-            return Ok(None);
+        let anchor = match &self.test_sui_anchor_committee {
+            Some(configured) => Ok(configured.clone()),
+            None => {
+                let Some(pinned) = crate::verified_reader::pinned_anchor(chain_id) else {
+                    anyhow::ensure!(
+                        !enforce,
+                        "test-enforce-verified-sui-clock needs test-sui-anchor-committee"
+                    );
+                    return Ok(None);
+                };
+                pinned
+            }
         };
         let mode = if enforce {
             VerificationMode::Enforce
         } else {
             VerificationMode::Shadow
         };
-        Ok(Some((anchor.committee()?, mode)))
+        Ok(Some((anchor.and_then(|anchor| anchor.committee()), mode)))
+    }
+
+    pub fn sui_archive_rpc(&self) -> Option<&str> {
+        self.sui_archive_rpc
+            .as_deref()
+            .or(match self.sui_chain_id() {
+                SUI_MAINNET_CHAIN_ID => Some(crate::constants::SUI_MAINNET_ARCHIVE_RPC),
+                crate::constants::SUI_TESTNET_CHAIN_ID => {
+                    Some(crate::constants::SUI_TESTNET_ARCHIVE_RPC)
+                }
+                _ => None,
+            })
     }
 
     pub fn sui_chain_digest(&self) -> anyhow::Result<sui_sdk_types::Digest> {
@@ -1295,7 +1313,10 @@ mod tests {
         config.sui_chain_id = Some("AbCdEF12".to_string());
         let reloaded: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
         assert_eq!(
-            reloaded.sui_checkpoint_verification().unwrap(),
+            reloaded
+                .sui_checkpoint_verification()
+                .unwrap()
+                .map(|(anchor, mode)| (anchor.unwrap(), mode)),
             Some((committee, VerificationMode::Enforce))
         );
         let configured_anchor = config.test_sui_anchor_committee.clone();
@@ -1317,7 +1338,41 @@ mod tests {
 
         config.test_sui_anchor_committee = None;
         config.test_enforce_verified_sui_clock = None;
-        assert_eq!(config.sui_checkpoint_verification().unwrap(), None);
+        config.sui_chain_id = Some("AbCdEF12".to_string());
+        assert!(config.sui_checkpoint_verification().unwrap().is_none());
+    }
+
+    #[test]
+    fn mainnet_and_testnet_verify_from_their_pins_in_shadow_mode() {
+        use crate::verified_reader::VerificationMode;
+
+        let mut config = Config::new_for_testing();
+        for (chain_id, epoch, archive) in [
+            (
+                SUI_MAINNET_CHAIN_ID,
+                1275,
+                crate::constants::SUI_MAINNET_ARCHIVE_RPC,
+            ),
+            (
+                crate::constants::SUI_TESTNET_CHAIN_ID,
+                1244,
+                crate::constants::SUI_TESTNET_ARCHIVE_RPC,
+            ),
+        ] {
+            config.sui_chain_id = Some(chain_id.to_string());
+            let (anchor, mode) = config.sui_checkpoint_verification().unwrap().unwrap();
+            assert_eq!(
+                (anchor.unwrap().epoch, mode),
+                (epoch, VerificationMode::Shadow)
+            );
+            assert_eq!(config.sui_archive_rpc(), Some(archive));
+        }
+
+        config.sui_archive_rpc = Some("https://archive.example".to_string());
+        assert_eq!(config.sui_archive_rpc(), Some("https://archive.example"));
+        config.sui_archive_rpc = None;
+        config.sui_chain_id = Some("AbCdEF12".to_string());
+        assert_eq!(config.sui_archive_rpc(), None);
     }
 
     #[test]

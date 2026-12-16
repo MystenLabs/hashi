@@ -1,11 +1,13 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+mod pins;
 mod ratchet;
 mod summary;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+pub use pins::pinned_anchor;
 pub use ratchet::CheckError;
 pub use ratchet::Checked;
 pub use ratchet::CheckpointVerifier;
