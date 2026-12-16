@@ -5,6 +5,7 @@ use anyhow::Context;
 use anyhow::Result;
 use hashi_guardian_proxy::config::Config;
 use hashi_guardian_proxy::forward::Forwarding;
+use hashi_guardian_proxy::guardian_info::AttestedInfoCache;
 use hashi_guardian_proxy::kp::relay::Relay;
 use hashi_guardian_proxy::kp::roster::RosterCache;
 use hashi_guardian_proxy::log_store::S3LogStore;
@@ -79,9 +80,10 @@ async fn main() -> Result<()> {
     let channel = lazy_channel(&config.backend_url, &config)?;
     // The relay provisions the standby when one is configured; the node-facing
     // forwarder, wid cache, and /info always front the active guardian.
-    let relay_channel = match &config.standby_backend_url {
-        Some(url) => lazy_channel(url, &config)?,
-        None => channel.clone(),
+    let active_cache = Arc::<AttestedInfoCache>::default();
+    let (relay_channel, relay_cache) = match &config.standby_backend_url {
+        Some(url) if url != &config.backend_url => (lazy_channel(url, &config)?, Arc::default()),
+        _ => (channel.clone(), active_cache.clone()),
     };
 
     // The member gate's allowlist follows the committee of the Hashi object the
@@ -108,7 +110,7 @@ async fn main() -> Result<()> {
     // One roster cache, shared: the relay authorizes submissions against it and
     // a cert rotation through the forwarder invalidates it.
     let roster = Arc::new(RosterCache::new(log_store.clone()));
-    let relay_svc = Relay::new(relay_channel.clone(), roster.clone());
+    let relay_svc = Relay::new(relay_channel.clone(), roster.clone(), relay_cache.clone());
     let info_state = info::InfoState::new(
         GuardianServiceClient::new(channel.clone()),
         config.info_cache_ttl,
@@ -132,6 +134,8 @@ async fn main() -> Result<()> {
         Forwarding::new(channel, relay_channel, roster, handoffs, withdrawals),
         widlog,
         metrics.clone(),
+        active_cache,
+        relay_cache,
     );
 
     // Standard gRPC health service (`grpc.health.v1.Health`) for gRPC

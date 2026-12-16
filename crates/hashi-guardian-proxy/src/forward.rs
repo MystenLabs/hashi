@@ -12,7 +12,7 @@
 //! equal those of its committed Sui transaction ([`crate::node::withdrawals`]).
 //! Wrapped by
 //! [`crate::node::cache::CachingGuardianGrpc`] to cache `StandardWithdrawal`
-//! and `GetGuardianInfo`.
+//! and guardian info responses.
 
 use std::sync::Arc;
 
@@ -211,12 +211,8 @@ pub(crate) mod test_utils {
     impl GuardianService for StubGuardian {
         async fn get_attested_guardian_info(
             &self,
-            request: Request<proto::GetAttestedGuardianInfoRequest>,
+            _: Request<proto::GetAttestedGuardianInfoRequest>,
         ) -> Result<Response<proto::GetAttestedGuardianInfoResponse>, Status> {
-            assert_eq!(
-                request.metadata().get("x-attestation-test").unwrap(),
-                "forwarded"
-            );
             let call = self
                 .get_attested_guardian_info_calls
                 .fetch_add(1, Ordering::SeqCst);
@@ -381,6 +377,8 @@ mod tests {
             ),
             WidLogIndex::ready_for_tests(StubStore::default(), metrics.clone()).await,
             metrics,
+            Arc::default(),
+            Arc::default(),
         )
     }
 
@@ -432,29 +430,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn attested_info_bypasses_cache_and_preserves_metadata() {
+    async fn attested_info_is_cached() {
         let (stub, proxy) = spawn_stub_proxy(StubStore::default()).await;
-        for expected in 0..3u8 {
+        for _ in 0..3 {
             proxy
                 .get_guardian_info(Request::new(proto::GetGuardianInfoRequest {}))
                 .await
                 .unwrap();
-            let mut request = Request::new(proto::GetAttestedGuardianInfoRequest {});
-            request
-                .metadata_mut()
-                .insert("x-attestation-test", "forwarded".parse().unwrap());
             let response = proxy
-                .get_attested_guardian_info(request)
+                .get_attested_guardian_info(Request::new(proto::GetAttestedGuardianInfoRequest {}))
                 .await
                 .unwrap()
                 .into_inner();
-            assert_eq!(response.attestation.unwrap().as_ref(), &[expected]);
+            assert_eq!(response.attestation.unwrap().as_ref(), &[0]);
         }
         assert_eq!(
             stub.get_attested_guardian_info_calls.load(Ordering::SeqCst),
-            3
+            1
         );
         assert_eq!(stub.get_guardian_info_calls.load(Ordering::SeqCst), 1);
+
+        proxy
+            .standard_withdrawal(mock_request([0x11; 32], 0))
+            .await
+            .unwrap();
+        let fresh = proxy
+            .get_attested_guardian_info(Request::new(Default::default()))
+            .await
+            .unwrap();
+        assert_eq!(fresh.into_inner().attestation.unwrap().as_ref(), &[1]);
     }
 
     #[tokio::test]
