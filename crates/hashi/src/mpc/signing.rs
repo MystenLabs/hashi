@@ -83,6 +83,7 @@ struct PresigBatch {
 enum PresigBatchState {
     Built,
     Skipped,
+    Retired,
 }
 
 impl PresigBatch {
@@ -722,7 +723,7 @@ impl SigningManager {
                 batch.start_index,
                 batch.pool.len(),
             );
-            batch.state = PresigBatchState::Built;
+            batch.state = PresigBatchState::Retired;
         }
         state.prune_consumed_batches();
     }
@@ -773,13 +774,13 @@ impl SigningManager {
             .batches
             .iter()
             .rev()
-            .find(|b| !b.is_skipped())
+            .find(|b| b.state == PresigBatchState::Built)
             .map(|b| b.batch_index);
         let staged = state.next_batch.as_ref().map(|next| next.batch_index);
         installed.max(staged)
     }
 
-    /// Remaining presignatures in the latest built batch.
+    /// Remaining presignatures in the latest batch that is not skipped.
     pub fn presignatures_remaining(&self) -> usize {
         self.state
             .read()
@@ -5423,6 +5424,40 @@ pub(crate) mod tests {
             fill(mgr, digest_for_test(1), epoch),
             Err(FillRefusal::NotSkipped)
         );
+    }
+
+    #[test]
+    fn test_a_retired_skipped_batch_is_not_the_newest_built_one() {
+        let setup = SigningTestSetup::new(4);
+        let mgr = &setup.managers[0];
+        let size0 = mgr.initial_presig_count();
+        let start1 = size0 as u64;
+        let end2 = start1 + size0 as u64 + 8;
+        let pending = HashSet::from([start1 + 1]);
+        mgr.hold_skipped_batch(1, size0, digest_for_test(1))
+            .unwrap();
+        mgr.hold_skipped_batch(2, 8, digest_for_test(2)).unwrap();
+
+        mgr.retire_spent_skipped_batches(end2, &pending);
+        let held: Vec<u32> = mgr
+            .skipped_batches()
+            .iter()
+            .map(|batch| batch.batch_index)
+            .collect();
+        assert_eq!(held, vec![1]);
+        assert_eq!(mgr.newest_built_batch_index(), Some(0));
+
+        mgr.fill_skipped_batch(
+            1,
+            setup.build_presignatures().remove(0),
+            digest_for_test(1),
+            mgr.epoch(),
+            end2,
+            &pending,
+            IdentityInputs::for_test(),
+        )
+        .unwrap();
+        assert_eq!(mgr.newest_built_batch_index(), Some(1));
     }
 
     #[test]
