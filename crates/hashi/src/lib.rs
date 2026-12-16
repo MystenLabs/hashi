@@ -444,11 +444,27 @@ impl Hashi {
                     sui_rpc_client::new_sui_rpc_client(url)
                         .map_err(|error| anyhow!("no Sui client for {key}: {error}"))
                 })
-                .collect::<anyhow::Result<_>>()
-                .and_then(|sources| verified_reader::CheckpointVerifier::new(anchor, sources))
+                .collect::<anyhow::Result<Vec<_>>>()
+                .and_then(|sources| {
+                    let range = Arc::new(verified_reader::CommitteeRange::persisted(
+                        anchor,
+                        self.config.sui_chain_id(),
+                        Arc::clone(&self.db),
+                    )?);
+                    let epochs = Arc::new(verified_reader::VerifiedEpochs::new(
+                        Arc::clone(&range),
+                        mode,
+                        sources.clone(),
+                        Some(Arc::clone(&self.metrics)),
+                    ));
+                    Ok((
+                        verified_reader::CheckpointVerifier::with_range(range, sources),
+                        epochs,
+                    ))
+                })
         });
-        let verifier = match (built, mode) {
-            (Ok(verifier), _) => verifier,
+        let (verifier, epochs) = match (built, mode) {
+            (Ok(built), _) => built,
             (Err(error), verified_reader::VerificationMode::Enforce) => return Err(error),
             (Err(error), verified_reader::VerificationMode::Shadow) => {
                 tracing::error!("Not verifying Sui checkpoint signatures: {error:#}");
@@ -456,10 +472,10 @@ impl Hashi {
                 return Ok(None);
             }
         };
-        let anchor_epoch = verifier.newest_committee_epoch();
+        let committee_epoch = verifier.newest_committee_epoch();
         tracing::info!(
             ?mode,
-            anchor_epoch,
+            committee_epoch,
             archive = archive.is_some(),
             "Verifying Sui checkpoint signatures"
         );
@@ -469,8 +485,12 @@ impl Hashi {
         });
         self.metrics
             .sui_verified_committee_epoch
-            .set(anchor_epoch as i64);
-        Ok(Some(onchain::ClockVerification { mode, verifier }))
+            .set(committee_epoch as i64);
+        Ok(Some(onchain::ClockVerification {
+            mode,
+            verifier,
+            epochs,
+        }))
     }
 
     pub fn prepare_encryption_key(&self, epoch: u64) -> anyhow::Result<EncryptionPublicKey> {
@@ -792,7 +812,13 @@ impl Hashi {
             .get_service_info(GetServiceInfoRequest::default())
             .await?
             .into_inner();
-        let sui_epoch = service_info.epoch();
+        let sui_epoch = match self.onchain_state().verified_epochs() {
+            Some(epochs) => epochs.epoch(
+                verified_reader::EpochRead::NextReconfigEpoch,
+                service_info.epoch(),
+            )?,
+            None => service_info.epoch(),
+        };
         let hashi_epoch = self.onchain_state().epoch();
         let is_genesis = self.is_awaiting_genesis();
         Ok(if is_genesis || hashi_epoch < sui_epoch {

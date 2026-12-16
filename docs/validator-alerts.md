@@ -25,8 +25,9 @@ Sui coin sweep and Sui checkpoint alerts.
 > `hashi_sui_coin_balance` either. Check that your node's metrics include them
 > before relying on these alerts.
 
-> **`HashiSuiCheckpointInvalid`, `HashiSuiCheckpointsUnverified` and
-> `HashiSuiCheckpointVerificationFailed` need a release later than 1.1 too.**
+> **`HashiSuiCheckpointInvalid`, `HashiSuiCheckpointsUnverified`,
+> `HashiSuiCheckpointVerificationFailed` and `HashiSuiEpochDisagreement` need a
+> release later than 1.1 too.**
 > On Mainnet and Testnet those releases check Sui checkpoint signatures by
 > default, against a committee pinned in the release; other networks check
 > them only with an anchor committee in the config.
@@ -58,6 +59,7 @@ Two principles shape this list:
 | Sui checkpoint invalid | `hashi_sui_checkpoint_checks_total{result=~"invalid\|mismatch\|undecodable"} > 0`, or `{result="unsigned"} > 0` on a node whose `{result="verified"} > 0` | The Sui endpoint sent a checkpoint that failed verification: not signed by its epoch's committee or in an impossible epoch (`invalid`), undecodable (`undecodable`), with fields that disagree with its bytes (`mismatch`), or without its signed summary while others arrive with theirs (`unsigned`). The node's log names it. Point `sui-rpc` at another fullnode, restart, and tell the operator channel; if many nodes fire at once, suspect a release instead. Only a restart clears this alert. |
 | Sui checkpoints unverified | `hashi_latest_checkpoint_timestamp_ms - hashi_sui_verified_checkpoint_timestamp_ms > 600000` for 10m, while `hashi_sui_checkpoint_verification == 1` | The newest Sui checkpoint your node could verify has been over 10 minutes behind its clock for 10 minutes. The warning log `Sui checkpoint not verified` usually names why: an end-of-epoch checkpoint it could not fetch from `sui-rpc` or `sui-archive-rpc`, an endpoint that sends checkpoints without their signed summaries (`unsigned`), or a format change that needs a hashi release. If many nodes fire at once, tell the operator channel. |
 | Sui checkpoint verification failed | `hashi_sui_checkpoint_verification == -1` | Your node has an anchor committee for its Sui chain but is not checking checkpoint signatures, and the error log `Not verifying Sui checkpoint signatures` names why. Fix an unparseable `sui-archive-rpc` or missing CA certificates for the HTTPS archive, or point `sui-rpc` at another fullnode if it refuses the signed summary fields, then restart. If the log says the checker stopped, or many nodes fire at once, tell the operator channel. |
+| Sui epoch disagreement | `hashi_sui_verified_epoch_disagreements_total > 0` | The Sui endpoint supplied an epoch that verified checkpoints don't support; the warning log `Sui epoch not supported by verified checkpoints` names it. Point `sui-rpc` at another fullnode and restart, or tell the operator channel if many nodes fire. Only a restart clears this alert. |
 | Binary behind chain     | `hashi_package_version_unsupported == 1`                              | The chain moved to a package version this binary does not implement; autonomous writes are halted. Upgrade the binary immediately.                                                                                        |
 | Database poisoned       | `hashi_db_poisoned == 1`                                              | fjall refuses every write after a failed flush or fsync (usually a full disk) until the process restarts, while reads and signing carry on looking healthy. Free the disk, then restart.                                  |
 | Crash looping           | `changes(process_start_time_seconds{job="<your-node>"}[1h]) > 3`      | Uses the standard process exporter if you run one; any restart-count source works.                                                                                                                                        |
@@ -88,9 +90,10 @@ Dashboard-worthy but **not** alerts:
   added objects your mirror lacked.
 - `hashi_is_leader` — leadership rotates; useful context when reading other
   metrics, meaningless to alert on.
-- `hashi_db_keyspace_disk_bytes` — live table bytes per keyspace. Each one
-  should fall at every epoch boundary; one that climbs across epochs is
-  leaking. Alert on the volume itself, not on this.
+- `hashi_db_keyspace_disk_bytes` — live table bytes per keyspace. Each one but
+  the small `sui_committees` and `maintenance` should fall at every epoch
+  boundary; one that climbs across epochs is leaking. Alert on the volume
+  itself, not on this.
 - `hashi_deposit_outpoint_confirmations{status="not_found"}` — expected for
   unbroadcast transactions. It is suspicious only when your node reports it
   while peers report confirmations for the same deposits.
@@ -181,6 +184,7 @@ Dashboard-worthy but **not** alerts:
 | `hashi_deposit_outpoint_confirmations` | node |
 | `hashi_latest_checkpoint_*`, `hashi_task_last_iteration_timestamp_seconds` | node |
 | `hashi_sui_balance`, `hashi_sui_tx_refused_total`, `hashi_sui_tx_coin_payment_refusals_total`, `hashi_sui_coin_balance`, `hashi_sui_rpc_public_endpoint`, `hashi_package_version_*`, `hashi_is_leader`, `hashi_leader_checkpoints_total`, `hashi_force_run_as_leader` | node |
+| `hashi_sui_checkpoint_*`, `hashi_sui_verified_*`, `hashi_sui_next_epoch_*`, `hashi_sui_late_window_starts_total` | node |
 | `hashi_withdrawal_commitment_left_out_total` | node (counts only while leading) |
 | `hashi_db_*` | node |
 | `hashi_withdrawal_bitcoin_check_*` | node |

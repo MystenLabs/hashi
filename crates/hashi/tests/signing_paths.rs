@@ -307,6 +307,7 @@ async fn cli_registration_as(
         None,
         true,
         draft_check::Caller::Cli,
+        None,
     )
     .await?
     .ok_or_else(|| anyhow::anyhow!("nothing to register"))
@@ -574,6 +575,7 @@ async fn record_node_drafts(
                 Some(&signing_key),
                 false,
                 draft_check::Caller::Node,
+                None,
             )
             .await,
         ),
@@ -591,6 +593,7 @@ async fn record_node_drafts(
                     None,
                     true,
                     draft_check::Caller::Cli,
+                    None,
                 )
                 .await,
             ),
@@ -610,6 +613,7 @@ async fn record_node_drafts(
                     None,
                     true,
                     draft_check::Caller::Cli,
+                    None,
                 )
                 .await,
             ),

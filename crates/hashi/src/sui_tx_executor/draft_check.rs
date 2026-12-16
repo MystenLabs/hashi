@@ -168,6 +168,10 @@ pub enum Refusal {
          epoch {epoch}"
     )]
     WindowStartsLate { start: u64, epoch: u64 },
+    #[error(
+        "expiry window starts at epoch {start}, after epoch {epoch}, the newest with a verified committee"
+    )]
+    WindowStartsAfterVerifiedEpoch { start: u64, epoch: u64 },
 }
 
 pub fn simulation_request(draft: &Draft) -> SimulateTransactionRequest {
@@ -283,7 +287,7 @@ pub fn check(
     Ok(())
 }
 
-fn window_start(expiration: &TransactionExpiration) -> Option<u64> {
+pub(crate) fn window_start(expiration: &TransactionExpiration) -> Option<u64> {
     match expiration {
         TransactionExpiration::ValidDuring { min_epoch, .. }
         | TransactionExpiration::Validity { min_epoch, .. } => *min_epoch,

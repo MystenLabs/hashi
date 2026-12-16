@@ -186,6 +186,7 @@ struct Inner {
     /// `LocalLimiter` carries its own `RwLock<LimiterState>`, so we just
     /// need set-once semantics for the slot itself.
     local_limiter: OnceLock<Arc<crate::guardian_limiter::LocalLimiter>>,
+    verified_epochs: OnceLock<Arc<crate::verified_reader::VerifiedEpochs>>,
     /// Pinged by the watcher after a mirror re-bootstrap (the replay
     /// failure fallback), so the reconcile loop can re-align the local
     /// limiter immediately — a re-bootstrap can swallow the fully-signed
@@ -281,6 +282,7 @@ impl OnchainState {
         if let Some(ClockVerification {
             mode: VerificationMode::Enforce,
             verifier,
+            ..
         }) = clock_verification.as_mut()
         {
             let mut client = state.client();
@@ -300,6 +302,12 @@ impl OnchainState {
             });
         }
 
+        if let Some(verification) = &clock_verification {
+            let _ = state
+                .0
+                .verified_epochs
+                .set(Arc::clone(&verification.epochs));
+        }
         let watcher_state = state.clone();
         // The watcher rebuilds its client on every reconnect, so hand it the URL.
         let sui_rpc_url = sui_rpc_url.to_owned();
@@ -400,6 +408,7 @@ impl OnchainState {
             metrics: metrics.clone(),
             deposit_tracker,
             local_limiter: OnceLock::new(),
+            verified_epochs: OnceLock::new(),
             guardian_reconcile_notify: Arc::new(tokio::sync::Notify::new()),
             sweep_notify: Arc::new(tokio::sync::Notify::new()),
             tob_fetch,
@@ -649,6 +658,10 @@ impl OnchainState {
 
     pub(crate) fn metrics(&self) -> Option<&Arc<crate::metrics::Metrics>> {
         self.0.metrics.as_ref()
+    }
+
+    pub(crate) fn verified_epochs(&self) -> Option<&Arc<crate::verified_reader::VerifiedEpochs>> {
+        self.0.verified_epochs.get()
     }
 
     pub(crate) fn deposit_tracker(&self) -> &crate::deposit_tracker::DepositTracker {

@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod contents;
+mod epochs;
 mod pins;
+mod range;
 mod ratchet;
 mod reader;
 mod summary;
@@ -12,7 +14,10 @@ pub(crate) mod test_support;
 pub use contents::ContentsError;
 pub use contents::ExecutionDigests;
 pub use contents::checkpoint_transactions;
+pub use epochs::EpochRead;
+pub use epochs::VerifiedEpochs;
 pub use pins::pinned_anchor;
+pub use range::CommitteeRange;
 pub use ratchet::CheckError;
 pub use ratchet::Checked;
 pub use ratchet::CheckpointVerifier;

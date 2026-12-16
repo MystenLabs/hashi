@@ -277,7 +277,7 @@ async fn ratchet(
     loop {
         match verifier.check(&summary).await {
             Ok(Checked::Advanced(header)) if header.epoch == epoch => {
-                return verifier.committee(epoch).cloned().context("no committee");
+                return verifier.committee(epoch).context("no committee");
             }
             Err(CheckError::NoCommittee { .. }) if retries < 4 => {
                 retries += 1;

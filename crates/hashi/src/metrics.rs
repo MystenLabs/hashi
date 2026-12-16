@@ -152,6 +152,9 @@ pub struct Metrics {
     pub sui_verified_checkpoint_height: IntGauge,
     pub sui_verified_checkpoint_timestamp_ms: IntGauge,
     pub sui_verified_committee_epoch: IntGauge,
+    pub sui_verified_epoch_disagreements_total: IntCounterVec,
+    pub sui_next_epoch_fetches_total: IntCounterVec,
+    pub sui_late_window_starts_total: IntCounter,
 
     // Hashi Onchain state metrics
     epoch: IntGauge,
@@ -1166,6 +1169,27 @@ impl Metrics {
             sui_verified_committee_epoch: register_int_gauge_with_registry!(
                 "hashi_sui_verified_committee_epoch",
                 "newest sui epoch whose committee the node holds",
+                registry,
+            )
+            .unwrap(),
+            sui_verified_epoch_disagreements_total: register_int_counter_vec_with_registry!(
+                "hashi_sui_verified_epoch_disagreements_total",
+                "sui epochs the endpoint supplied that verified checkpoints don't support, by read",
+                &["read"],
+                registry,
+            )
+            .unwrap(),
+            sui_next_epoch_fetches_total: register_int_counter_vec_with_registry!(
+                "hashi_sui_next_epoch_fetches_total",
+                "on-demand fetches of the next sui epoch's committee, by result",
+                &["result"],
+                registry,
+            )
+            .unwrap(),
+            sui_late_window_starts_total: register_int_counter_with_registry!(
+                "hashi_sui_late_window_starts_total",
+                "sui transaction windows starting past the newest verified committee, with at most \
+                 one on-demand fetch; enforcement refuses them",
                 registry,
             )
             .unwrap(),
