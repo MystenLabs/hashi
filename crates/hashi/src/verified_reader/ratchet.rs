@@ -29,6 +29,7 @@ const CATCH_UP_RETRY: Duration = Duration::from_secs(30);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_SUMMARY_BYTES: usize = 64 * 1024;
 const MAX_BITMAP_BYTES: usize = 4 * 1024;
+const TOTAL_VOTING_POWER: u64 = 10_000;
 
 #[derive(Clone, Debug)]
 pub struct SignedSummary {
@@ -79,6 +80,10 @@ pub trait SummarySource: Send {
         &mut self,
         sequence_number: u64,
     ) -> impl Future<Output = anyhow::Result<SignedSummary>> + Send;
+
+    fn latest_signed_summary(
+        &mut self,
+    ) -> impl Future<Output = anyhow::Result<SignedSummary>> + Send;
 }
 
 impl SummarySource for sui_rpc::Client {
@@ -109,6 +114,20 @@ impl SummarySource for sui_rpc::Client {
             .with_context(|| format!("checkpoint {sequence_number} is missing"))?;
         SignedSummary::from_proto(&checkpoint)
     }
+
+    async fn latest_signed_summary(&mut self) -> anyhow::Result<SignedSummary> {
+        let checkpoint = self
+            .ledger_client()
+            .get_checkpoint(
+                GetCheckpointRequest::latest()
+                    .with_read_mask(FieldMask::from_paths(SignedSummary::read_mask_paths())),
+            )
+            .await?
+            .into_inner()
+            .checkpoint
+            .context("the latest checkpoint is missing")?;
+        SignedSummary::from_proto(&checkpoint)
+    }
 }
 
 #[derive(Debug)]
@@ -125,6 +144,15 @@ pub enum CheckError {
     NoCommittee { epoch: u64, cause: String },
     #[error("epoch {epoch}'s committee did not sign it: {error}")]
     Invalid { epoch: u64, error: SignatureError },
+    #[error(
+        "checkpoint {sequence_number} is in epoch {epoch}, but its signature is for epoch \
+         {signature_epoch}"
+    )]
+    EpochMismatch {
+        sequence_number: u64,
+        epoch: u64,
+        signature_epoch: u64,
+    },
     #[error("checkpoint {sequence_number} claims epoch {epoch}, but {bound}")]
     OutOfOrder {
         epoch: u64,
@@ -143,6 +171,7 @@ pub struct CheckpointVerifier<S> {
 
 impl<S: SummarySource> CheckpointVerifier<S> {
     pub fn new(anchor: ValidatorCommittee, sources: Vec<S>) -> anyhow::Result<Self> {
+        check_anchor(&anchor)?;
         Ok(Self {
             committees: BTreeMap::from([(anchor.epoch, committee_verifier(anchor)?)]),
             latest: None,
@@ -158,8 +187,63 @@ impl<S: SummarySource> CheckpointVerifier<S> {
             .map_or(0, |(epoch, _)| *epoch)
     }
 
+    pub async fn start(
+        &mut self,
+        source: &mut S,
+        window: Duration,
+    ) -> anyhow::Result<SummaryHeader> {
+        let mut deadline = Instant::now() + window;
+        loop {
+            let held = self.newest_committee_epoch();
+            let error = match self.verify_latest(source).await {
+                Ok(header) => return Ok(header),
+                Err(error) => error,
+            };
+            if self.newest_committee_epoch() > held {
+                deadline = Instant::now() + window;
+            }
+            let refused = matches!(
+                error.downcast_ref::<CheckError>(),
+                Some(
+                    CheckError::Undecodable(_)
+                        | CheckError::Invalid { .. }
+                        | CheckError::EpochMismatch { .. }
+                        | CheckError::OutOfOrder { .. }
+                )
+            );
+            if refused || Instant::now() + CATCH_UP_RETRY >= deadline {
+                return Err(error);
+            }
+            tracing::warn!(
+                "No verified Sui checkpoint to start from yet, retrying in {CATCH_UP_RETRY:?}: \
+                 {error:#}"
+            );
+            tokio::time::sleep(CATCH_UP_RETRY).await;
+        }
+    }
+
+    async fn verify_latest(&mut self, source: &mut S) -> anyhow::Result<SummaryHeader> {
+        let summary = tokio::time::timeout(FETCH_TIMEOUT, source.latest_signed_summary())
+            .await
+            .with_context(|| format!("no latest checkpoint in {FETCH_TIMEOUT:?}"))??;
+        match self.check(&summary).await? {
+            Checked::Advanced(header) => Ok(header),
+            Checked::Stale(header) => anyhow::bail!(
+                "the latest checkpoint {} is not past one already verified",
+                header.sequence_number
+            ),
+        }
+    }
+
     pub async fn check(&mut self, summary: &SignedSummary) -> Result<Checked, CheckError> {
         let header = SummaryHeader::decode(&summary.bcs)?;
+        if summary.signature.epoch != header.epoch {
+            return Err(CheckError::EpochMismatch {
+                sequence_number: header.sequence_number,
+                epoch: header.epoch,
+                signature_epoch: summary.signature.epoch,
+            });
+        }
         let stale = self
             .latest
             .is_some_and(|latest| header.sequence_number <= latest.sequence_number);
@@ -317,6 +401,28 @@ fn verified_next_committee(
         .transpose()
 }
 
+fn check_anchor(anchor: &ValidatorCommittee) -> anyhow::Result<()> {
+    let stake: u128 = anchor
+        .members
+        .iter()
+        .map(|member| u128::from(member.stake))
+        .sum();
+    anyhow::ensure!(
+        stake == u128::from(TOTAL_VOTING_POWER),
+        "the epoch {} anchor committee has {stake} voting power, not Sui's {TOTAL_VOTING_POWER}",
+        anchor.epoch
+    );
+    anyhow::ensure!(
+        anchor
+            .members
+            .windows(2)
+            .all(|pair| pair[0].public_key < pair[1].public_key),
+        "the epoch {} anchor committee doesn't list distinct keys in ascending order",
+        anchor.epoch
+    );
+    Ok(())
+}
+
 fn committee_verifier(
     committee: ValidatorCommittee,
 ) -> anyhow::Result<ValidatorCommitteeSignatureVerifier> {
@@ -339,11 +445,19 @@ mod tests {
     use super::super::test_support::signed;
     use super::super::test_support::summary_bcs;
     use super::*;
+    use std::collections::BTreeSet;
+    use sui_crypto::bls12381::Bls12381PrivateKey;
+    use sui_sdk_types::ValidatorCommitteeMember;
 
     #[derive(Default)]
     struct Source {
         last_checkpoints: BTreeMap<u64, u64>,
         summaries: BTreeMap<u64, SignedSummary>,
+        latest: Option<SignedSummary>,
+        latest_failures: usize,
+        failing_once: BTreeSet<u64>,
+        delay: Duration,
+        fetches: usize,
     }
 
     impl SummarySource for Source {
@@ -351,23 +465,49 @@ mod tests {
             &mut self,
             epoch: u64,
         ) -> impl Future<Output = anyhow::Result<u64>> + Send {
+            self.fetches += 1;
             let found = self
                 .last_checkpoints
                 .get(&epoch)
                 .copied()
                 .with_context(|| format!("no epoch {epoch}"));
-            async move { found }
+            let delay = self.delay;
+            async move {
+                tokio::time::sleep(delay).await;
+                found
+            }
         }
 
         fn signed_summary(
             &mut self,
             sequence_number: u64,
         ) -> impl Future<Output = anyhow::Result<SignedSummary>> + Send {
-            let found = self
-                .summaries
-                .get(&sequence_number)
-                .cloned()
-                .with_context(|| format!("checkpoint {sequence_number} is pruned"));
+            self.fetches += 1;
+            let found = if self.failing_once.remove(&sequence_number) {
+                Err(anyhow::anyhow!("unavailable"))
+            } else {
+                self.summaries
+                    .get(&sequence_number)
+                    .cloned()
+                    .with_context(|| format!("checkpoint {sequence_number} is pruned"))
+            };
+            let delay = self.delay;
+            async move {
+                tokio::time::sleep(delay).await;
+                found
+            }
+        }
+
+        fn latest_signed_summary(
+            &mut self,
+        ) -> impl Future<Output = anyhow::Result<SignedSummary>> + Send {
+            self.fetches += 1;
+            let found = if self.latest_failures > 0 {
+                self.latest_failures -= 1;
+                Err(anyhow::anyhow!("unavailable"))
+            } else {
+                self.latest.clone().context("no checkpoints")
+            };
             async move { found }
         }
     }
@@ -570,7 +710,7 @@ mod tests {
         }
         let pruned = Source {
             last_checkpoints: archive.last_checkpoints.clone(),
-            summaries: BTreeMap::new(),
+            ..Source::default()
         };
         let latest = signed(summary_bcs(7, 300, None), 7, &keys[2]);
 
@@ -578,7 +718,7 @@ mod tests {
             committee(5, &keys[0]),
             vec![Source {
                 last_checkpoints: pruned.last_checkpoints.clone(),
-                summaries: BTreeMap::new(),
+                ..Source::default()
             }],
         )
         .check(&latest)
@@ -629,5 +769,152 @@ mod tests {
             matches!(next_epoch, Err(CheckError::NoCommittee { epoch: 6, .. })),
             "{next_epoch:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_anchor_needs_all_of_suis_voting_power_in_ascending_key_order() {
+        let mut keys = [key(1), key(2), key(3), key(4)];
+        keys.sort_by_key(|key| key.public_key());
+        let committee_of = |members: &[(&Bls12381PrivateKey, u64)]| ValidatorCommittee {
+            epoch: 5,
+            members: members
+                .iter()
+                .map(|(key, stake)| ValidatorCommitteeMember {
+                    public_key: key.public_key(),
+                    stake: *stake,
+                })
+                .collect(),
+        };
+        for refused in [
+            committee_of(&[(&keys[0], 1), (&keys[1], 1), (&keys[2], 1)]),
+            committee_of(&[(&keys[0], 5_000), (&keys[0], 5_000)]),
+            committee_of(&[(&keys[1], 5_000), (&keys[0], 5_000)]),
+        ] {
+            assert!(CheckpointVerifier::<Source>::new(refused, vec![]).is_err());
+        }
+
+        let mut verifier = verifier(
+            committee_of(&[
+                (&keys[0], 2_500),
+                (&keys[1], 2_500),
+                (&keys[2], 2_500),
+                (&keys[3], 2_500),
+            ]),
+            vec![],
+        );
+        let minority = verifier
+            .check(&signed(summary_bcs(5, 100, None), 5, &keys[0]))
+            .await;
+        assert!(
+            matches!(minority, Err(CheckError::Invalid { epoch: 5, .. })),
+            "{minority:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_certified_next_committee_skips_the_anchor_voting_power_rule() {
+        let (old, new) = (key(1), key(2));
+        let mut verifier = verifier(committee(5, &old), vec![]);
+        let next = ValidatorCommittee {
+            epoch: 6,
+            members: vec![ValidatorCommitteeMember {
+                public_key: new.public_key(),
+                stake: 1,
+            }],
+        };
+
+        let end_of_epoch = signed(summary_bcs(5, 100, Some(next)), 5, &old);
+        assert!(matches!(
+            verifier.check(&end_of_epoch).await,
+            Ok(Checked::Advanced(_))
+        ));
+        assert_eq!(verifier.newest_committee_epoch(), 6);
+    }
+
+    #[tokio::test]
+    async fn a_signature_for_another_epoch_is_refused_before_any_fetch() {
+        let signer = key(1);
+        let mut verifier = verifier(committee(9, &signer), vec![Source::default()]);
+
+        let checked = verifier
+            .check(&signed(summary_bcs(10, 100, None), 9, &signer))
+            .await;
+        assert!(
+            matches!(
+                checked,
+                Err(CheckError::EpochMismatch {
+                    epoch: 10,
+                    signature_epoch: 9,
+                    ..
+                })
+            ),
+            "{checked:?}"
+        );
+        assert_eq!(verifier.sources[0].fetches, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn start_retries_a_failed_fetch_but_never_a_forged_checkpoint() {
+        let (signer, forger) = (key(1), key(2));
+        let window = Duration::from_secs(300);
+        let mut forged = Source {
+            latest: Some(signed(summary_bcs(5, 100, None), 5, &forger)),
+            ..Source::default()
+        };
+        let refused = verifier(committee(5, &signer), vec![])
+            .start(&mut forged, window)
+            .await;
+        assert!(refused.is_err());
+        assert_eq!(forged.fetches, 1);
+
+        let mut briefly_down = Source {
+            latest: Some(signed(summary_bcs(5, 100, None), 5, &signer)),
+            latest_failures: 2,
+            ..Source::default()
+        };
+        let mut verifier = verifier(committee(5, &signer), vec![]);
+        let start = verifier.start(&mut briefly_down, window).await.unwrap();
+        assert_eq!((start.sequence_number, briefly_down.fetches), (100, 3));
+        let earlier = verifier
+            .check(&signed(summary_bcs(5, 99, None), 5, &signer))
+            .await;
+        assert!(
+            matches!(earlier, Ok(Checked::Stale(header)) if header.sequence_number == 99),
+            "{earlier:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn start_keeps_retrying_a_slow_catch_up_that_makes_progress() {
+        let keys: Vec<_> = (1..=11).map(key).collect();
+        let mut archive = Source {
+            failing_once: BTreeSet::from([1_400]),
+            delay: Duration::from_secs(15),
+            ..Source::default()
+        };
+        for (index, epoch) in (5..15u64).enumerate() {
+            let sequence_number = 100 * epoch;
+            let next = committee(epoch + 1, &keys[index + 1]);
+            archive.last_checkpoints.insert(epoch, sequence_number);
+            archive.summaries.insert(
+                sequence_number,
+                signed(
+                    summary_bcs(epoch, sequence_number, Some(next)),
+                    epoch,
+                    &keys[index],
+                ),
+            );
+        }
+        let mut endpoint = Source {
+            latest: Some(signed(summary_bcs(15, 1_500, None), 15, &keys[10])),
+            ..Source::default()
+        };
+        let mut verifier = verifier(committee(5, &keys[0]), vec![archive]);
+
+        let start = verifier
+            .start(&mut endpoint, Duration::from_secs(300))
+            .await
+            .unwrap();
+        assert_eq!(start.sequence_number, 1_500);
     }
 }

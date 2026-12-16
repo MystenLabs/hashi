@@ -278,7 +278,11 @@ impl ClockChecks {
                 let disagreeing = said.filter(|claimed| *claimed != sample.reported);
                 match (checked, disagreeing) {
                     (
-                        Err(error @ (CheckError::Invalid { .. } | CheckError::OutOfOrder { .. })),
+                        Err(
+                            error @ (CheckError::Invalid { .. }
+                            | CheckError::EpochMismatch { .. }
+                            | CheckError::OutOfOrder { .. }),
+                        ),
                         _,
                     ) => ("invalid", None, Some(error.to_string())),
                     (_, Some(claimed)) => (

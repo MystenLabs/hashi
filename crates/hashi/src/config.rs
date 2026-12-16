@@ -142,14 +142,16 @@ pub struct Config {
     pub test_batch_size_per_weight: Option<u16>,
 
     /// The Sui committee the node verifies checkpoint signatures from, ratcheting
-    /// forward from its epoch. Can only be set if `sui_chain_id` is not mainnet or
-    /// testnet.
+    /// forward from its epoch. Members are in Sui's committee order, and their
+    /// stakes are Sui voting power summing to 10,000. Can only be set if
+    /// `sui_chain_id` is not mainnet or testnet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_sui_anchor_committee: Option<AnchorCommittee>,
 
     /// Move the node's Sui clock only on verified checkpoints, rather than
-    /// verifying them alongside. Needs `test_sui_anchor_committee`. Can only be
-    /// set if `sui_chain_id` is not mainnet or testnet.
+    /// verifying them alongside; the node won't start without one. Needs
+    /// `test_sui_anchor_committee`. Can only be set if `sui_chain_id` is not
+    /// mainnet or testnet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_enforce_verified_sui_clock: Option<bool>,
 
