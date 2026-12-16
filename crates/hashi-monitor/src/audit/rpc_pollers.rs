@@ -30,8 +30,8 @@ use crate::rpc::btc::checked_confirmation_threshold;
 use crate::rpc::esplora::EsploraClient;
 use crate::rpc::guardian::GuardianCursor;
 use crate::rpc::guardian::GuardianWithdrawalsPoller;
+use crate::rpc::sui::HashiSettings;
 use crate::rpc::sui::SuiPoller;
-use crate::rpc::sui::read_hashi_settings;
 use crate::state_machine::DepositStateMachine;
 use crate::state_machine::WithdrawalStateMachine;
 use bitcoin::Txid;
@@ -39,6 +39,7 @@ use hashi_types::guardian::time::UnixSeconds;
 use hashi_types::guardian::time::now_timestamp_secs;
 use std::collections::HashSet;
 use std::time::Duration;
+use sui_sdk_types::Address;
 use tokio::time::Instant;
 
 /// How far behind a source may fall before a `SourceStale` finding, in
@@ -56,8 +57,16 @@ pub struct RpcPollers {
     /// When the last full Bitcoin pass started, restored from the snapshot at
     /// startup, or `None` if none is recorded.
     pub(super) btc_checked_through: Option<UnixSeconds>,
-    /// Move's minimum time from a deposit approval to its mint, in seconds.
-    pub deposit_delay_secs: u64,
+    /// The Hashi object, whose settings the auditor re-reads.
+    pub(super) hashi_object_id: Address,
+    /// The settings the monitor judges at. See `settings`.
+    pub(super) settings: HashiSettings,
+    /// The settings of the last good read.
+    pub(super) onchain_settings: HashiSettings,
+    /// The Hashi object's version at the last good read.
+    pub(super) settings_version: u64,
+    /// When the last good settings read finished.
+    pub(super) settings_read_at: UnixSeconds,
 }
 
 impl RpcPollers {
@@ -71,17 +80,21 @@ impl RpcPollers {
         let (hashi_btc_keys, hashi_object_id) = guardian_poller
             .read_hashi_identity(cfg.deployment.bitcoin_network)
             .await?;
-        let settings = read_hashi_settings(&cfg.sui, hashi_object_id).await?;
+        let mut sui_poller = SuiPoller::new(&cfg.sui, hashi_btc_keys, sui_start)?;
+        let read = sui_poller.read_settings(hashi_object_id).await?;
         let confirmations = checked_confirmation_threshold(
-            settings.confirmation_threshold,
+            read.settings.confirmation_threshold,
             cfg.deployment.bitcoin_network,
         )?;
+        let settings = HashiSettings {
+            confirmation_threshold: confirmations,
+            ..read.settings
+        };
         tracing::info!(
             confirmations,
             deposit_delay_secs = settings.deposit_delay_secs,
             "read Hashi's Bitcoin confirmation threshold and deposit delay"
         );
-        let mut sui_poller = SuiPoller::new(&cfg.sui, hashi_btc_keys, sui_start)?;
         sui_poller.find_hbtc_treasury_cap(hashi_object_id).await?;
         Ok(Self {
             guardian_poller,
@@ -89,7 +102,11 @@ impl RpcPollers {
             btc_client: BtcRpcClient::new(cfg, confirmations, SOURCE_STALE_LIMIT)?,
             reference_btc: EsploraClient::new(&cfg.btc.reference_api_url, confirmations),
             btc_checked_through: None,
-            deposit_delay_secs: settings.deposit_delay_secs,
+            hashi_object_id,
+            settings,
+            onchain_settings: read.settings,
+            settings_version: read.version,
+            settings_read_at: now_timestamp_secs(),
         })
     }
 
@@ -373,6 +390,7 @@ impl Auditor {
     async fn catch_up_btc(&mut self, deadline: Option<Instant>) -> bool {
         let mut backoff = CatchUpBackoff::new(deadline);
         loop {
+            self.reread_settings().await;
             let Err(error) = self.tick_btc() else {
                 return true;
             };
@@ -400,7 +418,17 @@ impl RpcPollers {
                 MAINNET_MIN_CONFIRMATIONS,
             ),
             btc_checked_through: Some(timestamp),
-            deposit_delay_secs: 600,
+            hashi_object_id: Address::ZERO,
+            settings: HashiSettings {
+                confirmation_threshold: MAINNET_MIN_CONFIRMATIONS,
+                deposit_delay_secs: 600,
+            },
+            onchain_settings: HashiSettings {
+                confirmation_threshold: MAINNET_MIN_CONFIRMATIONS,
+                deposit_delay_secs: 600,
+            },
+            settings_version: 0,
+            settings_read_at: timestamp,
         }
     }
 }
@@ -409,9 +437,20 @@ impl RpcPollers {
 mod tests {
     use super::*;
     use crate::audit::tests::auditor_with;
+    use crate::domain::DepositId;
+    use crate::domain::SuiDepositApprovedEvent;
     use crate::metrics::MonitorMetrics;
+    use crate::rpc::sui::tests::poller_serving_hashi;
     use crate::test_utils::btc_rpc_answering;
+    use crate::test_utils::p2wpkh;
     use crate::test_utils::synced_btc_node_answers;
+    use bitcoin::Amount;
+    use bitcoin::Transaction;
+    use bitcoin::TxIn;
+    use bitcoin::TxOut;
+    use bitcoin::absolute::LockTime;
+    use bitcoin::consensus::encode::serialize_hex;
+    use bitcoin::transaction::Version;
     use std::sync::Arc;
 
     const IN_IBD: &str = r#"{"result":{"chain":"regtest","blocks":90,"headers":100,"time":0,"initialblockdownload":true},"error":null,"id":"hashi-monitor"}"#;
@@ -456,6 +495,61 @@ mod tests {
 
         assert_eq!(caught_up, Ok(true));
         assert!(auditor.state().btc_checked_through.is_some());
+    }
+
+    #[tokio::test]
+    async fn each_bitcoin_catch_up_attempt_judges_at_the_settings_read_just_before_it() {
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![TxOut {
+                value: Amount::from_sat(5_000),
+                script_pubkey: p2wpkh(0x54),
+            }],
+        };
+        let mut bodies = vec![IN_IBD.to_string()];
+        bodies.extend(synced_btc_node_answers());
+        bodies.extend([
+            format!(
+                r#"[{{"result":{{"hex":"{}","blockhash":"{}","confirmations":3}},"error":null,"id":0}}]"#,
+                serialize_hex(&tx),
+                "11".repeat(32),
+            ),
+            r#"[{"result":{"time":900,"height":98},"error":null,"id":0}]"#.to_string(),
+            format!(r#"[{{"result":"{}","error":null,"id":0}}]"#, "22".repeat(32)),
+            r#"[{"result":{"time":1000,"height":100},"error":null,"id":0}]"#.to_string(),
+            r#"[{"result":{"confirmations":3},"error":null,"id":0}]"#.to_string(),
+        ]);
+        let mut auditor = auditor_with_btc_answers(bodies);
+        auditor.rpc_pollers.sui_poller = poller_serving_hashi(vec![(1, 6), (2, 3)], 0).await;
+        let mut state = auditor.state();
+        state.btc_checked_through = None;
+        auditor.restore(state);
+        let approval = SuiDepositApprovedEvent {
+            timestamp_secs: now_timestamp_secs() - 3_600,
+            request_id: sui_sdk_types::Address::new([1; 32]),
+            deposit_id: DepositId::new(tx.compute_txid(), 0),
+            amount: 5_000,
+            script_pubkey: p2wpkh(0x54),
+        };
+        let request_id = approval.request_id;
+        auditor.unsettled_approvals.insert(
+            approval.request_id,
+            (approval, Some(now_timestamp_secs() + 3_600)),
+        );
+        let deadline = auditor.source_deadline();
+
+        let caught_up =
+            tokio::time::timeout(Duration::from_secs(30), auditor.catch_up_btc(deadline)).await;
+
+        assert_eq!(caught_up, Ok(true));
+        assert!(!auditor.unsettled_approvals.contains_key(&request_id));
+        assert!(
+            !auditor.metrics.render().contains("DepositUnbacked"),
+            "{}",
+            auditor.metrics.render()
+        );
     }
 
     #[tokio::test]

@@ -73,6 +73,15 @@ impl EsploraClient {
         }
     }
 
+    pub fn set_confirmations(&mut self, confirmations: u64) {
+        self.confirmations = confirmations;
+    }
+
+    #[cfg(test)]
+    pub fn confirmations(&self) -> u64 {
+        self.confirmations
+    }
+
     /// The state of each outpoint at the source's current tip. An outpoint
     /// whose lookup fails is logged and left out, so it does not cost the
     /// others their answers.

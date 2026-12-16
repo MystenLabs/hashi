@@ -9,6 +9,8 @@
 //!
 //! How it works:
 //! 1. Check Bitcoin at the first maintenance tick, then after `UTXO_CHECK_INTERVAL` seconds since the last successful check.
+//!    Every held UTXO is read at any depth up to the tip the check starts at. One
+//!    not found there is `UtxoVanished`.
 //! 2. Drop each suspect spend that the pool no longer holds. A completed
 //!    withdrawal spent it.
 //! 3. Keep the other suspect spends until Sui polling passes their lookup
@@ -63,7 +65,7 @@ impl Auditor {
         let states = self
             .rpc_pollers
             .btc_client
-            .lookup_outpoint_states(&outpoints, tip_height, false)?;
+            .lookup_outpoint_states_at_any_depth(&outpoints, tip_height)?;
         // Unlike `tick_btc` confirmation checks, `gettxout` reads live state.
         // The pool check does not use one Bitcoin snapshot and can see spends from newer blocks.
         // Record completion time so Sui polling must cover the whole lookup period.
@@ -656,5 +658,97 @@ mod tests {
         auditor.last_successful_pool_check = Some(1_000);
         assert!(!auditor.pool_check_due(1_000 + UTXO_CHECK_INTERVAL - 1));
         assert!(auditor.pool_check_due(1_000 + UTXO_CHECK_INTERVAL));
+    }
+
+    const MINED_AT_THE_TIP: &str = r#"[{"result":{"hex":"HEX","blockhash":"1111111111111111111111111111111111111111111111111111111111111111","confirmations":1},"error":null,"id":0}]"#;
+    const HEADER_AT_THE_TIP: &str = r#"[{"result":{"time":900,"height":100},"error":null,"id":0}]"#;
+    const HASH_AT_THE_TIP: &str = r#"[{"result":"1111111111111111111111111111111111111111111111111111111111111111","error":null,"id":0}]"#;
+
+    fn pool_check_with_deposit(lookups: &[&str]) -> (Auditor, OutPoint, JoinHandle<Vec<String>>) {
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![TxOut {
+                value: Amount::from_sat(5_000),
+                script_pubkey: p2wpkh(0x54),
+            }],
+        };
+        let mut bodies = synced_btc_node_answers();
+        bodies.extend(
+            lookups
+                .iter()
+                .map(|answer| answer.replace("HEX", &serialize_hex(&tx))),
+        );
+        let (rpc_url, server) = btc_rpc_answering(bodies);
+        let mut cfg = Config::for_tests();
+        cfg.btc.rpc_url = rpc_url;
+        let mut auditor = auditor_with(&cfg, Arc::new(MonitorMetrics::new()));
+        assert!(
+            auditor
+                .utxo_pool
+                .add_deposit(&unapproved(BtcConfirmedDeposit {
+                    deposit_id: DepositId::new(tx.compute_txid(), 0),
+                    amount: 5_000,
+                    script_pubkey: p2wpkh(0x54),
+                    block_time: 900,
+                }))
+                .is_empty()
+        );
+
+        auditor.check_utxo_pool().unwrap();
+
+        let outpoint = OutPoint {
+            txid: tx.compute_txid(),
+            vout: 0,
+        };
+        (auditor, outpoint, server)
+    }
+
+    #[tokio::test]
+    async fn a_held_utxo_shallower_than_the_threshold_that_is_spent_is_a_suspect() {
+        let spent = r#"[{"result":null,"error":null,"id":0}]"#;
+        let (auditor, outpoint, server) = pool_check_with_deposit(&[
+            MINED_AT_THE_TIP,
+            HEADER_AT_THE_TIP,
+            HASH_AT_THE_TIP,
+            HEADER_AT_THE_TIP,
+            spent,
+        ]);
+
+        assert!(!auditor.metrics.render().contains("BtcRpcInconsistency"));
+        assert!(auditor.suspect_spends.contains_key(&outpoint));
+        let requests = server.join().unwrap();
+        assert!(requests[6].contains("gettxout"), "{requests:?}");
+    }
+
+    #[tokio::test]
+    async fn a_held_utxo_in_a_block_shallower_than_the_threshold_has_not_vanished() {
+        let unspent = r#"[{"result":{"confirmations":1},"error":null,"id":0}]"#;
+        let (auditor, outpoint, server) = pool_check_with_deposit(&[
+            MINED_AT_THE_TIP,
+            HEADER_AT_THE_TIP,
+            HASH_AT_THE_TIP,
+            HEADER_AT_THE_TIP,
+            unspent,
+        ]);
+
+        assert!(!auditor.metrics.render().contains("BtcRpcInconsistency"));
+        assert!(!auditor.suspect_spends.contains_key(&outpoint));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_held_utxo_in_no_block_has_vanished() {
+        let not_found = r#"[{"result":null,"error":{"code":-5,"message":"No such mempool or blockchain transaction"},"id":0}]"#;
+        let (auditor, _, _) = pool_check_with_deposit(&[not_found]);
+
+        assert!(
+            auditor.metrics.render().contains(
+                r#"hashi_monitor_last_finding_timestamp_seconds{kind="BtcRpcInconsistency"}"#
+            ),
+            "{}",
+            auditor.metrics.render()
+        );
     }
 }
