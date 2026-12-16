@@ -24,7 +24,7 @@ pub(crate) fn committee(epoch: u64, key: &Bls12381PrivateKey) -> ValidatorCommit
         epoch,
         members: vec![ValidatorCommitteeMember {
             public_key: key.public_key(),
-            stake: 1,
+            stake: 10_000,
         }],
     }
 }

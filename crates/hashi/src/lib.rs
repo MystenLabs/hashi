@@ -438,11 +438,12 @@ impl Hashi {
             .config
             .sui_rpc
             .as_deref()
+            .map(|url| ("sui-rpc", url))
             .into_iter()
-            .chain(archive)
-            .map(|url| {
+            .chain(archive.map(|url| ("sui-archive-rpc", url)))
+            .map(|(key, url)| {
                 sui_rpc_client::new_sui_rpc_client(url)
-                    .map_err(|error| anyhow!("no Sui client for {url}: {error}"))
+                    .map_err(|error| anyhow!("no Sui client for {key}: {error}"))
             })
             .collect::<anyhow::Result<_>>()
             .and_then(|sources| verified_reader::CheckpointVerifier::new(anchor, sources));
@@ -458,7 +459,7 @@ impl Hashi {
         tracing::info!(
             ?mode,
             anchor_epoch,
-            archive,
+            archive = archive.is_some(),
             "Verifying Sui checkpoint signatures"
         );
         self.metrics.sui_checkpoint_verification.set(match mode {

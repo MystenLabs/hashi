@@ -43,6 +43,7 @@ use tokio::sync::broadcast;
 use tokio::sync::watch;
 
 use crate::config::HashiIds;
+use crate::verified_reader::VerificationMode;
 use fastcrypto_threshold::threshold_schnorr::G as HashiMasterG;
 use hashi_types::committee::CommitteeMember;
 use hashi_types::committee::RuntimeCommittee;
@@ -253,7 +254,7 @@ impl OnchainState {
         tls_private_key: Option<ed25519_dalek::SigningKey>,
         grpc_max_decoding_message_size: Option<usize>,
         metrics: Option<Arc<crate::metrics::Metrics>>,
-        clock_verification: Option<ClockVerification>,
+        mut clock_verification: Option<ClockVerification>,
     ) -> Result<(Self, Service)> {
         let (state, start) = retry_boot_scrape(BOOT_SCRAPE_RETRY_WINDOW, || {
             Self::scrape_into_state(
@@ -277,6 +278,27 @@ impl OnchainState {
             objects = seed.index.len(),
             "object mirror bootstrapped from scrape"
         );
+        if let Some(ClockVerification {
+            mode: VerificationMode::Enforce,
+            verifier,
+        }) = clock_verification.as_mut()
+        {
+            let mut client = state.client();
+            let clock_start = verifier
+                .start(&mut client, BOOT_SCRAPE_RETRY_WINDOW)
+                .await
+                .context("no verified Sui checkpoint to start the clock at")?;
+            tracing::info!(
+                checkpoint = clock_start.sequence_number,
+                epoch = clock_start.epoch,
+                "The Sui clock starts at a verified checkpoint"
+            );
+            state.update_latest_checkpoint_info(CheckpointInfo {
+                height: clock_start.sequence_number,
+                timestamp_ms: clock_start.timestamp_ms,
+                epoch: clock_start.epoch,
+            });
+        }
 
         let watcher_state = state.clone();
         // The watcher rebuilds its client on every reconnect, so hand it the URL.
