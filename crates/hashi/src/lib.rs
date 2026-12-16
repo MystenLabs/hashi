@@ -432,30 +432,31 @@ impl Hashi {
             self.metrics.sui_checkpoint_verification.set(0);
             return Ok(None);
         };
-        let anchor_epoch = anchor.epoch;
-        let archive = self.config.sui_archive_rpc.as_deref();
-        let built = self
-            .config
-            .sui_rpc
-            .as_deref()
-            .map(|url| ("sui-rpc", url))
-            .into_iter()
-            .chain(archive.map(|url| ("sui-archive-rpc", url)))
-            .map(|(key, url)| {
-                sui_rpc_client::new_sui_rpc_client(url)
-                    .map_err(|error| anyhow!("no Sui client for {key}: {error}"))
-            })
-            .collect::<anyhow::Result<_>>()
-            .and_then(|sources| verified_reader::CheckpointVerifier::new(anchor, sources));
+        let archive = self.config.sui_archive_rpc();
+        let built = anchor.and_then(|anchor| {
+            self.config
+                .sui_rpc
+                .as_deref()
+                .map(|url| ("sui-rpc", url))
+                .into_iter()
+                .chain(archive.map(|url| ("sui-archive-rpc", url)))
+                .map(|(key, url)| {
+                    sui_rpc_client::new_sui_rpc_client(url)
+                        .map_err(|error| anyhow!("no Sui client for {key}: {error}"))
+                })
+                .collect::<anyhow::Result<_>>()
+                .and_then(|sources| verified_reader::CheckpointVerifier::new(anchor, sources))
+        });
         let verifier = match (built, mode) {
             (Ok(verifier), _) => verifier,
             (Err(error), verified_reader::VerificationMode::Enforce) => return Err(error),
             (Err(error), verified_reader::VerificationMode::Shadow) => {
                 tracing::error!("Not verifying Sui checkpoint signatures: {error:#}");
-                self.metrics.sui_checkpoint_verification.set(0);
+                self.metrics.sui_checkpoint_verification.set(-1);
                 return Ok(None);
             }
         };
+        let anchor_epoch = verifier.newest_committee_epoch();
         tracing::info!(
             ?mode,
             anchor_epoch,

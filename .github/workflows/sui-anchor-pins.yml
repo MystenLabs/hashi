@@ -1,0 +1,35 @@
+name: Sui anchor pins
+
+on:
+  workflow_dispatch:
+  schedule: [cron: "40 3 * * 1"]
+  pull_request:
+    paths:
+      - crates/hashi/src/verified_reader/**
+      - crates/hashi/src/constants.rs
+      - crates/hashi/tests/sui_anchor_pins.rs
+      - .github/workflows/sui-anchor-pins.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sui-anchor-pins-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUSTFLAGS: -Dwarnings
+  RUST_LOG_JSON: "0"
+
+jobs:
+  check:
+    runs-on: ubuntu-ghcloud
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - uses: taiki-e/install-action@cargo-nextest
+
+      - name: Derive each pinned Sui committee from its genesis blob
+        run: cargo nextest run -p hashi --all-features --profile ci --retries 0 --success-output final --test sui_anchor_pins --run-ignored only

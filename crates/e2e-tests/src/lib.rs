@@ -2069,7 +2069,13 @@ mod tests {
             };
             assert_eq!(metrics.sui_checkpoint_verification.get(), 2, "node {i}");
             assert!(checks("verified") > 0, "node {i}");
-            for result in ["mismatch", "invalid", "undecodable", "unverifiable"] {
+            for result in [
+                "mismatch",
+                "invalid",
+                "undecodable",
+                "unsigned",
+                "unverifiable",
+            ] {
                 assert_eq!(checks(result), 0, "node {i} counted {result}");
             }
             assert!(

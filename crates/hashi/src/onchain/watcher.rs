@@ -115,16 +115,6 @@ async fn clock_watcher(
     metrics: Option<Arc<Metrics>>,
     mut clock: Clock,
 ) {
-    let mut paths = vec![
-        Checkpoint::path_builder().sequence_number(),
-        Checkpoint::path_builder().summary().timestamp(),
-        Checkpoint::path_builder().summary().epoch(),
-    ];
-    if !matches!(clock, Clock::Unverified) {
-        paths.extend(SignedSummary::read_mask_paths());
-    }
-    let read_mask = FieldMask::from_paths(paths);
-
     loop {
         // Reconnect with a fresh client each iteration: re-subscribing on
         // the same channel can reuse a wedged h2 connection — the one
@@ -138,21 +128,14 @@ async fn clock_watcher(
             }
         };
 
-        let mut subscription = match client
-            .subscription_client()
-            .subscribe_checkpoints(
-                SubscribeCheckpointsRequest::default().with_read_mask(read_mask.clone()),
-            )
-            .await
-        {
+        let mut subscription = match subscribe(&mut client, &mut clock, metrics.as_deref()).await {
             Ok(subscription) => subscription,
             Err(e) => {
                 tracing::warn!("error trying to subscribe to checkpoints: {e}");
                 tokio::time::sleep(RECONNECT_DELAY).await;
                 continue;
             }
-        }
-        .into_inner();
+        };
 
         while let Ok(Some(item)) =
             tokio::time::timeout(CHECKPOINT_STREAM_STALL_TIMEOUT, subscription.next()).await
@@ -190,7 +173,10 @@ async fn clock_watcher(
                 Clock::Enforced(checks) => checks.check(&ClockSample::new(&response)).await.1,
             };
             if checker_stopped {
-                tracing::error!("The Sui checkpoint checker stopped; no longer verifying");
+                tracing::error!("Not verifying Sui checkpoint signatures: the checker stopped");
+                if let Some(metrics) = &metrics {
+                    metrics.sui_checkpoint_verification.set(-1);
+                }
                 clock = Clock::Unverified;
             }
             if let Some(info) = info {
@@ -206,6 +192,44 @@ async fn clock_watcher(
         // verifier keeps its own, so nothing needs recovering.
         tracing::warn!("clock checkpoint stream ended; reconnecting");
         tokio::time::sleep(RECONNECT_DELAY).await;
+    }
+}
+
+async fn subscribe(
+    client: &mut sui_rpc::Client,
+    clock: &mut Clock,
+    metrics: Option<&Metrics>,
+) -> Result<tonic::Streaming<SubscribeCheckpointsResponse>, tonic::Status> {
+    loop {
+        let mut paths = vec![
+            Checkpoint::path_builder().sequence_number(),
+            Checkpoint::path_builder().summary().timestamp(),
+            Checkpoint::path_builder().summary().epoch(),
+        ];
+        if !matches!(clock, Clock::Unverified) {
+            paths.extend(SignedSummary::read_mask_paths());
+        }
+        let request =
+            SubscribeCheckpointsRequest::default().with_read_mask(FieldMask::from_paths(paths));
+        match client
+            .subscription_client()
+            .subscribe_checkpoints(request)
+            .await
+        {
+            Err(e)
+                if e.code() == tonic::Code::InvalidArgument
+                    && matches!(clock, Clock::Shadowed(_)) =>
+            {
+                tracing::error!(
+                    "Not verifying Sui checkpoint signatures: the Sui endpoint refuses the signed summary fields: {e}"
+                );
+                if let Some(metrics) = metrics {
+                    metrics.sui_checkpoint_verification.set(-1);
+                }
+                *clock = Clock::Unverified;
+            }
+            result => return result.map(tonic::Response::into_inner),
+        }
     }
 }
 
@@ -233,14 +257,16 @@ fn reported(response: &SubscribeCheckpointsResponse) -> CheckpointInfo {
 
 struct ClockSample {
     reported: CheckpointInfo,
-    summary: anyhow::Result<SignedSummary>,
+    summary: Option<anyhow::Result<SignedSummary>>,
 }
 
 impl ClockSample {
     fn new(response: &SubscribeCheckpointsResponse) -> Self {
+        let checkpoint = response.checkpoint();
         Self {
             reported: reported(response),
-            summary: SignedSummary::from_proto(response.checkpoint()),
+            summary: SignedSummary::carried_by(checkpoint)
+                .then(|| SignedSummary::from_proto(checkpoint)),
         }
     }
 }
@@ -262,8 +288,13 @@ impl ClockChecks {
 
     async fn check(&mut self, sample: &ClockSample) -> (&'static str, Option<CheckpointInfo>) {
         let (result, verified, error) = match &sample.summary {
-            Err(error) => ("undecodable", None, Some(format!("{error:#}"))),
-            Ok(summary) => {
+            None => (
+                "unsigned",
+                None,
+                Some("the endpoint sent it without its signed summary".to_owned()),
+            ),
+            Some(Err(error)) => ("undecodable", None, Some(format!("{error:#}"))),
+            Some(Ok(summary)) => {
                 let checked = self.verifier.check(summary).await;
                 let said = match &checked {
                     Ok(Checked::Advanced(header) | Checked::Stale(header)) => Some(*header),
@@ -357,6 +388,8 @@ impl ClockChecks {
 #[cfg(test)]
 mod tests {
     use sui_crypto::bls12381::Bls12381PrivateKey;
+    use sui_rpc::proto::sui::rpc::v2::subscription_service_server::SubscriptionService;
+    use sui_rpc::proto::sui::rpc::v2::subscription_service_server::SubscriptionServiceServer;
 
     use super::*;
     use crate::verified_reader::test_support::committee;
@@ -371,7 +404,7 @@ mod tests {
     ) -> ClockSample {
         ClockSample {
             reported,
-            summary: Ok(signed(summary_bcs(5, sequence_number, None), 5, signer)),
+            summary: Some(Ok(signed(summary_bcs(5, sequence_number, None), 5, signer))),
         }
     }
 
@@ -428,5 +461,98 @@ mod tests {
                 .await,
             ("mismatch", Some(honest(101)))
         );
+    }
+
+    #[tokio::test]
+    async fn a_frame_without_its_signed_summary_is_unsigned_not_undecodable() {
+        use sui_rpc::proto::sui::rpc::v2::Bcs;
+        use sui_rpc::proto::sui::rpc::v2::CheckpointSummary;
+        use sui_rpc::proto::sui::rpc::v2::ValidatorAggregatedSignature;
+
+        let signer = key(1);
+        let verifier =
+            CheckpointVerifier::new(committee(5, &signer), Vec::<sui_rpc::Client>::new()).unwrap();
+        let mut checks = ClockChecks::new(verifier, None);
+        let response = |bcs: Option<Vec<u8>>, signature: Option<ValidatorAggregatedSignature>| {
+            let mut summary = CheckpointSummary::default();
+            summary.bcs = bcs.map(|bcs| {
+                let mut value = Bcs::default();
+                value.value = Some(bcs.into());
+                value
+            });
+            let mut checkpoint = Checkpoint::default();
+            checkpoint.summary = Some(summary);
+            checkpoint.signature = signature;
+            let mut response = SubscribeCheckpointsResponse::default();
+            response.cursor = Some(100);
+            response.checkpoint = Some(checkpoint);
+            ClockSample::new(&response)
+        };
+        let genuine = signed(summary_bcs(5, 100, None), 5, &signer);
+        let mut malformed = ValidatorAggregatedSignature::from(genuine.signature.clone());
+        malformed.signature = Some(vec![1, 2, 3].into());
+
+        for absent in [
+            response(None, Some(genuine.signature.clone().into())),
+            response(Some(genuine.bcs.to_vec()), None),
+        ] {
+            assert_eq!(checks.check(&absent).await, ("unsigned", None));
+        }
+        assert_eq!(
+            checks
+                .check(&response(Some(genuine.bcs.to_vec()), Some(malformed)))
+                .await,
+            ("undecodable", None)
+        );
+    }
+
+    struct RefusesSignedSummaries;
+
+    #[tonic::async_trait]
+    impl SubscriptionService for RefusesSignedSummaries {
+        async fn subscribe_checkpoints(
+            &self,
+            request: tonic::Request<SubscribeCheckpointsRequest>,
+        ) -> Result<
+            tonic::Response<tonic::codegen::BoxStream<SubscribeCheckpointsResponse>>,
+            tonic::Status,
+        > {
+            let mask = request.into_inner().read_mask.unwrap_or_default();
+            if mask.paths.iter().any(|path| path == "signature") {
+                return Err(tonic::Status::invalid_argument(
+                    "invalid read_mask path: signature",
+                ));
+            }
+            let frame = SubscribeCheckpointsResponse::default().with_cursor(7);
+            let frames = futures::stream::iter([Ok(frame)]);
+            Ok(tonic::Response::new(Box::pin(frames)))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shadow_clock_drops_the_signed_summary_fields_its_endpoint_refuses() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = futures::stream::unfold(listener, |listener| async move {
+            let result = listener.accept().await.map(|(stream, _)| stream);
+            Some((result, listener))
+        });
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(SubscriptionServiceServer::new(RefusesSignedSummaries))
+                .serve_with_incoming(incoming),
+        );
+        let mut client = sui_rpc::Client::new(format!("http://{addr}").as_str()).unwrap();
+        let metrics = Metrics::new(&prometheus::Registry::new());
+        let (samples, _queued) = mpsc::channel(1);
+        let mut clock = Clock::Shadowed(samples);
+
+        let mut frames = subscribe(&mut client, &mut clock, Some(&metrics))
+            .await
+            .unwrap();
+
+        assert_eq!(frames.next().await.unwrap().unwrap().cursor(), 7);
+        assert!(matches!(clock, Clock::Unverified));
+        assert_eq!(metrics.sui_checkpoint_verification.get(), -1);
     }
 }

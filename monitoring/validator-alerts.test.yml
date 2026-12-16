@@ -884,15 +884,35 @@ tests:
             exp_annotations:
               summary: the Sui endpoint's checkpoints failed verification
               description: &sui_checkpoint_invalid >-
-                The Sui endpoint sent a checkpoint that failed verification: unsigned
-                or in an impossible epoch ("invalid"), missing or undecodable
-                ("undecodable"), or with fields that disagree with its bytes
-                ("mismatch"). The error log names it. Point sui-rpc at another fullnode,
-                restart, and tell the operator channel; if many nodes fire at once,
-                suspect a release instead. Only a restart clears this alert.
+                The Sui endpoint sent a checkpoint that failed verification: not
+                signed by its epoch's committee or in an impossible epoch
+                ("invalid"), undecodable ("undecodable"), with fields that disagree
+                with its bytes ("mismatch"), or without its signed summary while
+                others arrive with theirs ("unsigned"). The node's log names it.
+                Point sui-rpc at another fullnode, restart, and tell the operator
+                channel; if many nodes fire at once, suspect a release instead. Only
+                a restart clears this alert.
       - eval_time: 60m
         alertname: HashiSuiCheckpointInvalid
         exp_alerts: []
+
+  - name: unsigned-sui-checkpoints-page-only-beside-verified-ones
+    interval: 1m
+    input_series:
+      - series: 'hashi_sui_checkpoint_checks_total{result="unsigned",instance="n1",job="hashi"}'
+        values: '3x10'
+      - series: 'hashi_sui_checkpoint_checks_total{result="verified",instance="n1",job="hashi"}'
+        values: '0+240x10'
+      - series: 'hashi_sui_checkpoint_checks_total{result="unsigned",instance="n2",job="hashi"}'
+        values: '0+240x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: HashiSuiCheckpointInvalid
+        exp_alerts:
+          - exp_labels: {result: unsigned, instance: n1, job: hashi, severity: critical}
+            exp_annotations:
+              summary: the Sui endpoint's checkpoints failed verification
+              description: *sui_checkpoint_invalid
 
   - name: a-sui-checkpoint-mismatch-or-undecodable-alerts-too
     interval: 1m
@@ -941,9 +961,37 @@ tests:
                 The newest Sui checkpoint this node could verify has been over 10
                 minutes behind its clock for 10 minutes. The warning log "Sui
                 checkpoint not verified" usually names why: an end-of-epoch checkpoint
-                it could not fetch from sui-rpc or sui-archive-rpc, or a format change
-                that needs a hashi release. If many nodes fire at once, tell the
+                it could not fetch from sui-rpc or sui-archive-rpc, an endpoint that
+                sends checkpoints without their signed summaries ("unsigned"), or a format
+                change that needs a hashi release. If many nodes fire at once, tell the
                 operator channel.
+
+  - name: a-failed-sui-checkpoint-verifier-warns
+    interval: 1m
+    input_series:
+      - series: 'hashi_sui_checkpoint_verification{instance="n1",job="hashi"}'
+        values: '-1 -1 -1 -1 -1 -1'
+      - series: 'hashi_sui_checkpoint_verification{instance="n2",job="hashi"}'
+        values: '0x5'
+      - series: 'hashi_sui_checkpoint_verification{instance="n3",job="hashi"}'
+        values: '1x5'
+      - series: 'hashi_sui_checkpoint_verification{instance="n4",job="hashi"}'
+        values: '2x5'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: HashiSuiCheckpointVerificationFailed
+        exp_alerts:
+          - exp_labels: {instance: n1, job: hashi, severity: warning}
+            exp_annotations:
+              summary: Sui checkpoint verification failed
+              description: >-
+                The node has an anchor committee for its Sui chain but is not
+                checking checkpoint signatures, and the error log "Not verifying
+                Sui checkpoint signatures" names why. Fix an unparseable
+                sui-archive-rpc or missing CA certificates for the HTTPS archive,
+                or point sui-rpc at another fullnode if it refuses the signed
+                summary fields, then restart. If the log says the checker stopped,
+                or many nodes fire at once, tell the operator channel.
 
   - name: a-node-that-does-not-verify-sui-checkpoints-never-warns
     interval: 1m

@@ -10,6 +10,9 @@ pub const SUI_MAINNET_CHAIN_ID: &str = "4btiuiMPvEENsttpZC7CZ53DruC3MAgfznDbASZ7
 /// Sui testnet genesis checkpoint digest (Base58).
 pub const SUI_TESTNET_CHAIN_ID: &str = "69WiPg3DAQiwdxfncX6wYQ2siKwAe6L9BZthQea3JNMD";
 
+pub const SUI_MAINNET_ARCHIVE_RPC: &str = "https://archive.mainnet.sui.io";
+pub const SUI_TESTNET_ARCHIVE_RPC: &str = "https://archive.testnet.sui.io";
+
 /// Bitcoin mainnet genesis block hash.
 pub const BITCOIN_MAINNET_CHAIN_ID: &str =
     "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f";

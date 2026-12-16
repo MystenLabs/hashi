@@ -1140,7 +1140,7 @@ impl Metrics {
             .unwrap(),
             sui_checkpoint_verification: register_int_gauge_with_registry!(
                 "hashi_sui_checkpoint_verification",
-                "sui checkpoint signature checks: 0 off, 1 shadow, 2 enforce",
+                "sui checkpoint signature checks: -1 failed, 0 off, 1 shadow, 2 enforce",
                 registry,
             )
             .unwrap(),
