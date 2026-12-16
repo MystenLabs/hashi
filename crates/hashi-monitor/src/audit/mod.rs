@@ -23,14 +23,17 @@
 //!    Before each Bitcoin tick, re-read Hashi's deposit settings. See `settings`.
 //! 6. Every `MAINTENANCE_INTERVAL`, run one maintenance tick in this order:
 //!    1. Remove the closed machines and add their flows to the pool. Log the open flows.
-//!       This step is first, so each later step sees only open machines and a current pool.
+//!       Re-read the acknowledgement file.
+//!       This step is first, so each later step sees only open machines, a current pool and the
+//!       current acknowledgements.
 //!    2. Check Bitcoin when the pool check is due.
 //!    3. Check that the UTXO pool backs the hBTC supply.
 //!    4. Report timing violations and stalled deposit approvals, and judge suspect spends. These have no order rule.
 //!    5. Report a source, the pool check, or the hBTC supply or settings read that is behind
 //!       its limit.
 //!       This step comes after steps 2 and 3, so a check that succeeds in this tick is not stale.
-//!    6. Save the snapshot once `SNAPSHOT_SAVE_INTERVAL` seconds have passed since the last save.
+//!    6. Save the snapshot once `SNAPSHOT_SAVE_INTERVAL` seconds have passed since the last save,
+//!       or sooner after a finding the file doesn't list first shows or a shown one is forgotten.
 //!       Then report a save that is behind its limit. This step is last.
 //! 7. Check Bitcoin at the first maintenance tick. Repeat successful pool checks after `pool_check_interval_secs`.
 //! 8. Judge suspect spends after the Sui cursor passes the Bitcoin lookup time.
@@ -53,6 +56,7 @@ use crate::domain::SuiDepositRequestedEvent;
 use crate::domain::utxo_pool::SuspectSpend;
 use crate::domain::utxo_pool::UtxoPool;
 use crate::findings::AlertMode;
+use crate::findings::FindingIdentity;
 use crate::findings::MonitorFinding;
 use crate::metrics::MonitorMetrics;
 use crate::metrics::SOURCE_BTC;
@@ -75,12 +79,14 @@ use hashi_types::guardian::s3::S3HourDirectory;
 use hashi_types::guardian::time::UnixSeconds;
 use hashi_types::guardian::time::now_timestamp_secs;
 use rpc_pollers::RpcPollers;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::time::Duration;
 use sui_sdk_types::Address;
 
+mod acknowledgements;
 mod approval_checks;
 mod autopause;
 mod hbtc_supply;
@@ -130,6 +136,7 @@ pub fn log_findings(
                 phase,
                 total = findings.len(),
                 finding = %finding,
+                acknowledgement = finding.identity().map(tracing::field::display),
                 "monitor finding"
             );
         } else {
@@ -138,6 +145,7 @@ pub fn log_findings(
                 phase,
                 total = findings.len(),
                 finding = %finding,
+                acknowledgement = finding.identity().map(tracing::field::display),
                 "monitor finding"
             );
         }
@@ -179,6 +187,9 @@ pub struct Auditor {
     last_deposit_approval: Option<UnixSeconds>,
     /// The running or last autopause. See `autopause`.
     pause_task: Option<tokio::task::JoinHandle<()>>,
+    acknowledged: BTreeSet<FindingIdentity>,
+    shown_findings: BTreeSet<FindingIdentity>,
+    shown_findings_save_due: bool,
 }
 
 impl Auditor {
@@ -243,10 +254,14 @@ impl Auditor {
             last_hbtc_supply_read: 0,
             last_deposit_approval: None,
             pause_task: None,
+            acknowledged: BTreeSet::new(),
+            shown_findings: BTreeSet::new(),
+            shown_findings_save_due: false,
         };
         if let Some(state) = state {
             auditor.restore(state);
         }
+        auditor.reload_acknowledgements().await;
         // A pruned start leaves the pool incomplete.
         auditor.rpc_pollers.ensure_sui_serves_start().await?;
         // A setup that cannot read the supply fails here, not silently later.
@@ -275,8 +290,7 @@ impl Auditor {
         Ok(auditor)
     }
 
-    /// The pollers' positions, the open machines, the suspect spends, the
-    /// unsettled approvals and the last full Bitcoin pass, for the snapshot.
+    /// The audit state the snapshot keeps.
     fn state(&self) -> AuditState {
         AuditState {
             sui_next_checkpoint: self.rpc_pollers.sui_poller.next_item_to_poll(),
@@ -292,11 +306,11 @@ impl Auditor {
                 .map(|(event, _)| event.clone())
                 .collect(),
             btc_checked_through: self.rpc_pollers.btc_checked_through,
+            shown_findings: self.shown_findings.clone(),
         }
     }
 
-    /// Hold the machines, the suspect spends, the approvals and the last full
-    /// Bitcoin pass a snapshot saved. Each approval's deadline starts again at its next
+    /// Hold the state a snapshot saved. Each approval's deadline starts again at its next
     /// first check, so time the monitor was down cannot make it `Unverified`.
     fn restore(&mut self, state: AuditState) {
         for sm in state.withdrawals {
@@ -313,6 +327,7 @@ impl Auditor {
                 .insert(event.request_id, (event, None));
         }
         self.rpc_pollers.btc_checked_through = state.btc_checked_through;
+        self.shown_findings = state.shown_findings;
     }
 
     fn ingest(&mut self, event: MonitorEvent) -> Vec<MonitorFinding> {
@@ -450,6 +465,7 @@ impl Auditor {
             .await;
         match saved {
             Ok(()) => {
+                self.shown_findings_save_due = false;
                 self.last_snapshot_save = now_timestamp_secs();
                 self.metrics
                     .set_checked_through(SOURCE_SNAPSHOT, self.last_snapshot_save);
@@ -468,13 +484,15 @@ impl Auditor {
         )
     }
 
-    /// Log the findings, record the alerting ones, and autopause on them.
+    /// Drop acknowledged repeats, then log the findings, record the alerting
+    /// ones, and autopause on them.
     fn report_findings(&mut self, phase: &'static str, findings: &[MonitorFinding]) {
+        let findings = self.unacknowledged(phase, findings);
         let mode = self.cfg.alert_mode;
-        log_findings("continuous", phase, findings, mode);
+        log_findings("continuous", phase, &findings, mode);
         let alerts = findings.iter().filter(|finding| finding.alerts_in(mode));
         self.metrics.record_findings(alerts, now_timestamp_secs());
-        self.autopause(findings);
+        self.autopause(&findings);
     }
 
     /// Report the open withdrawals that missed a timing bound.
@@ -504,9 +522,13 @@ impl Auditor {
         self.report_findings("progress", &stale);
     }
 
-    /// Save once `SNAPSHOT_SAVE_INTERVAL` has passed, then report a stale save.
+    /// Save once `SNAPSHOT_SAVE_INTERVAL` has passed or a change to the shown
+    /// findings is due, then report a stale save.
     async fn save_snapshot_if_due(&mut self) {
-        if now_timestamp_secs().saturating_sub(self.last_snapshot_save) >= SNAPSHOT_SAVE_INTERVAL {
+        if self.shown_findings_save_due
+            || now_timestamp_secs().saturating_sub(self.last_snapshot_save)
+                >= SNAPSHOT_SAVE_INTERVAL
+        {
             self.save_snapshot().await;
         }
         // After the save, so a save that succeeds now is not reported.
@@ -518,6 +540,7 @@ impl Auditor {
     async fn tick_maintenance(&mut self) {
         // First, so every later step sees only open machines and a current pool.
         self.gc_and_update_pool();
+        self.reload_acknowledgements().await;
         self.check_utxo_pool_if_due();
         self.check_hbtc_supply().await;
         // These have no order rule.
@@ -617,6 +640,7 @@ mod tests {
     use crate::domain::WithdrawalEventType;
     use crate::findings::DepositMismatchReason;
     use crate::findings::EventTiming;
+    use crate::findings::Tier;
     use crate::rpc::sui::tests::hashi_approval;
     use crate::test_utils::approval_of;
     use crate::test_utils::deposit_request;
@@ -701,6 +725,9 @@ mod tests {
             last_hbtc_supply_read: approved_at,
             last_deposit_approval: None,
             pause_task: None,
+            acknowledged: BTreeSet::new(),
+            shown_findings: BTreeSet::new(),
+            shown_findings_save_due: false,
         }
     }
 
@@ -918,6 +945,9 @@ mod tests {
             last_hbtc_supply_read: cursor,
             last_deposit_approval: None,
             pause_task: None,
+            acknowledged: BTreeSet::new(),
+            shown_findings: BTreeSet::new(),
+            shown_findings_save_due: false,
         }
     }
 
@@ -969,14 +999,15 @@ mod tests {
             block_time: 400,
         };
 
-        assert!(late.is_essential());
-        assert!(!stalled.is_essential());
-        assert!(
+        assert_eq!(late.tier(), Tier::Essential);
+        assert_eq!(stalled.tier(), Tier::Warning);
+        assert_eq!(
             MonitorFinding::DepositUnbacked {
                 sui,
                 reason: crate::findings::DepositUnbackedReason::NotFound
             }
-            .is_essential()
+            .tier(),
+            Tier::Essential
         );
     }
 

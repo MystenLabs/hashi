@@ -55,14 +55,18 @@ btc:
   #   Origin: "https://example.com"
   #   Authorization: "env:BITCOIN_RPC_AUTHORIZATION"
 
-# The findings that alert. `strict`, the default, alerts on every finding.
-# `essential` alerts only on the findings that every operator must act on.
-# The other findings are then WARN log lines. The README lists both groups.
+# The findings that alert. `strict`, the default, alerts on every finding but
+# a notice. `essential` alerts only on the findings that every operator must
+# act on. The other findings are then WARN log lines. The README lists each
+# kind's tier.
 # alert_mode: strict
 
 # Seconds after a successful UTXO pool check before the next is due, from
 # 3600 to 86400, the default. See the README before going below a day.
 # pool_check_interval_secs: 86400
+
+# Findings already checked, so that they stop repeating. See the README.
+# acknowledgement_file: "/path/to/acknowledgements.yaml"
 
 # Omit for audit-only operation.
 # pause:

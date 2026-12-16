@@ -41,6 +41,7 @@ use crate::domain::utxo_pool::SuspectSpend;
 use crate::findings::MonitorFinding;
 use crate::findings::WithdrawalInvalidReason;
 use crate::metrics::SOURCE_UTXO;
+use crate::rpc::btc::OutpointState;
 use bitcoin::OutPoint;
 use bitcoin::Txid;
 use hashi_types::guardian::WithdrawalID;
@@ -54,8 +55,7 @@ impl Auditor {
     /// Report findings and record the check time after success.
     pub fn check_utxo_pool(&mut self) -> anyhow::Result<()> {
         let tip_height = self.rpc_pollers.btc_client.synced_height()?;
-        let pool = &self.utxo_pool;
-        let outpoints = pool.outpoints();
+        let outpoints = self.utxo_pool.outpoints();
         tracing::info!(utxos = outpoints.len(), "starting UTXO pool check");
         let states = self
             .rpc_pollers
@@ -65,10 +65,22 @@ impl Auditor {
         // The pool check does not use one Bitcoin snapshot and can see spends from newer blocks.
         // Record completion time so Sui polling must cover the whole lookup period.
         let now = now_timestamp_secs();
-        let (findings, suspects) = pool.check(&states, now, &self.cfg.timing);
+        self.check_pool_states(&states, now);
+        self.metrics.set_checked_through(SOURCE_UTXO, now);
+        self.last_successful_pool_check = Some(now);
+        Ok(())
+    }
+
+    pub(super) fn check_pool_states(
+        &mut self,
+        states: &HashMap<OutPoint, OutpointState>,
+        now: UnixSeconds,
+    ) {
+        let pool = &self.utxo_pool;
+        let (findings, suspects) = pool.check(states, now, &self.cfg.timing);
         pool.log_unapproved_past_deadline(self.rpc_pollers.sui_read_until(), &self.cfg.timing);
         tracing::info!(
-            utxos = outpoints.len(),
+            utxos = states.len(),
             findings = findings.len(),
             suspects = suspects.len(),
             "finished UTXO pool check"
@@ -77,10 +89,8 @@ impl Auditor {
         for (outpoint, suspect) in suspects {
             self.suspect_spends.entry(outpoint).or_insert(suspect);
         }
+        self.forget_shown_for_unspent(states);
         self.report_findings(SOURCE_UTXO, &findings);
-        self.metrics.set_checked_through(SOURCE_UTXO, now);
-        self.last_successful_pool_check = Some(now);
-        Ok(())
     }
 
     /// Whether a pool check is due at `now`: none has succeeded in this run,

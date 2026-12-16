@@ -8,14 +8,13 @@
 //! finding, and the metrics record the time of the last one.
 //!
 //! Assumptions:
-//! - Every finding needs an operator action. A condition that needs no
-//!   action is not a finding.
+//! - Every finding but a notice needs an operator action.
 //! - Every operator must act on an essential finding. It shows a loss of
 //!   Bitcoin backing, a broken protocol rule, or a check or a pause that
 //!   cannot run.
 //!   An event that comes before the event it depends on breaks a rule.
-//! - Only the Hashi team can act on the other findings. They show a delay or
-//!   a fault that moves no Bitcoin. `AlertMode` decides if they alert.
+//! - A warning shows a delay or a fault that moves no Bitcoin. `AlertMode`
+//!   decides if it alerts.
 //! - `BtcRpcInconsistency` means a Bitcoin RPC answer contradicts one the
 //!   monitor already holds. The bridge cannot cause it. The inner enum names
 //!   the contradiction.
@@ -51,11 +50,45 @@ use sui_sdk_types::Address;
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertMode {
-    /// Every finding alerts.
+    /// Every finding but a notice alerts.
     #[default]
     Strict,
-    /// Only the essential findings alert. See `MonitorFinding::is_essential`.
+    /// Only the essential findings alert.
     Essential,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Tier {
+    Notice,
+    Warning,
+    Essential,
+}
+
+impl Tier {
+    pub fn alerts_in(self, mode: AlertMode) -> bool {
+        match mode {
+            AlertMode::Strict => self != Self::Notice,
+            AlertMode::Essential => self == Self::Essential,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct FindingIdentity {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub subject: String,
+}
+
+impl fmt::Display for FindingIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{{kind: {}", self.kind)?;
+        if let Some(reason) = &self.reason {
+            write!(f, ", reason: {reason}")?;
+        }
+        write!(f, ", subject: {:?}}}", self.subject)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -239,7 +272,10 @@ pub enum MonitorFinding {
     // ========================================================================
     /// A UTXO in the monitor's UTXO pool was spent on Bitcoin, and no Hashi
     /// withdrawal confirmed on Bitcoin spent it.
-    UtxoUnexpectedSpend { outpoint: OutPoint, amount: u64 },
+    UtxoUnexpectedSpend {
+        outpoint: OutPoint,
+        amount: u64,
+    },
     /// A confirmed Hashi withdrawal spent a UTXO that is not in Move's pool,
     /// by the monitor's account. `held` is `None` if the pool never held it.
     /// The monitor missed an event, or Move has a fault.
@@ -309,6 +345,10 @@ pub enum MonitorFinding {
         validator: Address,
         reason: PauseKeyUnusableReason,
     },
+    AcknowledgementFileUnreadable {
+        path: String,
+        error: String,
+    },
 }
 
 impl MonitorFinding {
@@ -338,16 +378,16 @@ impl MonitorFinding {
         }
     }
 
-    /// Whether every operator must act on the finding. See the module doc.
-    pub fn is_essential(&self) -> bool {
+    pub fn tier(&self) -> Tier {
         match self {
             // No hBTC was minted. Users wait for it.
-            Self::DepositApprovalStalled { .. } => false,
+            Self::DepositApprovalStalled { .. } => Tier::Warning,
             // A bad guardian clock or a slow S3 write. The checks still run.
-            Self::GuardianClockSkew { .. } => false,
+            Self::GuardianClockSkew { .. } => Tier::Warning,
             // A user waits for Bitcoin. A spend with no guardian log is a
             // `WithdrawalUnapproved`, and a theft of an input is a `UtxoUnexpectedSpend`.
-            Self::WithdrawalStuck { .. } => false,
+            Self::WithdrawalStuck { .. } => Tier::Warning,
+            Self::AcknowledgementFileUnreadable { .. } => Tier::Warning,
             Self::WithdrawalUnapproved { .. }
             | Self::WithdrawalInvalid { .. }
             | Self::DepositUnbacked { .. }
@@ -362,13 +402,13 @@ impl MonitorFinding {
             | Self::SourceStale { .. }
             | Self::SnapshotStale { .. }
             | Self::PauseKeyUnusable { .. }
-            | Self::GuardianInconsistency(_) => true,
+            | Self::GuardianInconsistency(_) => Tier::Essential,
         }
     }
 
     /// Whether the finding alerts in `mode`.
     pub fn alerts_in(&self, mode: AlertMode) -> bool {
-        mode == AlertMode::Strict || self.is_essential()
+        self.tier().alerts_in(mode)
     }
 
     /// Whether the finding pauses Hashi when autopause is armed.
@@ -407,7 +447,8 @@ impl MonitorFinding {
             | Self::SnapshotStale { .. }
             | Self::PauseKeyUnusable { .. }
             | Self::GuardianClockSkew { .. }
-            | Self::GuardianInconsistency(_) => false,
+            | Self::GuardianInconsistency(_)
+            | Self::AcknowledgementFileUnreadable { .. } => false,
         }
     }
 
@@ -432,7 +473,40 @@ impl MonitorFinding {
             Self::PauseKeyUnusable { .. } => "PauseKeyUnusable",
             Self::GuardianClockSkew { .. } => "GuardianClockSkew",
             Self::GuardianInconsistency(_) => "GuardianInconsistency",
+            Self::AcknowledgementFileUnreadable { .. } => "AcknowledgementFileUnreadable",
         }
+    }
+
+    pub fn identity(&self) -> Option<FindingIdentity> {
+        let (reason, outpoint) = match self {
+            Self::UtxoUnexpectedSpend { outpoint, .. } => (None, outpoint),
+            Self::BtcRpcInconsistency(BtcRpcInconsistency::UtxoVanished { outpoint, .. }) => {
+                (Some("UtxoVanished"), outpoint)
+            }
+            Self::WithdrawalUnapproved { .. }
+            | Self::WithdrawalStuck { .. }
+            | Self::WithdrawalInvalid { .. }
+            | Self::DepositUnbacked { .. }
+            | Self::DepositMismatch { .. }
+            | Self::DepositLate { .. }
+            | Self::DepositApprovalStalled { .. }
+            | Self::BtcRpcInconsistency(BtcRpcInconsistency::UtxoMismatch { .. })
+            | Self::UtxoTooOld { .. }
+            | Self::UtxoOutsideMovePoolSpent { .. }
+            | Self::UtxoOriginConflict { .. }
+            | Self::HbtcSupplyExceedsPool { .. }
+            | Self::SourceStale { .. }
+            | Self::SnapshotStale { .. }
+            | Self::PauseKeyUnusable { .. }
+            | Self::GuardianClockSkew { .. }
+            | Self::GuardianInconsistency(_)
+            | Self::AcknowledgementFileUnreadable { .. } => return None,
+        };
+        Some(FindingIdentity {
+            kind: self.kind().to_string(),
+            reason: reason.map(str::to_string),
+            subject: outpoint.to_string(),
+        })
     }
 }
 
@@ -771,6 +845,26 @@ impl fmt::Display for MonitorFinding {
             Self::GuardianInconsistency(inconsistency) => {
                 write!(f, "GuardianInconsistency({inconsistency})")
             }
+            Self::AcknowledgementFileUnreadable { path, error } => {
+                write!(
+                    f,
+                    "AcknowledgementFileUnreadable(path={path}, error={error})"
+                )
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_notice_never_alerts_and_a_warning_alerts_only_in_strict_mode() {
+        let alerts =
+            |tier: Tier| [AlertMode::Strict, AlertMode::Essential].map(|mode| tier.alerts_in(mode));
+        assert_eq!(alerts(Tier::Notice), [false, false]);
+        assert_eq!(alerts(Tier::Warning), [true, false]);
+        assert_eq!(alerts(Tier::Essential), [true, true]);
     }
 }
