@@ -61,7 +61,7 @@ act on the other findings. They show a delay or a fault that moves no Bitcoin.
 | `GuardianInconsistency` | Yes | Two logs for one `seq`, a missing `seq`, a skip of more than 10 seqs, or a log with an output address that the monitor cannot read. |
 | `GuardianClockSkew` | No | A guardian log's signed time differs from S3's time by more than 30 s. The cause is the guardian's clock or a slow S3 write. |
 | `BtcRpcInconsistency` | Yes | A Bitcoin answer contradicts an earlier one: a lying node or a reorg. |
-| `SourceStale` | Yes | Sui, the guardian, or Bitcoin is checked more than 3 hours behind, no daily pool check succeeded for 27 hours, no hBTC supply read succeeded for 3 hours, or no pause key check succeeded for 3 hours. |
+| `SourceStale` | Yes | Sui, the guardian, or Bitcoin is checked more than 3 hours behind, no daily pool check succeeded for 27 hours, no hBTC supply or settings read succeeded for 3 hours, or no pause key check succeeded for 3 hours. |
 | `SnapshotStale` | Yes | No snapshot save has succeeded for 12 hours. |
 | `PauseKeyUnusable` | Yes | A pause key can't be read, or its address balance can't cover every pause step it may sign. See [Pause key balances](#pause-key-balances). |
 
@@ -140,9 +140,12 @@ The timing bounds of the flows are protocol constants in `src/timing.rs`, not
 configuration.
 
 The monitor reads Hashi's Bitcoin confirmation threshold and deposit time
-delay once, at startup. Restart the monitor after a governance change of
-either value. Until the restart, the monitor uses the old values and can
-report false findings.
+delay at startup and before each Bitcoin tick. A lowering applies at once,
+but on mainnet the monitor never judges below 6 confirmations and does not
+start below 6. A raise applies only at a restart. Restart after one, but no
+sooner than k blocks after raising the threshold by k, or the new delay
+after raising the delay: an earlier restart can report recent approvals as
+unbacked, which autopauses where armed.
 
 ## Pausing the bridge
 
@@ -244,6 +247,11 @@ last save again, so their findings come again.
   set at each maintenance tick and after the initial catch-up.
 - `hashi_monitor_autopause_last_timestamp_seconds{result}`: the time of the
   last autopause that `succeeded` or `failed`.
+- `hashi_monitor_confirmation_threshold{view}` and
+  `hashi_monitor_deposit_delay_seconds{view}`: the values the monitor judges
+  at (`applied`) and last read from Sui (`onchain`). They differ after a
+  raise until a restart, and while Hashi's threshold is 0, or below 6 on
+  mainnet.
 
 The hBTC supply less the pool value is zero or below in an honest bridge:
 

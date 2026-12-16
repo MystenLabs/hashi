@@ -108,7 +108,7 @@ impl Auditor {
         reference: &HashMap<OutPoint, ReferenceOutput>,
         finished: UnixSeconds,
     ) -> Vec<MonitorFinding> {
-        let delay = self.rpc_pollers.deposit_delay_secs;
+        let delay = self.rpc_pollers.settings.deposit_delay_secs;
         let mut findings = Vec::new();
         self.unsettled_approvals.retain(|_, (event, deadline)| {
             let outpoint = OutPoint::from(event.deposit_id);
@@ -156,7 +156,7 @@ impl Auditor {
         node: &HashMap<OutPoint, OutpointState>,
         now: UnixSeconds,
     ) -> Vec<OutPoint> {
-        let delay = self.rpc_pollers.deposit_delay_secs;
+        let delay = self.rpc_pollers.settings.deposit_delay_secs;
         let mut outpoints: Vec<_> = self
             .unsettled_approvals
             .values()

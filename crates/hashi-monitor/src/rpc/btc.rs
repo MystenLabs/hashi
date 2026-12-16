@@ -19,7 +19,9 @@
 //!    `bitcoin_confirmation_threshold` and gives it to the client. A
 //!    transaction counts as confirmed at that depth, as it does for the
 //!    committee. On mainnet, a threshold below `MAINNET_MIN_CONFIRMATIONS`
-//!    stops the monitor.
+//!    stops the monitor at startup. When Hashi lowers it, the auditor lowers
+//!    the client's depth, though never below `MAINNET_MIN_CONFIRMATIONS` on
+//!    mainnet; see `audit::settings`.
 //! 2. Before a pass, `synced_height` checks the node and returns its height.
 //!    The node must follow `deployment.bitcoin_network`, be out of initial
 //!    block download, have a tip no older than `max_tip_age`, which the
@@ -48,8 +50,8 @@
 //!    answers a JSON-RPC error with HTTP 500, so 500 is not retried.
 //!
 //! Assumptions:
-//! - The threshold is read once. A governance change takes effect in the
-//!   monitor at its next restart.
+//! - A raise of the threshold takes effect in the monitor at its next
+//!   restart, and a lowering at its next Bitcoin tick.
 //! - An unconfirmed answer is never reused across passes. So the auditor
 //!   can stamp every answer with the pass's start time: the real lookup
 //!   is no earlier. A cached confirmed answer does not need a time.
@@ -106,14 +108,15 @@ const MAX_REQUEST_RETRIES: usize = 6;
 pub const MAINNET_MIN_CONFIRMATIONS: u64 = 6;
 
 /// The on-chain confirmation threshold, refused on mainnet below
-/// `MAINNET_MIN_CONFIRMATIONS`.
+/// `MAINNET_MIN_CONFIRMATIONS`. A threshold of 0 counts as 1: a lookup
+/// finds only mined transactions.
 pub fn checked_confirmation_threshold(threshold: u64, network: Network) -> anyhow::Result<u64> {
     anyhow::ensure!(
         network != Network::Bitcoin || threshold >= MAINNET_MIN_CONFIRMATIONS,
         "Hashi's bitcoin_confirmation_threshold is {threshold} on mainnet; \
          the monitor needs at least {MAINNET_MIN_CONFIRMATIONS}"
     );
-    Ok(threshold)
+    Ok(threshold.max(1))
 }
 
 /// What Bitcoin holds at an outpoint. `Missing` and `Spent` differ by the
@@ -306,6 +309,18 @@ impl BtcRpcClient {
         })
     }
 
+    pub fn set_required_confirmations(&mut self, required_confirmations: u64) {
+        if self.transport.required_confirmations != required_confirmations {
+            self.transport.required_confirmations = required_confirmations;
+            self.confirmation_cache.get_mut().clear();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn required_confirmations(&self) -> u64 {
+        self.transport.required_confirmations
+    }
+
     /// Return the node height after the synchronization check succeeds.
     /// See the module doc for the checks.
     pub fn synced_height(&self) -> anyhow::Result<u64> {
@@ -410,7 +425,11 @@ impl BtcRpcClient {
             looked_up = missing.len(),
             "bitcoin confirmations served from the cache"
         );
-        let outcome = self.transport.lookup_confirmations(&missing, tip_height);
+        let outcome = self.transport.lookup_confirmations(
+            &missing,
+            tip_height,
+            self.transport.required_confirmations,
+        );
         let mut cache = self.confirmation_cache.borrow_mut();
         cache.extend(outcome.confirmations);
         cache.retain(|txid, _| asked.contains(txid));
@@ -473,13 +492,38 @@ impl BtcRpcClient {
         tip_height: u64,
         include_mempool: bool,
     ) -> anyhow::Result<HashMap<OutPoint, OutpointState>> {
+        self.outpoint_states(
+            outpoints,
+            tip_height,
+            self.transport.required_confirmations,
+            include_mempool,
+        )
+    }
+
+    pub fn lookup_outpoint_states_at_any_depth(
+        &self,
+        outpoints: &[OutPoint],
+        tip_height: u64,
+    ) -> anyhow::Result<HashMap<OutPoint, OutpointState>> {
+        self.outpoint_states(outpoints, tip_height, 1, false)
+    }
+
+    fn outpoint_states(
+        &self,
+        outpoints: &[OutPoint],
+        tip_height: u64,
+        required_confirmations: u64,
+        include_mempool: bool,
+    ) -> anyhow::Result<HashMap<OutPoint, OutpointState>> {
         let txids = outpoints
             .iter()
             .map(|outpoint| outpoint.txid)
             .collect::<HashSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        let outcome = self.transport.lookup_confirmations(&txids, tip_height);
+        let outcome =
+            self.transport
+                .lookup_confirmations(&txids, tip_height, required_confirmations);
         if let Some(error) = outcome.error {
             return Err(error);
         }
@@ -620,7 +664,7 @@ impl HttpJsonRpcTransport {
         txid: Txid,
         tip_height: u64,
     ) -> anyhow::Result<Option<BtcConfirmation>> {
-        self.lookup_confirmation_batch(&[txid], tip_height)?
+        self.lookup_confirmation_batch(&[txid], tip_height, self.required_confirmations)?
             .remove(&txid)
             .with_context(|| format!("missing bitcoin lookup result for {txid}"))
     }
@@ -629,7 +673,12 @@ impl HttpJsonRpcTransport {
     /// time. Each worker takes the next batch until none is left. The first
     /// failure stops the others at their next batch. The answers of the
     /// batches that finished are returned with that error.
-    fn lookup_confirmations(&self, txids: &[Txid], tip_height: u64) -> LookupOutcome {
+    fn lookup_confirmations(
+        &self,
+        txids: &[Txid],
+        tip_height: u64,
+        required_confirmations: u64,
+    ) -> LookupOutcome {
         let batches = txids.chunks(HTTP_JSON_RPC_BATCH_SIZE).collect::<Vec<_>>();
         let next_batch = AtomicUsize::new(0);
         let processed = AtomicUsize::new(0);
@@ -639,7 +688,11 @@ impl HttpJsonRpcTransport {
                 scope.spawn(|| {
                     while let Some(batch) = batches.get(next_batch.fetch_add(1, Ordering::Relaxed))
                     {
-                        let result = self.lookup_confirmation_batch(batch, tip_height);
+                        let result = self.lookup_confirmation_batch(
+                            batch,
+                            tip_height,
+                            required_confirmations,
+                        );
                         if result.is_err() {
                             next_batch.store(batches.len(), Ordering::Relaxed);
                         }
@@ -731,6 +784,7 @@ impl HttpJsonRpcTransport {
         &self,
         txids: &[Txid],
         tip_height: u64,
+        required_confirmations: u64,
     ) -> anyhow::Result<HashMap<Txid, Option<BtcConfirmation>>> {
         let mined = self.mined_batch(txids)?;
         let mined_block_hashes = mined
@@ -740,7 +794,8 @@ impl HttpJsonRpcTransport {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        let confirmed_block_times = self.confirmed_block_times(&mined_block_hashes, tip_height)?;
+        let confirmed_block_times =
+            self.confirmed_block_times(&mined_block_hashes, tip_height, required_confirmations)?;
 
         Ok(mined
             .into_iter()
@@ -766,10 +821,11 @@ impl HttpJsonRpcTransport {
         &self,
         block_hashes: &[BlockHash],
         tip_height: u64,
+        required_confirmations: u64,
     ) -> anyhow::Result<HashMap<BlockHash, (UnixSeconds, UnixSeconds)>> {
         let mut headers = self.block_headers(block_hashes)?;
         let confirming_height =
-            |header: &RawBlockHeader| header.height + self.required_confirmations - 1;
+            |header: &RawBlockHeader| header.height + required_confirmations - 1;
         headers.retain(|_, header| confirming_height(header) <= tip_height);
         let confirming_heights = headers
             .values()

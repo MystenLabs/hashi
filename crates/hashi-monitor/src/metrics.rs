@@ -15,6 +15,7 @@ use prometheus::TextEncoder;
 use tracing::info;
 
 use crate::findings::MonitorFinding;
+use crate::rpc::sui::HashiSettings;
 
 pub const SOURCE_SUI: &str = "sui";
 pub const SOURCE_GUARDIAN: &str = "guardian";
@@ -26,6 +27,9 @@ pub const SOURCE_SNAPSHOT: &str = "snapshot";
 
 const FLOW_WITHDRAWAL: &str = "withdrawal";
 const FLOW_DEPOSIT: &str = "deposit";
+
+const VIEW_APPLIED: &str = "applied";
+const VIEW_ONCHAIN: &str = "onchain";
 
 pub const AUTOPAUSE_SUCCEEDED: &str = "succeeded";
 pub const AUTOPAUSE_FAILED: &str = "failed";
@@ -52,6 +56,10 @@ pub struct MonitorMetrics {
     checked_through_timestamp_seconds: IntGaugeVec,
     /// Unix time of the latest autopause of each result.
     autopause_last_timestamp_seconds: IntGaugeVec,
+    /// Hashi's confirmation threshold, by view: `applied` or `onchain`.
+    confirmation_threshold: IntGaugeVec,
+    /// Hashi's deposit delay in seconds, by view: `applied` or `onchain`.
+    deposit_delay_seconds: IntGaugeVec,
 }
 
 impl Default for MonitorMetrics {
@@ -116,6 +124,22 @@ impl MonitorMetrics {
             &["result"],
         )
         .expect("valid metric");
+        let confirmation_threshold = IntGaugeVec::new(
+            Opts::new(
+                "hashi_monitor_confirmation_threshold",
+                "Hashi's Bitcoin confirmation threshold: the one the monitor judges at (applied) and the last one read from Sui (onchain)",
+            ),
+            &["view"],
+        )
+        .expect("valid metric");
+        let deposit_delay_seconds = IntGaugeVec::new(
+            Opts::new(
+                "hashi_monitor_deposit_delay_seconds",
+                "Hashi's deposit time delay in seconds: the one the monitor judges at (applied) and the last one read from Sui (onchain)",
+            ),
+            &["view"],
+        )
+        .expect("valid metric");
         registry
             .register(Box::new(pool_value_sats.clone()))
             .expect("register");
@@ -140,6 +164,12 @@ impl MonitorMetrics {
             .expect("register");
         registry
             .register(Box::new(autopause_last_timestamp_seconds.clone()))
+            .expect("register");
+        registry
+            .register(Box::new(confirmation_threshold.clone()))
+            .expect("register");
+        registry
+            .register(Box::new(deposit_delay_seconds.clone()))
             .expect("register");
 
         for source in [
@@ -167,6 +197,19 @@ impl MonitorMetrics {
             last_finding_timestamp_seconds,
             checked_through_timestamp_seconds,
             autopause_last_timestamp_seconds,
+            confirmation_threshold,
+            deposit_delay_seconds,
+        }
+    }
+
+    pub fn set_deposit_settings(&self, applied: HashiSettings, onchain: HashiSettings) {
+        for (view, settings) in [(VIEW_APPLIED, applied), (VIEW_ONCHAIN, onchain)] {
+            self.confirmation_threshold
+                .with_label_values(&[view])
+                .set(i64::try_from(settings.confirmation_threshold).unwrap_or(i64::MAX));
+            self.deposit_delay_seconds
+                .with_label_values(&[view])
+                .set(i64::try_from(settings.deposit_delay_secs).unwrap_or(i64::MAX));
         }
     }
 

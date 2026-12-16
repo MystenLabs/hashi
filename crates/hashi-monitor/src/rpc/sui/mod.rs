@@ -1,12 +1,12 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The Sui poller: the Hashi events read from Sui, in checkpoint order, and
-//! the hBTC supply.
+//! The Sui poller: the Hashi events read from Sui, in checkpoint order, the
+//! hBTC supply, and the deposit settings.
 //!
 //! Why it exists: the withdrawal E1 and the deposit E2 are Sui events. The
 //! poller scans the checkpoints for them and gives each one its time. It
-//! also reads the hBTC supply; see `hbtc_supply`.
+//! also reads the hBTC supply (see `hbtc_supply`) and the deposit settings.
 //!
 //! How it works:
 //! 1. The poller starts at a checkpoint: on a first run, the one that holds
@@ -180,7 +180,7 @@ async fn publish_genesis(
     })
 }
 
-/// The Hashi settings the monitor reads once at startup.
+/// Hashi's Bitcoin confirmation threshold and deposit delay.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HashiSettings {
     /// `bitcoin_confirmation_threshold`: the confirmations the committee
@@ -191,17 +191,24 @@ pub struct HashiSettings {
     pub deposit_delay_secs: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SettingsRead {
+    pub settings: HashiSettings,
+    pub version: u64,
+}
+
 /// Read `HashiSettings` from the Hashi object. Fail unless the object's
-/// type is from `config.package_id()`: the event filter uses that id, so a
-/// wrong one reads no events.
-pub async fn read_hashi_settings(
-    config: &SuiConfig,
+/// type is from `package_id`: the event filter uses that id, so a wrong one
+/// reads no events.
+async fn read_settings_object(
+    client: &mut sui_rpc::Client,
+    package_id: Address,
     hashi_object_id: Address,
-) -> anyhow::Result<HashiSettings> {
-    let mut client = connect(config)?;
+) -> anyhow::Result<SettingsRead> {
     let request = GetObjectRequest::new(&hashi_object_id).with_read_mask(FieldMask::from_paths([
         Object::path_builder().object_type(),
         Object::path_builder().contents().finish(),
+        Object::path_builder().version(),
     ]));
     let object = client
         .ledger_client()
@@ -213,7 +220,6 @@ pub async fn read_hashi_settings(
         .with_context(|| {
             format!("Sui GetObject response is missing the Hashi object {hashi_object_id}")
         })?;
-    let package_id = config.package_id();
     let expected_type = StructTag::new(
         package_id,
         Identifier::from_static("hashi"),
@@ -231,13 +237,21 @@ pub async fn read_hashi_settings(
         .contents()
         .deserialize()
         .with_context(|| format!("failed to decode the Hashi object {hashi_object_id}"))?;
-    Ok(HashiSettings {
-        confirmation_threshold: hashi.config.get_u64("bitcoin_confirmation_threshold", 6),
-        deposit_delay_secs: unix_millis_to_seconds(
-            hashi
-                .config
-                .get_u64("bitcoin_deposit_time_delay_ms", 10 * 60 * 1_000),
-        ),
+    let version = object.version.with_context(|| {
+        format!(
+            "Sui GetObject response is missing the version of the Hashi object {hashi_object_id}"
+        )
+    })?;
+    Ok(SettingsRead {
+        settings: HashiSettings {
+            confirmation_threshold: hashi.config.get_u64("bitcoin_confirmation_threshold", 6),
+            deposit_delay_secs: unix_millis_to_seconds(
+                hashi
+                    .config
+                    .get_u64("bitcoin_deposit_time_delay_ms", 10 * 60 * 1_000),
+            ),
+        },
+        version,
     })
 }
 
@@ -264,6 +278,11 @@ pub struct SuiPoller {
     next_checkpoint: u64,
     /// Hashi's `TreasuryCap<BTC>`. `find_hbtc_treasury_cap` sets it.
     hbtc_treasury_cap_id: Address,
+    /// The Hashi object's version after the newest transaction read in this
+    /// run. Every monitored event comes from a transaction that writes it.
+    newest_hashi_version: u64,
+    /// Whether a transaction read without a lamport version was logged.
+    logged_missing_lamport_version: bool,
 }
 
 impl PollCursor for SuiPoller {
@@ -297,7 +316,22 @@ impl SuiPoller {
             last_read_checkpoint_timestamp: 0,
             next_checkpoint: start,
             hbtc_treasury_cap_id: Address::ZERO,
+            newest_hashi_version: 0,
+            logged_missing_lamport_version: false,
         })
+    }
+
+    pub fn newest_hashi_version(&self) -> u64 {
+        self.newest_hashi_version
+    }
+
+    pub async fn read_settings(
+        &mut self,
+        hashi_object_id: Address,
+    ) -> anyhow::Result<SettingsRead> {
+        let package_id = Address::from_str(&self.package_id)
+            .with_context(|| format!("invalid Hashi package ID {}", self.package_id))?;
+        read_settings_object(&mut self.client, package_id, hashi_object_id).await
     }
 
     /// The newest checkpoint the node serves.
@@ -389,6 +423,21 @@ impl SuiPoller {
             // atomically and cannot be skipped as indexing catches up.
             if checkpoint > completed_checkpoint {
                 continue;
+            }
+            match transaction
+                .effects
+                .as_ref()
+                .and_then(|effects| effects.lamport_version)
+            {
+                Some(version) => self.newest_hashi_version = self.newest_hashi_version.max(version),
+                None if !self.logged_missing_lamport_version => {
+                    self.logged_missing_lamport_version = true;
+                    tracing::warn!(
+                        checkpoint,
+                        "Sui returned a transaction with no lamport version; settings reads are not checked against such transactions"
+                    );
+                }
+                None => {}
             }
             self.parse_transaction(transaction, &mut events, &mut findings)?;
         }
@@ -487,6 +536,7 @@ impl SuiPoller {
         let request = ListTransactionsRequest::default()
             .with_read_mask(FieldMask::from_paths([
                 "checkpoint",
+                "effects.lamport_version",
                 "events.events.event_type",
                 "events.events.contents",
             ]))
@@ -581,15 +631,18 @@ pub mod tests {
     use super::approval::tests::PACKAGE_ID;
     use super::approval::tests::WID;
     use super::approval::tests::approval_tx;
+    use super::approval::tests::deposit_requested_event;
     use super::approval::tests::withdrawal_transaction;
     use super::*;
     use crate::domain::MonitorWithdrawalEvent;
     use crate::domain::WithdrawalEventType;
     use crate::test_utils::test_hashi_btc_keys;
+    use hashi_types::move_types::ConfigValue;
 
     use std::sync::Arc;
     use std::sync::Mutex;
 
+    use sui_rpc::proto::sui::rpc::v2::Bcs;
     use sui_rpc::proto::sui::rpc::v2::Checkpoint;
     use sui_rpc::proto::sui::rpc::v2::CheckpointSummary;
     use sui_rpc::proto::sui::rpc::v2::GetCheckpointResponse;
@@ -599,6 +652,8 @@ pub mod tests {
     use sui_rpc::proto::sui::rpc::v2::LedgerPosition;
     use sui_rpc::proto::sui::rpc::v2::ListTransactionsResponse;
     use sui_rpc::proto::sui::rpc::v2::QueryEnd;
+    use sui_rpc::proto::sui::rpc::v2::TransactionEffects;
+    use sui_rpc::proto::sui::rpc::v2::TransactionEvents;
     use sui_rpc::proto::sui::rpc::v2::Watermark;
     use sui_rpc::proto::sui::rpc::v2::get_checkpoint_request::CheckpointId;
     use sui_rpc::proto::sui::rpc::v2::ledger_service_server::LedgerService;
@@ -757,12 +812,13 @@ pub mod tests {
     #[tokio::test]
     async fn a_hashi_object_from_another_package_is_refused() {
         let other_package = format!("0x{}", "22".repeat(32));
-        let config = serve(TypedObjectLedger {
+        let mut poller = poller_for(TypedObjectLedger {
             object_type: format!("{other_package}::hashi::Hashi"),
         })
         .await;
 
-        let error = read_hashi_settings(&config, Address::ZERO)
+        let error = poller
+            .read_settings(Address::ZERO)
             .await
             .unwrap_err()
             .to_string();
@@ -931,6 +987,185 @@ pub mod tests {
                 async { Ok(frame) },
             ))))
         }
+    }
+
+    struct HashiLedger {
+        reads: Vec<(u64, u64)>,
+        served: std::sync::atomic::AtomicUsize,
+    }
+
+    #[tonic::async_trait]
+    impl LedgerService for HashiLedger {
+        async fn get_object(
+            &self,
+            request: tonic::Request<GetObjectRequest>,
+        ) -> Result<tonic::Response<GetObjectResponse>, tonic::Status> {
+            let wants_version = request
+                .into_inner()
+                .read_mask
+                .is_some_and(|mask| mask.paths.iter().any(|path| path == "version"));
+            let served = self
+                .served
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (version, confirmation_threshold) = self.reads[served.min(self.reads.len() - 1)];
+            let bag = (Address::ZERO, 0u64);
+            let config = vec![(
+                "bitcoin_confirmation_threshold".to_string(),
+                ConfigValue::U64(confirmation_threshold),
+            )];
+            let hashi = (
+                Address::ZERO,
+                (bag, bag, 0u64, bag, None::<u64>, Vec::<u8>::new()),
+                config,
+                Vec::<(String, ConfigValue)>::new(),
+                (Vec::<u64>::new(), None::<u64>),
+                bag,
+                (bag, bag),
+                bag,
+                0u64,
+            );
+            let mut object = Object::default();
+            object.object_type = Some(
+                StructTag::new(
+                    PACKAGE_ID,
+                    Identifier::from_static("hashi"),
+                    Identifier::from_static("Hashi"),
+                    vec![],
+                )
+                .to_string(),
+            );
+            object.contents = Some(Bcs::serialize(&hashi).unwrap());
+            object.version = wants_version.then_some(version);
+            Ok(tonic::Response::new(GetObjectResponse::new(object)))
+        }
+    }
+
+    pub async fn poller_serving_hashi(
+        reads: Vec<(u64, u64)>,
+        newest_hashi_version: u64,
+    ) -> SuiPoller {
+        let mut poller = poller_for(HashiLedger {
+            reads,
+            served: Default::default(),
+        })
+        .await;
+        poller.newest_hashi_version = newest_hashi_version;
+        poller
+    }
+
+    #[tokio::test]
+    async fn a_settings_read_carries_the_hashi_objects_version() {
+        let mut poller = poller_serving_hashi(vec![(10, 3)], 0).await;
+
+        assert_eq!(
+            poller.read_settings(Address::ZERO).await.unwrap(),
+            SettingsRead {
+                settings: HashiSettings {
+                    confirmation_threshold: 3,
+                    deposit_delay_secs: 600,
+                },
+                version: 10,
+            }
+        );
+    }
+
+    #[derive(Clone)]
+    struct RequestLedger {
+        checkpoints: PrunedLedger,
+        request_checkpoint: u64,
+        lamport_version: u64,
+    }
+
+    #[tonic::async_trait]
+    impl LedgerService for RequestLedger {
+        async fn get_service_info(
+            &self,
+            request: tonic::Request<GetServiceInfoRequest>,
+        ) -> Result<tonic::Response<GetServiceInfoResponse>, tonic::Status> {
+            self.checkpoints.get_service_info(request).await
+        }
+
+        async fn get_checkpoint(
+            &self,
+            request: tonic::Request<GetCheckpointRequest>,
+        ) -> Result<tonic::Response<GetCheckpointResponse>, tonic::Status> {
+            self.checkpoints.get_checkpoint(request).await
+        }
+
+        async fn list_transactions(
+            &self,
+            request: tonic::Request<ListTransactionsRequest>,
+        ) -> Result<
+            tonic::Response<tonic::codegen::BoxStream<ListTransactionsResponse>>,
+            tonic::Status,
+        > {
+            let request = request.into_inner();
+            let end = request.end_checkpoint.unwrap_or(0);
+            let wants_lamport_version = request.read_mask.is_some_and(|mask| {
+                mask.paths
+                    .iter()
+                    .any(|path| path == "effects.lamport_version")
+            });
+            let mut events = TransactionEvents::default();
+            events.events = vec![deposit_requested_event(&withdrawal_transaction(WID), 1_000)];
+            let mut transaction = ExecutedTransaction::default();
+            transaction.checkpoint = Some(self.request_checkpoint);
+            transaction.events = Some(events);
+            if wants_lamport_version {
+                let mut effects = TransactionEffects::default();
+                effects.lamport_version = Some(self.lamport_version);
+                transaction.effects = Some(effects);
+            }
+            let mut item_watermark = Watermark::default();
+            item_watermark.cursor = Some(b"item".to_vec().into());
+            item_watermark.cursor_position = Some(
+                LedgerPosition::default()
+                    .with_checkpoint(self.request_checkpoint)
+                    .with_transaction_index(1),
+            );
+            let mut item = ListTransactionsResponse::default();
+            item.transaction = Some(transaction);
+            item.watermark = Some(item_watermark);
+            let mut end_watermark = Watermark::default();
+            end_watermark.cursor = Some(b"bound".to_vec().into());
+            end_watermark.checkpoint = Some(end - 1);
+            end_watermark.cursor_position = Some(
+                LedgerPosition::default()
+                    .with_checkpoint(end)
+                    .with_transaction_index(0),
+            );
+            let mut query_end = QueryEnd::default();
+            query_end.reason = Some(QueryEndReason::CheckpointBound as i32);
+            let mut bound = ListTransactionsResponse::default();
+            bound.watermark = Some(end_watermark);
+            bound.end = Some(query_end);
+            Ok(tonic::Response::new(Box::pin(futures::stream::iter([
+                Ok(item),
+                Ok(bound),
+            ]))))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_poll_records_the_hashi_version_after_the_newest_transaction() {
+        let mut poller = poller_for(RequestLedger {
+            checkpoints: PrunedLedger {
+                lowest: 0,
+                head: 100,
+            },
+            request_checkpoint: 40,
+            lamport_version: 77,
+        })
+        .await;
+        assert_eq!(poller.newest_hashi_version(), 0);
+
+        let poll = poller.poll(100).await.unwrap().unwrap();
+
+        assert!(matches!(
+            poll.events[..],
+            [MonitorEvent::DepositRequested(_)]
+        ));
+        assert_eq!(poller.newest_hashi_version(), 77);
     }
 
     #[tokio::test]
