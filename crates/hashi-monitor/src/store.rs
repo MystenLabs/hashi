@@ -9,10 +9,7 @@
 //!
 //! How it works:
 //! 1. About once an hour, the auditor saves a `Snapshot`: the deployment
-//!    it audits, its `AuditState`, and the UTXO pool. The audit state is the
-//!    position of each poller, every open state machine, the suspect spends
-//!    of the last pool check, the deposit approvals still unsettled, and
-//!    when the last full Bitcoin pass ran. All of it is taken at one instant.
+//!    it audits, its `AuditState`, and the UTXO pool, all taken at one instant.
 //! 2. A restart loads the machines and resumes each poller at its saved
 //!    position. It reads no event twice and skips none, so no flow is cut
 //!    in two.
@@ -26,6 +23,7 @@
 //! - The snapshot is durable. Without it, the next start is a first run from
 //!   genesis, which needs a Sui node that keeps the history.
 
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use anyhow::Context;
@@ -43,6 +41,7 @@ use crate::domain::SuiDepositApprovedEvent;
 use crate::domain::utxo_pool::SuspectSpend;
 use crate::domain::utxo_pool::UtxoPool;
 use crate::domain::utxo_pool::UtxoWire;
+use crate::findings::FindingIdentity;
 use crate::rpc::guardian::GuardianCursor;
 use crate::state_machine::DepositStateMachine;
 use crate::state_machine::WithdrawalStateMachine;
@@ -88,6 +87,8 @@ pub struct AuditState {
     /// When the last full Bitcoin pass started, if one is recorded.
     #[serde(default)]
     pub btc_checked_through: Option<UnixSeconds>,
+    #[serde(default)]
+    pub shown_findings: BTreeSet<FindingIdentity>,
 }
 
 impl Snapshot {
@@ -262,6 +263,15 @@ mod tests {
             last_deposit_approval: Some(1_700_000_500),
             unsettled_approvals: vec![approval_of(&deposit_request(), 1_700_000_500)],
             btc_checked_through: Some(1_700_000_400),
+            shown_findings: BTreeSet::from([FindingIdentity {
+                kind: "UtxoUnexpectedSpend".to_string(),
+                reason: None,
+                subject: OutPoint {
+                    txid: txid(5),
+                    vout: 1,
+                }
+                .to_string(),
+            }]),
         }
     }
 
@@ -335,6 +345,25 @@ mod tests {
 
         let loaded = store.load().await.unwrap().unwrap();
         assert!(loaded.state.btc_checked_through.is_none());
+        assert_eq!(loaded.state.deposits, snapshot.state.deposits);
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_saved_before_shown_findings_were_kept_loads_with_none() {
+        let store = SnapshotStore::in_memory();
+        let snapshot = Snapshot::new(&Config::for_tests(), state(), pool_with_a_utxo());
+        save(&store, &snapshot).await;
+        let key = Path::from(SNAPSHOT_KEY);
+        let bytes = store.store.get(&key).await.unwrap().bytes().await.unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        json.as_object_mut()
+            .unwrap()
+            .remove("shown_findings")
+            .unwrap();
+        put(&store, &key, serde_json::to_vec(&json).unwrap()).await;
+
+        let loaded = store.load().await.unwrap().unwrap();
+        assert!(loaded.state.shown_findings.is_empty());
         assert_eq!(loaded.state.deposits, snapshot.state.deposits);
     }
 

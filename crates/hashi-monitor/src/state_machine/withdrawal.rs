@@ -389,6 +389,7 @@ impl WithdrawalStateMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::findings::Tier;
     use crate::test_utils::test_hashi_btc_keys;
     use crate::test_utils::txid;
     use crate::test_utils::withdrawal_tx;
@@ -750,7 +751,7 @@ mod tests {
                 ..
             }
         ));
-        assert!(unapproved.is_essential());
+        assert_eq!(unapproved.tier(), Tier::Essential);
         let mut signed = signed;
         assert!(matches!(
             signed.add_event(event(E1HashiApproved, 7, 111, 7), &timing)[..],
@@ -772,7 +773,7 @@ mod tests {
                 ..
             }
         ));
-        assert!(!stuck.is_essential());
+        assert_eq!(stuck.tier(), Tier::Warning);
         let mut approved = approved;
         let late_e2 = approved.add_event(event(E2GuardianApproved, 7, 201, 7), &timing);
         assert!(matches!(
@@ -783,7 +784,7 @@ mod tests {
                 ..
             }]
         ));
-        assert!(!late_e2[0].is_essential());
+        assert_eq!(late_e2[0].tier(), Tier::Warning);
     }
 
     #[test]

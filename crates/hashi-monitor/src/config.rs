@@ -55,7 +55,8 @@ pub struct Config {
     pub s3_credentials: Option<S3Credentials>,
     pub sui: SuiConfig,
     pub btc: BtcConfig,
-    /// The findings that alert. Omit for `strict`, where every finding alerts.
+    /// The findings that alert. Omit for `strict`, where every finding but a
+    /// notice alerts.
     #[serde(default)]
     pub alert_mode: AlertMode,
     /// Seconds after a successful UTXO pool check before the next is due, an
@@ -63,6 +64,7 @@ pub struct Config {
     /// runs.
     #[serde(default = "default_pool_check_interval_secs")]
     pub pool_check_interval_secs: u64,
+    pub acknowledgement_file: Option<PathBuf>,
     /// Configure to allow the monitor to pause the bridge.
     pub pause: Option<PauseConfig>,
 }
@@ -245,6 +247,7 @@ impl Config {
             },
             alert_mode: AlertMode::Strict,
             pool_check_interval_secs: DEFAULT_POOL_CHECK_INTERVAL_SECS,
+            acknowledgement_file: None,
             pause: None,
         }
     }

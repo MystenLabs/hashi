@@ -1,0 +1,380 @@
+// Copyright (c) Mysten Labs, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::BTreeSet;
+use std::collections::HashMap;
+use std::path::Path;
+
+use anyhow::Context;
+use bitcoin::OutPoint;
+use serde::Deserialize;
+
+use super::Auditor;
+use crate::findings::BtcRpcInconsistency;
+use crate::findings::FindingIdentity;
+use crate::findings::MonitorFinding;
+use crate::rpc::btc::OutpointState;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcknowledgementFile {
+    #[serde(default)]
+    acknowledgements: Vec<AcknowledgementEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcknowledgementEntry {
+    kind: String,
+    #[serde(default)]
+    reason: Option<String>,
+    subject: String,
+}
+
+impl Auditor {
+    pub(super) async fn reload_acknowledgements(&mut self) {
+        let Some(path) = self.cfg.acknowledgement_file.clone() else {
+            return;
+        };
+        match read_acknowledgements(&path).await {
+            Ok(acknowledged) => {
+                if acknowledged != self.acknowledged {
+                    tracing::info!(
+                        entries = acknowledged.len(),
+                        path = %path.display(),
+                        "read the acknowledgement file"
+                    );
+                    self.acknowledged = acknowledged;
+                }
+            }
+            Err(error) => {
+                let unreadable = MonitorFinding::AcknowledgementFileUnreadable {
+                    path: path.display().to_string(),
+                    error: format!("{error:#}"),
+                };
+                self.report_findings("acknowledgements", &[unreadable]);
+            }
+        }
+    }
+
+    pub(super) fn unacknowledged(
+        &mut self,
+        phase: &'static str,
+        findings: &[MonitorFinding],
+    ) -> Vec<MonitorFinding> {
+        let mut reported = Vec::with_capacity(findings.len());
+        for finding in findings {
+            let identity = finding.identity();
+            if identity.as_ref().is_some_and(|identity| {
+                self.shown_findings.contains(identity) && self.acknowledged.contains(identity)
+            }) {
+                tracing::info!(phase, %finding, "acknowledged finding");
+            } else {
+                if let Some(identity) = identity {
+                    let listed = self.acknowledged.contains(&identity);
+                    if self.shown_findings.insert(identity) && !listed {
+                        self.shown_findings_save_due = true;
+                    }
+                }
+                reported.push(finding.clone());
+            }
+        }
+        reported
+    }
+
+    pub(super) fn forget_shown_for_unspent(&mut self, states: &HashMap<OutPoint, OutpointState>) {
+        for (&outpoint, state) in states {
+            if !matches!(state, OutpointState::Unspent { .. }) {
+                continue;
+            }
+            let spent = MonitorFinding::UtxoUnexpectedSpend {
+                outpoint,
+                amount: 0,
+            };
+            let vanished = MonitorFinding::BtcRpcInconsistency(BtcRpcInconsistency::UtxoVanished {
+                outpoint,
+                first_seen: 0,
+            });
+            for identity in [spent, vanished]
+                .iter()
+                .filter_map(MonitorFinding::identity)
+            {
+                self.shown_findings_save_due |= self.shown_findings.remove(&identity);
+            }
+        }
+    }
+}
+
+async fn read_acknowledgements(path: &Path) -> anyhow::Result<BTreeSet<FindingIdentity>> {
+    let text = tokio::fs::read_to_string(path)
+        .await
+        .context("failed to read the file")?;
+    parse_acknowledgements(&text)
+}
+
+fn parse_acknowledgements(text: &str) -> anyhow::Result<BTreeSet<FindingIdentity>> {
+    let tree: serde_yaml::Value = serde_yaml::from_str(text).context("failed to parse the yaml")?;
+    if tree.is_null() {
+        return Ok(BTreeSet::new());
+    }
+    let file: AcknowledgementFile =
+        serde_yaml::from_value(tree).context("failed to parse the yaml")?;
+    file.acknowledgements.into_iter().map(canonical).collect()
+}
+
+fn canonical(entry: AcknowledgementEntry) -> anyhow::Result<FindingIdentity> {
+    let identity = FindingIdentity {
+        kind: entry.kind,
+        reason: entry.reason,
+        subject: entry.subject,
+    };
+    match (identity.kind.as_str(), identity.reason.as_deref()) {
+        ("UtxoUnexpectedSpend", None) | ("BtcRpcInconsistency", Some("UtxoVanished")) => {
+            let outpoint: OutPoint = identity
+                .subject
+                .parse()
+                .with_context(|| format!("{identity}: the subject is not an outpoint"))?;
+            Ok(FindingIdentity {
+                subject: outpoint.to_string(),
+                ..identity
+            })
+        }
+        _ => anyhow::bail!("{identity}: no finding of this kind and reason can be acknowledged"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audit::tests::auditor_with;
+    use crate::config::Config;
+    use crate::config::PauseConfig;
+    use crate::domain::BtcConfirmedDeposit;
+    use crate::domain::DepositId;
+    use crate::metrics::MonitorMetrics;
+    use crate::test_utils::approved;
+    use crate::test_utils::p2wpkh;
+    use crate::test_utils::txid;
+    use bitcoin::Amount;
+    use bitcoin::TxOut;
+    use hashi_types::guardian::time::now_timestamp_secs;
+    use std::sync::Arc;
+
+    fn outpoint(fill: u8) -> OutPoint {
+        OutPoint {
+            txid: txid(fill),
+            vout: 0,
+        }
+    }
+
+    fn spend(fill: u8) -> MonitorFinding {
+        MonitorFinding::UtxoUnexpectedSpend {
+            outpoint: outpoint(fill),
+            amount: 1_000,
+        }
+    }
+
+    fn vanished(fill: u8) -> MonitorFinding {
+        MonitorFinding::BtcRpcInconsistency(BtcRpcInconsistency::UtxoVanished {
+            outpoint: OutPoint {
+                txid: txid(fill),
+                vout: 1,
+            },
+            first_seen: 100,
+        })
+    }
+
+    fn file_of(findings: &[MonitorFinding]) -> String {
+        let entries = findings
+            .iter()
+            .map(|finding| format!("  - {}\n", finding.identity().unwrap()))
+            .collect::<String>();
+        format!("acknowledgements:\n{entries}")
+    }
+
+    async fn auditor_reading(
+        dir: &tempfile::TempDir,
+        text: &str,
+        autopause: bool,
+    ) -> (Auditor, Arc<MonitorMetrics>) {
+        let path = dir.path().join("acknowledgements.yaml");
+        std::fs::write(&path, text).unwrap();
+        let mut cfg = Config::for_tests();
+        cfg.acknowledgement_file = Some(path);
+        cfg.pause = Some(PauseConfig {
+            transaction_rpc_url: "http://127.0.0.1:1".to_owned(),
+            object_id: None,
+            operators: Vec::new(),
+            autopause,
+        });
+        let metrics = Arc::new(MonitorMetrics::new());
+        let mut auditor = auditor_with(&cfg, metrics.clone());
+        auditor.reload_acknowledgements().await;
+        (auditor, metrics)
+    }
+
+    fn alerted(metrics: &MonitorMetrics, kind: &str) -> bool {
+        metrics.render().contains(&format!("kind=\"{kind}\""))
+    }
+
+    fn fresh_metrics(auditor: &mut Auditor) -> Arc<MonitorMetrics> {
+        let metrics = Arc::new(MonitorMetrics::new());
+        auditor.metrics = metrics.clone();
+        metrics
+    }
+
+    #[tokio::test]
+    async fn an_acknowledgement_listed_before_a_finding_shows_stops_only_its_repeats() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut auditor, metrics) = auditor_reading(&dir, &file_of(&[spend(1)]), true).await;
+
+        auditor.report_findings("test", &[spend(1)]);
+        assert!(alerted(&metrics, "UtxoUnexpectedSpend"));
+        auditor.pause_task.take().unwrap().await.unwrap();
+
+        let metrics = fresh_metrics(&mut auditor);
+        auditor.report_findings("test", &[spend(1)]);
+        assert!(!alerted(&metrics, "UtxoUnexpectedSpend"));
+        assert!(auditor.pause_task.is_none());
+
+        auditor.report_findings("test", &[spend(2)]);
+        assert!(alerted(&metrics, "UtxoUnexpectedSpend"));
+        assert!(auditor.pause_task.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_file_warns_and_keeps_the_last_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut auditor, metrics) = auditor_reading(&dir, &file_of(&[vanished(1)]), false).await;
+        auditor.report_findings("test", &[vanished(1)]);
+        assert!(!alerted(&metrics, "AcknowledgementFileUnreadable"));
+
+        let path = auditor.cfg.acknowledgement_file.clone().unwrap();
+        std::fs::write(&path, "acknowledgments: []\n").unwrap();
+        auditor.reload_acknowledgements().await;
+        assert!(alerted(&metrics, "AcknowledgementFileUnreadable"));
+
+        let metrics = fresh_metrics(&mut auditor);
+        auditor.report_findings("test", &[vanished(1)]);
+        assert!(!alerted(&metrics, "BtcRpcInconsistency"));
+    }
+
+    #[tokio::test]
+    async fn a_restart_does_not_show_an_acknowledged_finding_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut auditor, _) = auditor_reading(&dir, &file_of(&[spend(1)]), false).await;
+        auditor.report_findings("test", &[spend(1)]);
+        let state = auditor.state();
+
+        let (mut restarted, metrics) = auditor_reading(&dir, &file_of(&[spend(1)]), false).await;
+        restarted.restore(state);
+        restarted.report_findings("test", &[spend(1)]);
+        assert!(!alerted(&metrics, "UtxoUnexpectedSpend"));
+    }
+
+    fn output() -> TxOut {
+        TxOut {
+            value: Amount::from_sat(1_000),
+            script_pubkey: p2wpkh(0x55),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pool_check_that_reads_an_outpoint_unspent_shows_its_next_spend() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut auditor, _) = auditor_reading(&dir, &file_of(&[spend(1)]), false).await;
+        let outpoint = outpoint(1);
+        assert!(
+            auditor
+                .utxo_pool
+                .add_deposit(&approved(BtcConfirmedDeposit {
+                    deposit_id: DepositId::new(outpoint.txid, outpoint.vout),
+                    amount: 1_000,
+                    script_pubkey: p2wpkh(0x55),
+                    block_time: 900,
+                }))
+                .is_empty()
+        );
+        auditor.report_findings("test", &[spend(1)]);
+        let cursor = auditor.rpc_pollers.sui_read_until();
+        let unspent = OutpointState::Unspent {
+            block_time: cursor,
+            output: output(),
+        };
+        auditor.check_pool_states(&HashMap::from([(outpoint, unspent)]), cursor);
+        let spent = OutpointState::Spent { output: output() };
+        auditor.check_pool_states(&HashMap::from([(outpoint, spent)]), cursor - 1);
+
+        let metrics = fresh_metrics(&mut auditor);
+        assert_eq!(auditor.check_suspect_spends(), vec![spend(1)]);
+        assert!(alerted(&metrics, "UtxoUnexpectedSpend"));
+    }
+
+    #[tokio::test]
+    async fn a_listed_show_waits_for_the_hourly_save_and_other_changes_save_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut auditor, _) = auditor_reading(&dir, &file_of(&[spend(1)]), false).await;
+        auditor.last_snapshot_save = now_timestamp_secs();
+        auditor.report_findings("test", &[spend(1)]);
+        auditor.save_snapshot_if_due().await;
+        assert_eq!(auditor.store.load().await.unwrap(), None);
+
+        auditor.report_findings("test", &[spend(2)]);
+        auditor.save_snapshot_if_due().await;
+        let saved = auditor.store.load().await.unwrap().unwrap();
+        assert!(
+            saved
+                .state
+                .shown_findings
+                .contains(&spend(2).identity().unwrap())
+        );
+
+        let unspent = OutpointState::Unspent {
+            block_time: 0,
+            output: output(),
+        };
+        auditor.check_pool_states(&HashMap::from([(outpoint(2), unspent)]), 0);
+        auditor.save_snapshot_if_due().await;
+        let saved = auditor.store.load().await.unwrap().unwrap();
+        assert!(
+            !saved
+                .state
+                .shown_findings
+                .contains(&spend(2).identity().unwrap())
+        );
+    }
+
+    #[test]
+    fn the_logged_entry_reads_back_as_the_findings_identity() {
+        for finding in [spend(1), vanished(2)] {
+            assert_eq!(
+                parse_acknowledgements(&file_of(std::slice::from_ref(&finding))).unwrap(),
+                BTreeSet::from([finding.identity().unwrap()])
+            );
+        }
+    }
+
+    #[test]
+    fn only_entries_that_a_finding_can_have_are_read() {
+        let outpoint = outpoint(1);
+        assert!(parse_acknowledgements("").unwrap().is_empty());
+        assert!(
+            parse_acknowledgements("acknowledgements: []\n")
+                .unwrap()
+                .is_empty()
+        );
+        for entry in [
+            format!("{{kind: UtxoTooOld, subject: \"{outpoint}\"}}"),
+            format!("{{kind: BtcRpcInconsistency, subject: \"{outpoint}\"}}"),
+            format!("{{kind: BtcRpcInconsistency, reason: UtxoMismatch, subject: \"{outpoint}\"}}"),
+            format!("{{kind: UtxoUnexpectedSpend, reason: Spent, subject: \"{outpoint}\"}}"),
+            "{kind: UtxoUnexpectedSpend, subject: \"not an outpoint\"}".to_string(),
+            format!("{{kind: UtxoUnexpectedSpend, subject: \"{outpoint}\", spender: x}}"),
+        ] {
+            assert!(
+                parse_acknowledgements(&format!("acknowledgements:\n  - {entry}\n")).is_err(),
+                "{entry}"
+            );
+        }
+    }
+}

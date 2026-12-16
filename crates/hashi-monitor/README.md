@@ -30,40 +30,62 @@ The module headers in `src/` give the details of each check.
 
 ## Findings
 
-Every finding needs an operator action. A finding that alerts is an ERROR
-log line `monitor finding`, and it sets the metric
+Each kind of finding has a tier: essential, warning or notice. A finding that
+alerts is an ERROR log line `monitor finding`, and it sets the metric
 `hashi_monitor_last_finding_timestamp_seconds{kind="<kind>"}`. The config
-key `alert_mode` picks the findings that alert:
+key `alert_mode` picks the tiers that alert:
 
-- `strict`, the default: every finding alerts.
-- `essential`: only the essential findings alert. The other findings are
-  WARN log lines `monitor finding`, and they do not set the metric.
+- `strict`, the default: every finding but a notice.
+- `essential`: only essential findings.
+
+A finding that does not alert is a WARN log line `monitor finding`, and it
+does not set the metric.
 
 Every operator must act on an essential finding. It shows a loss of Bitcoin
 backing, a broken protocol rule, or a check or a pause that cannot run. An event that
-comes before the event it depends on breaks a rule. Only the Hashi team can
-act on the other findings. They show a delay or a fault that moves no Bitcoin.
+comes before the event it depends on breaks a rule. A warning shows a delay or
+a fault that moves no Bitcoin. A notice tells of a change and needs no action.
 
-| Kind | Essential | Meaning |
+| Kind | Tier | Meaning |
 |---|---|---|
-| `WithdrawalUnapproved` | Yes | A guardian signature came without its Hashi approval, or more than 5 minutes before it. Or a Bitcoin spend came without its guardian signature, or more than 2 hours before it. The monitor looks the transaction up on Bitcoin from the Hashi approval, so it sees a spend that the guardian never logged. |
-| `WithdrawalStuck` | No | The guardian signature is missing 1 hour after the Hashi approval, or the Bitcoin confirmation is missing 1 day after the signature. The monitor reports a missing event at each tick until it comes, and a late event once, when it comes. A user waits for Bitcoin. A spend that the guardian never logged is a `WithdrawalUnapproved`, and an input that another transaction spent is a `UtxoUnexpectedSpend`. |
-| `WithdrawalInvalid` | Yes | The withdrawal's transaction or events contradict each other. The approved inputs and outputs do not build a transaction, or do not give the approved txid. Or two events state another txid, other inputs, payouts, or change. Or one event came again with other contents. Or two pending withdrawals list one input. |
-| `DepositUnbacked` | Yes | An approved deposit's outpoint holds no Bitcoin output that pays the approval. `Spent`: the monitor's node or the reference source shows it spent before the mint. `Unverified`: neither source shows an output that pays the approval within 3 minutes after the monitor first checks it. `NotFound`: the monitor's node alone does not find it. |
-| `DepositMismatch` | Yes | Two events of one deposit request disagree: the approval and the Bitcoin payment, the approval and its request, or two requests. |
-| `DepositLate` | Yes | An approved deposit's Bitcoin block is more than 2 hours after the approval. A miner can date a block at most 2 hours ahead, so Hashi approved before Bitcoin confirmed the payment. |
-| `DepositApprovalStalled` | No | At least 2 deposits that look valid have no approval 3 hours after the later of their latest request and their Bitcoin block, and no deposit was approved since. A sanction leaves one valid-looking deposit unapproved, so 1 alone is not a finding. Unapproved deposits are logged as `deposit not approved` at each pool check, with the causes the monitor can infer: a wrong amount, a block more than 1 day after the request, or a sanction or withheld approval. |
-| `UtxoUnexpectedSpend` | Yes | A pool UTXO was spent outside a Hashi withdrawal. This includes an input of a pending withdrawal that another transaction spent. The monitor asks Bitcoin if the withdrawal's own transaction is in a block. It re-reads that input first, and one back in the UTXO set, as after a reorg, waits for a later tick. |
-| `UtxoOutsideMovePoolSpent` | Yes | A withdrawal spent a UTXO that is not in Move's pool: the pool never held it, or held it as a deposit with no approval. The monitor missed an event, or Move has a fault. |
-| `UtxoOriginConflict` | Yes | A deposit and a withdrawal's change claim one outpoint. Move refuses a request for held change, so an insider or a Move fault is the cause. |
-| `UtxoTooOld` | Yes | A UTXO in Move's pool is older than 40 days. The committee can spend it alone at 60. |
-| `HbtcSupplyExceedsPool` | Yes | The hBTC supply has exceeded the pool value for 3 hours. |
-| `GuardianInconsistency` | Yes | Two logs for one `seq`, a missing `seq`, a skip of more than 10 seqs, or a log with an output address that the monitor cannot read. |
-| `GuardianClockSkew` | No | A guardian log's signed time differs from S3's time by more than 30 s. The cause is the guardian's clock or a slow S3 write. |
-| `BtcRpcInconsistency` | Yes | A Bitcoin answer contradicts an earlier one: a lying node or a reorg. |
-| `SourceStale` | Yes | Sui, the guardian, or Bitcoin is checked more than 3 hours behind, no pool check succeeded for `pool_check_interval_secs` plus 3 hours, no hBTC supply or settings read succeeded for 3 hours, or no pause key check succeeded for 3 hours. |
-| `SnapshotStale` | Yes | No snapshot save has succeeded for 12 hours. |
-| `PauseKeyUnusable` | Yes | A pause key can't be read, or its address balance can't cover every pause step it may sign. See [Pause key balances](#pause-key-balances). |
+| `WithdrawalUnapproved` | Essential | A guardian signature came without its Hashi approval, or more than 5 minutes before it. Or a Bitcoin spend came without its guardian signature, or more than 2 hours before it. The monitor looks the transaction up on Bitcoin from the Hashi approval, so it sees a spend that the guardian never logged. |
+| `WithdrawalStuck` | Warning | The guardian signature is missing 1 hour after the Hashi approval, or the Bitcoin confirmation is missing 1 day after the signature. The monitor reports a missing event at each tick until it comes, and a late event once, when it comes. A user waits for Bitcoin. A spend that the guardian never logged is a `WithdrawalUnapproved`, and an input that another transaction spent is a `UtxoUnexpectedSpend`. |
+| `WithdrawalInvalid` | Essential | The withdrawal's transaction or events contradict each other. The approved inputs and outputs do not build a transaction, or do not give the approved txid. Or two events state another txid, other inputs, payouts, or change. Or one event came again with other contents. Or two pending withdrawals list one input. |
+| `DepositUnbacked` | Essential | An approved deposit's outpoint holds no Bitcoin output that pays the approval. `Spent`: the monitor's node or the reference source shows it spent before the mint. `Unverified`: neither source shows an output that pays the approval within 3 minutes after the monitor first checks it. `NotFound`: the monitor's node alone does not find it. |
+| `DepositMismatch` | Essential | Two events of one deposit request disagree: the approval and the Bitcoin payment, the approval and its request, or two requests. |
+| `DepositLate` | Essential | An approved deposit's Bitcoin block is more than 2 hours after the approval. A miner can date a block at most 2 hours ahead, so Hashi approved before Bitcoin confirmed the payment. |
+| `DepositApprovalStalled` | Warning | At least 2 deposits that look valid have no approval 3 hours after the later of their latest request and their Bitcoin block, and no deposit was approved since. A sanction leaves one valid-looking deposit unapproved, so 1 alone is not a finding. Unapproved deposits are logged as `deposit not approved` at each pool check, with the causes the monitor can infer: a wrong amount, a block more than 1 day after the request, or a sanction or withheld approval. |
+| `UtxoUnexpectedSpend` | Essential | A pool UTXO was spent outside a Hashi withdrawal. This includes an input of a pending withdrawal that another transaction spent. The monitor asks Bitcoin if the withdrawal's own transaction is in a block. It re-reads that input first, and one back in the UTXO set, as after a reorg, waits for a later tick. |
+| `UtxoOutsideMovePoolSpent` | Essential | A withdrawal spent a UTXO that is not in Move's pool: the pool never held it, or held it as a deposit with no approval. The monitor missed an event, or Move has a fault. |
+| `UtxoOriginConflict` | Essential | A deposit and a withdrawal's change claim one outpoint. Move refuses a request for held change, so an insider or a Move fault is the cause. |
+| `UtxoTooOld` | Essential | A UTXO in Move's pool is older than 40 days. The committee can spend it alone at 60. |
+| `HbtcSupplyExceedsPool` | Essential | The hBTC supply has exceeded the pool value for 3 hours. |
+| `GuardianInconsistency` | Essential | Two logs for one `seq`, a missing `seq`, a skip of more than 10 seqs, or a log with an output address that the monitor cannot read. |
+| `GuardianClockSkew` | Warning | A guardian log's signed time differs from S3's time by more than 30 s. The cause is the guardian's clock or a slow S3 write. |
+| `BtcRpcInconsistency` | Essential | A Bitcoin answer contradicts an earlier one: a lying node or a reorg. |
+| `SourceStale` | Essential | Sui, the guardian, or Bitcoin is checked more than 3 hours behind, no pool check succeeded for `pool_check_interval_secs` plus 3 hours, no hBTC supply or settings read succeeded for 3 hours, or no pause key check succeeded for 3 hours. |
+| `SnapshotStale` | Essential | No snapshot save has succeeded for 12 hours. |
+| `PauseKeyUnusable` | Essential | A pause key can't be read, or its address balance can't cover every pause step it may sign. See [Pause key balances](#pause-key-balances). |
+| `AcknowledgementFileUnreadable` | Warning | The acknowledgement file can't be read or parsed. The last list read since startup stays in use. |
+
+### Acknowledging a finding
+
+A `UtxoUnexpectedSpend`, or a `BtcRpcInconsistency` of reason `UtxoVanished`,
+repeats at each pool check. Once another source confirms it, list it in the
+YAML file that `acknowledgement_file` names. Its log line's `acknowledgement`
+field has the entry:
+
+```yaml
+acknowledgements:
+  - {kind: UtxoUnexpectedSpend, subject: "<txid>:<vout>"}
+  - {kind: BtcRpcInconsistency, reason: UtxoVanished, subject: "<txid>:<vout>"}
+```
+
+The monitor reads the file at startup and every 5 minutes. A listed finding
+then repeats only as an INFO line `acknowledged finding`: no metric, no
+autopause. Its first report always shows, and so does the next one after a
+pool check reads the outpoint unspent. A restart can show it once more. An
+acknowledged outpoint still counts in the pool value.
 
 ## Running the monitor
 
@@ -93,7 +115,8 @@ cargo run -p hashi-monitor -- \
 - About once an hour, and after the initial catch-up, the monitor saves
   `snapshot.json` in the bucket:
   the position of each source, every open flow, the deposit approvals still
-  being checked, when the last full Bitcoin pass ran, and the UTXO pool.
+  being checked, when the last full Bitcoin pass ran, which findings that can
+  be acknowledged have shown, and the UTXO pool.
 - A restart continues from the snapshot. It reads no event twice and skips
   none.
 - The first run has no snapshot. It starts at the bridge's genesis with an
@@ -138,6 +161,8 @@ complete example.
   mint, 10 minutes after the approval by default, so time one on a pool sized
   for growth before going below a day. Standing findings then repeat sooner;
   see [Alerting](#alerting).
+- `acknowledgement_file` is optional. See
+  [Acknowledging a finding](#acknowledging-a-finding).
 - Any string value may be `env:NAME`. The monitor replaces it with the
   environment variable `NAME` at startup.
 - An unknown key is an error.
@@ -210,10 +235,9 @@ One stalled source can then neither pause the bridge nor hide a fake deposit.
 - Findings replayed at startup autopause too. A pause of an already paused
   bridge does nothing.
 
-Some findings repeat until their cause is fixed. Fix the cause before
-unpausing the bridge, or turn autopause off first, or the monitor pauses it
-again. A standing `UtxoUnexpectedSpend` repeats at every pool check, so turn
-autopause off before unpausing after one.
+Some findings repeat until their cause is fixed. Before unpausing the bridge,
+fix the cause, acknowledge the finding if its kind can be acknowledged, or turn
+autopause off. Otherwise the monitor pauses it again.
 
 ## Alerting
 
