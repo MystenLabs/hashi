@@ -151,21 +151,61 @@ impl Auditor {
             .collect::<Vec<_>>();
         let (spenders, claims) = self.pending_spenders();
         self.report_findings(SOURCE_UTXO, &claims);
-        let outpoints = ready
+        let ready_count = ready.len();
+        let (claimed, unclaimed): (Vec<_>, Vec<_>) = ready
+            .into_iter()
+            .partition(|(outpoint, _)| spenders.contains_key(outpoint));
+        let mut findings = unclaimed
+            .into_iter()
+            .map(|(outpoint, suspect)| MonitorFinding::UtxoUnexpectedSpend {
+                outpoint,
+                amount: suspect.amount,
+            })
+            .collect::<Vec<_>>();
+        self.report_findings(SOURCE_UTXO, &findings);
+        let (unexpected, back, waiting_for_bitcoin) = self.judge_claimed_spends(claimed, &spenders);
+        self.report_findings(SOURCE_UTXO, &unexpected);
+        findings.extend(unexpected);
+        // Only when there is work, so a quiet pool adds no line.
+        if ready_count > 0 || !self.suspect_spends.is_empty() {
+            tracing::info!(
+                judged = ready_count.saturating_sub(back + waiting_for_bitcoin),
+                unexpected = findings.len(),
+                back_in_utxo_set = back,
+                waiting_for_bitcoin,
+                waiting_for_sui = self
+                    .suspect_spends
+                    .len()
+                    .saturating_sub(waiting_for_bitcoin),
+                "checked the suspect spends"
+            );
+        }
+        findings
+    }
+
+    fn judge_claimed_spends(
+        &mut self,
+        claimed: Vec<(OutPoint, SuspectSpend)>,
+        spenders: &HashMap<OutPoint, (WithdrawalID, Txid)>,
+    ) -> (Vec<MonitorFinding>, usize, usize) {
+        let outpoints = claimed
             .iter()
             .map(|(outpoint, _)| *outpoint)
-            .filter(|outpoint| spenders.contains_key(outpoint))
             .collect::<Vec<_>>();
         let unspent = match self.rpc_pollers.btc_client.lookup_unspent(&outpoints) {
             Ok(unspent) => unspent,
             Err(error) => {
-                tracing::warn!(?error, "suspect spends wait for the next tick");
-                self.suspect_spends.extend(ready);
-                return Vec::new();
+                tracing::warn!(
+                    ?error,
+                    "suspect spends that a pending withdrawal lists wait for the next tick"
+                );
+                let waiting = claimed.len();
+                self.suspect_spends.extend(claimed);
+                return (Vec::new(), 0, waiting);
             }
         };
         let reread_at = now_timestamp_secs();
-        let (back, ready): (Vec<_>, Vec<_>) = ready
+        let (back, ready): (Vec<_>, Vec<_>) = claimed
             .into_iter()
             .partition(|(outpoint, _)| unspent.get(outpoint).copied().unwrap_or(false));
         for (outpoint, suspect) in &back {
@@ -188,13 +228,16 @@ impl Auditor {
         let mined = match self.rpc_pollers.btc_client.lookup_mined(&txids) {
             Ok(mined) => mined,
             Err(error) => {
-                tracing::warn!(?error, "suspect spends wait for the next tick");
+                tracing::warn!(
+                    ?error,
+                    "suspect spends that a pending withdrawal lists wait for the next tick"
+                );
+                let waiting = ready.len();
                 self.suspect_spends.extend(ready);
-                return Vec::new();
+                return (Vec::new(), back.len(), waiting);
             }
         };
         let mut findings = Vec::new();
-        let judged = ready.len();
         for (outpoint, suspect) in ready {
             if spenders
                 .get(&outpoint)
@@ -208,18 +251,7 @@ impl Auditor {
                 });
             }
         }
-        // Only when there is work, so a quiet pool adds no line.
-        if judged > 0 || !self.suspect_spends.is_empty() {
-            tracing::info!(
-                judged,
-                unexpected = findings.len(),
-                back_in_utxo_set = back.len(),
-                waiting_for_sui = self.suspect_spends.len(),
-                "checked the suspect spends"
-            );
-        }
-        self.report_findings(SOURCE_UTXO, &findings);
-        findings
+        (findings, back.len(), 0)
     }
 }
 
@@ -258,6 +290,7 @@ mod tests {
 
     const SPENT: &str = r#"[{"result":null,"error":null,"id":0}]"#;
     const UNSPENT: &str = r#"[{"result":{"confirmations":7},"error":null,"id":0}]"#;
+    const IN_IBD: &str = r#"{"result":{"chain":"regtest","blocks":90,"headers":100,"time":0,"initialblockdownload":true},"error":null,"id":"hashi-monitor"}"#;
 
     #[tokio::test]
     async fn a_suspect_spend_waits_while_the_sui_cursor_is_not_past_its_time() {
@@ -491,14 +524,59 @@ mod tests {
     async fn a_suspect_spend_waits_while_the_bitcoin_node_is_not_synced() {
         // A node that is not synced can answer "not found" for a mined
         // transaction, so the lookup must not run.
-        let in_ibd = r#"{"result":{"chain":"regtest","blocks":90,"headers":100,"time":0,"initialblockdownload":true},"error":null,"id":"hashi-monitor"}"#;
         let (mut auditor, outpoint, server) =
-            auditor_with_spent_pending_input(txid(7), vec![in_ibd.to_string()]);
+            auditor_with_spent_pending_input(txid(7), vec![IN_IBD.to_string()]);
 
         assert!(auditor.check_suspect_spends().is_empty());
         assert!(auditor.suspect_spends.contains_key(&outpoint));
         let requests = server.join().unwrap();
         assert!(requests[0].contains("getblockchaininfo"), "{requests:?}");
+    }
+
+    #[tokio::test]
+    async fn an_unexpected_spend_is_reported_while_a_pending_input_waits_for_the_bitcoin_node() {
+        let (mut auditor, pending_input, server) =
+            auditor_with_spent_pending_input(txid(7), vec![IN_IBD.to_string()]);
+        let unclaimed = OutPoint {
+            txid: txid(9),
+            vout: 1,
+        };
+        assert!(
+            auditor
+                .utxo_pool
+                .add_deposit(&approved(BtcConfirmedDeposit {
+                    deposit_id: DepositId::new(txid(9), 1),
+                    amount: 4_000,
+                    script_pubkey: p2wpkh(0x54),
+                    block_time: 900,
+                }))
+                .is_empty()
+        );
+        let checked_at = auditor.rpc_pollers.sui_read_until() - 1;
+        auditor.suspect_spends.insert(
+            unclaimed,
+            SuspectSpend {
+                checked_at,
+                amount: 4_000,
+            },
+        );
+
+        assert_eq!(
+            auditor.check_suspect_spends(),
+            vec![MonitorFinding::UtxoUnexpectedSpend {
+                outpoint: unclaimed,
+                amount: 4_000,
+            }]
+        );
+        assert!(
+            auditor
+                .metrics
+                .render()
+                .contains(r#"kind="UtxoUnexpectedSpend""#)
+        );
+        assert!(auditor.suspect_spends.contains_key(&pending_input));
+        assert!(!auditor.suspect_spends.contains_key(&unclaimed));
+        server.join().unwrap();
     }
 
     #[tokio::test]
