@@ -11,9 +11,10 @@
 # the TOB never fire, and the peer-shed rules work only partly: 1.0 does not export
 # their metrics. HashiSuiTxRefused, HashiPublicSuiRpc and HashiSuiCoinsNotSwept
 # need a release later than 1.1: the 1.0 and 1.1 releases do not export their
-# metrics. So do HashiSuiCheckpointInvalid, HashiSuiCheckpointsUnverified and
-# HashiSuiCheckpointVerificationFailed; on Mainnet and Testnet those releases
-# check Sui checkpoint signatures by default. See docs/validator-alerts.md.
+# metrics. So do HashiSuiCheckpointInvalid, HashiSuiCheckpointsUnverified,
+# HashiSuiCheckpointVerificationFailed and HashiSuiEpochDisagreement; on Mainnet
+# and Testnet those releases check Sui checkpoint signatures by default. See
+# docs/validator-alerts.md.
 groups:
   - name: hashi-validator-node-health
     rules:
@@ -200,6 +201,19 @@ groups:
             or point sui-rpc at another fullnode if it refuses the signed
             summary fields, then restart. If the log says the checker stopped,
             or many nodes fire at once, tell the operator channel.
+
+      - alert: HashiSuiEpochDisagreement
+        expr: hashi_sui_verified_epoch_disagreements_total > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "the Sui endpoint's epoch disagrees with verified checkpoints"
+          description: >-
+            The Sui endpoint supplied an epoch that verified checkpoints don't
+            support; the warning log "Sui epoch not supported by verified
+            checkpoints" names it. Point sui-rpc at another fullnode and restart,
+            or tell the operator channel if many nodes fire. Only a restart
+            clears this alert.
 
       - alert: HashiBinaryBehindChain
         expr: hashi_package_version_unsupported == 1

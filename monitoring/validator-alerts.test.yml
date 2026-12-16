@@ -993,6 +993,27 @@ tests:
                 summary fields, then restart. If the log says the checker stopped,
                 or many nodes fire at once, tell the operator channel.
 
+  - name: an-epoch-the-verified-checkpoints-dont-support-warns
+    interval: 1m
+    input_series:
+      - series: 'hashi_sui_verified_epoch_disagreements_total{read="window_start",instance="n1",job="hashi"}'
+        values: '1x5'
+      - series: 'hashi_sui_verified_epoch_disagreements_total{read="next_reconfig_epoch",instance="n2",job="hashi"}'
+        values: '0x5'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: HashiSuiEpochDisagreement
+        exp_alerts:
+          - exp_labels: {read: window_start, instance: n1, job: hashi, severity: warning}
+            exp_annotations:
+              summary: the Sui endpoint's epoch disagrees with verified checkpoints
+              description: >-
+                The Sui endpoint supplied an epoch that verified checkpoints don't
+                support; the warning log "Sui epoch not supported by verified
+                checkpoints" names it. Point sui-rpc at another fullnode and restart,
+                or tell the operator channel if many nodes fire. Only a restart
+                clears this alert.
+
   - name: a-node-that-does-not-verify-sui-checkpoints-never-warns
     interval: 1m
     input_series:

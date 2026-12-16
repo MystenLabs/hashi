@@ -14,6 +14,7 @@ use fjall::Keyspace;
 use fjall::KeyspaceCreateOptions;
 use fjall::Result;
 use sui_sdk_types::Address;
+use sui_sdk_types::ValidatorCommittee;
 
 use hashi_types::committee::BLS12381PublicKey;
 use hashi_types::committee::Bls12381PrivateKey;
@@ -82,6 +83,12 @@ pub struct Database {
     // value: BCS-serialized HeldAvidEchoes
     avid_held_echoes: Keyspace,
 
+    // Verified Sui validator committees, a cache the checkpoint verifier resumes from.
+    //
+    // key: (32-byte cache id) + (big endian u64 epoch)
+    // value: BCS-serialized `StoredSuiCommittee`
+    sui_committees: Keyspace,
+
     // Column Family holding the single marker row `major_compact` writes so the
     // rotation that unlinks retired tables always has something to flush.
     //
@@ -102,6 +109,7 @@ const AVID_DEALER_BUILDERS_CF_NAME: &str = "avid_dealer_builders";
 const AVID_HELD_ECHOES_CF_NAME: &str = "avid_held_echoes";
 const ENCRYPTION_EPOCH_INDEX_CF_NAME: &str = "encryption_epoch_index";
 const SIGNING_EPOCH_INDEX_CF_NAME: &str = "signing_epoch_index";
+const SUI_COMMITTEES_CF_NAME: &str = "sui_committees";
 const MAINTENANCE_CF_NAME: &str = "maintenance";
 
 const MAINTENANCE_COMPACTION_KEY: &[u8] = b"last_compaction";
@@ -112,6 +120,11 @@ const MAINTENANCE_COMPACTION_KEY: &[u8] = b"last_compaction";
 /// `cert_submission.move`: every epoch whose payloads may still exist in a
 /// policy-following DB must keep its cert bucket on-chain.
 const RETENTION_EXTRA_EPOCHS: u64 = 7;
+
+#[derive(serde_derive::Serialize, serde_derive::Deserialize)]
+enum StoredSuiCommittee {
+    V1(ValidatorCommittee),
+}
 
 /// Outcome of compacting one keyspace, for logging and metrics.
 pub struct CompactedKeyspace {
@@ -203,6 +216,7 @@ impl Database {
         )?;
         let signing_epoch_index =
             db.keyspace(SIGNING_EPOCH_INDEX_CF_NAME, KeyspaceCreateOptions::default)?;
+        let sui_committees = db.keyspace(SUI_COMMITTEES_CF_NAME, KeyspaceCreateOptions::default)?;
         let maintenance = db.keyspace(MAINTENANCE_CF_NAME, KeyspaceCreateOptions::default)?;
         reject_legacy_epoch_keyed_format(&encryption_keys, ENCRYPTION_KEYS_CF_NAME)?;
         reject_legacy_epoch_keyed_format(&signing_keys, SIGNING_KEYS_CF_NAME)?;
@@ -220,6 +234,7 @@ impl Database {
             avid_round_states,
             avid_dealer_builders,
             avid_held_echoes,
+            sui_committees,
             maintenance,
             syncs: AtomicU64::new(0),
             sync_nanos: AtomicU64::new(0),
@@ -239,7 +254,7 @@ impl Database {
     }
 
     /// Every keyspace, for whole-database maintenance. Add new keyspaces here.
-    fn all_keyspaces(&self) -> [(&'static str, &Keyspace); 10] {
+    fn all_keyspaces(&self) -> [(&'static str, &Keyspace); 11] {
         [
             (ENCRYPTION_KEYS_CF_NAME, &self.encryption_keys),
             (SIGNING_KEYS_CF_NAME, &self.signing_keys),
@@ -250,13 +265,14 @@ impl Database {
             (AVID_ROUND_STATES_CF_NAME, &self.avid_round_states),
             (AVID_DEALER_BUILDERS_CF_NAME, &self.avid_dealer_builders),
             (AVID_HELD_ECHOES_CF_NAME, &self.avid_held_echoes),
+            (SUI_COMMITTEES_CF_NAME, &self.sui_committees),
             (MAINTENANCE_CF_NAME, &self.maintenance),
         ]
     }
 
     /// Bytes of live tables per keyspace; journals and tables awaiting unlink
     /// are not counted.
-    pub fn keyspace_disk_space(&self) -> [(&'static str, u64); 10] {
+    pub fn keyspace_disk_space(&self) -> [(&'static str, u64); 11] {
         self.all_keyspaces()
             .map(|(name, keyspace)| (name, keyspace.disk_space()))
     }
@@ -562,6 +578,56 @@ impl Database {
         ]
         .concat();
         Ok(self.avid_held_echoes.get(key)?.map(|bytes| bytes.to_vec()))
+    }
+
+    pub fn store_sui_committee(
+        &self,
+        cache_id: &[u8; 32],
+        committee: &ValidatorCommittee,
+    ) -> Result<()> {
+        let key = [
+            cache_id.as_slice(),
+            committee.epoch.to_be_bytes().as_slice(),
+        ]
+        .concat();
+        let value = bcs::to_bytes(&StoredSuiCommittee::V1(committee.clone())).unwrap();
+        self.put_synced(&self.sui_committees, key, value)
+    }
+
+    pub fn list_sui_committees(&self, cache_id: &[u8; 32]) -> Result<Vec<ValidatorCommittee>> {
+        let mut committees = Vec::new();
+        for guard in self.sui_committees.prefix(cache_id) {
+            let (_, value) = guard.into_inner()?;
+            match bcs::from_bytes(&value) {
+                Ok(StoredSuiCommittee::V1(committee)) => committees.push(committee),
+                Err(error) => {
+                    tracing::warn!("Skipping a stored Sui committee that doesn't decode: {error}")
+                }
+            }
+        }
+        Ok(committees)
+    }
+
+    pub fn retain_sui_committees(&self, cache_id: &[u8; 32], from_epoch: u64) -> Result<usize> {
+        let stale: Vec<_> = self
+            .sui_committees
+            .iter()
+            .filter_map(|guard| {
+                let key = guard.key().ok()?;
+                let epoch = key
+                    .get(32..)
+                    .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+                    .map(u64::from_be_bytes);
+                let kept = key.get(..32) == Some(cache_id.as_slice())
+                    && epoch.is_some_and(|epoch| epoch >= from_epoch);
+                (!kept).then(|| key.to_vec())
+            })
+            .collect();
+        let dropped = stale.len();
+        for key in stale {
+            self.sui_committees.remove(key)?;
+        }
+        Ok(dropped)
     }
 
     pub fn store_avid_dealer_builder(

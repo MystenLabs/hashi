@@ -265,6 +265,8 @@ use crate::onchain::OnchainState;
 use crate::onchain::types::DepositConfirmationMessage;
 use crate::onchain::types::DepositRequest;
 use crate::onchain::types::UtxoId;
+use crate::verified_reader::EpochRead;
+use crate::verified_reader::VerifiedEpochs;
 use crate::withdrawals::WithdrawalTxCommitment;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 10;
@@ -576,7 +578,7 @@ pub async fn checked_cli_transaction(
     let epoch = service_info
         .epoch_opt()
         .ok_or_else(|| anyhow::anyhow!("Sui RPC endpoint reported no epoch"))?;
-    checked_transaction(client, &draft, chain, Some(epoch), None).await
+    checked_transaction(client, &draft, chain, Some(epoch), None, None).await
 }
 
 async fn checked_transaction(
@@ -585,9 +587,14 @@ async fn checked_transaction(
     chain: Digest,
     checkpoint_epoch: Option<u64>,
     metrics: Option<&Metrics>,
+    verified_epochs: Option<&Arc<VerifiedEpochs>>,
 ) -> anyhow::Result<Transaction> {
     let transaction = draft_check::simulate(client, draft).await?;
-    if let Err(refusal) = draft_check::check(draft, chain, checkpoint_epoch, &transaction) {
+    let checked = match draft_check::check(draft, chain, checkpoint_epoch, &transaction) {
+        Ok(()) => verified_window(verified_epochs, &transaction).await,
+        refused => refused,
+    };
+    if let Err(refusal) = checked {
         if let Refusal::CoinPayment(coins) = refusal {
             if let Some(metrics) = metrics {
                 metrics.sui_tx_coin_payment_refusals_total.inc();
@@ -618,6 +625,25 @@ async fn checked_transaction(
         return Err(refusal.into());
     }
     Ok(transaction)
+}
+
+async fn verified_window(
+    epochs: Option<&Arc<VerifiedEpochs>>,
+    transaction: &Transaction,
+) -> Result<(), Refusal> {
+    let (Some(epochs), Some(start)) = (epochs, draft_check::window_start(&transaction.expiration))
+    else {
+        return Ok(());
+    };
+    let described = format!(
+        "transaction {} from {}",
+        transaction.digest(),
+        transaction.sender
+    );
+    epochs
+        .window_start(start, described)
+        .await
+        .map_err(|epoch| Refusal::WindowStartsAfterVerifiedEpoch { start, epoch })
 }
 
 /// Sign and submit `transaction`, waiting for the checkpoint. Returns the
@@ -833,17 +859,25 @@ impl SuiTxExecutor {
         let chain_id = self.chain_id().await.map_err(TxFailure::NotSubmitted)?;
         let checkpoint_epoch = self.checkpoint_epoch();
         let metrics = self.metrics();
+        let verified_epochs = self.verified_epochs().cloned();
         let transaction = checked_transaction(
             &mut self.client,
             &draft,
             chain_id,
             checkpoint_epoch,
             metrics.as_deref(),
+            verified_epochs.as_ref(),
         )
         .await
         .inspect_err(|e| self.request_sweep_on_coin_payment(e))
         .map_err(TxFailure::NotSubmitted)?;
         self.sign_and_submit(transaction).await
+    }
+
+    fn verified_epochs(&self) -> Option<&Arc<VerifiedEpochs>> {
+        self.onchain_state
+            .as_ref()
+            .and_then(OnchainState::verified_epochs)
     }
 
     fn request_sweep_on_coin_payment(&self, error: &anyhow::Error) {
@@ -1653,6 +1687,7 @@ impl SuiTxExecutor {
         let call_package = self.active_call_package_id();
         let checkpoint_epoch = self.checkpoint_epoch();
         let metrics = self.metrics();
+        let verified_epochs = self.verified_epochs().cloned();
         let transaction = build_validator_tx(
             &mut self.client,
             &self.hashi_ids,
@@ -1666,6 +1701,7 @@ impl SuiTxExecutor {
             self.caller,
             checkpoint_epoch,
             metrics.as_deref(),
+            verified_epochs.as_ref(),
         )
         .await
         .inspect_err(|e| self.request_sweep_on_coin_payment(e))
@@ -3053,6 +3089,7 @@ pub async fn build_register_or_update_validator_tx(
         draft_check::Caller::Cli,
         Some(checkpoint_epoch),
         None,
+        None,
     )
     .await
 }
@@ -3071,6 +3108,7 @@ pub(crate) async fn build_validator_tx(
     caller: draft_check::Caller,
     checkpoint_epoch: Option<u64>,
     metrics: Option<&Metrics>,
+    verified_epochs: Option<&Arc<VerifiedEpochs>>,
 ) -> anyhow::Result<Option<Transaction>> {
     let Some(draft) = validator_tx_draft(
         client,
@@ -3083,6 +3121,7 @@ pub(crate) async fn build_validator_tx(
         next_epoch_signing_key,
         allow_first_registration,
         caller,
+        verified_epochs,
     )
     .await?
     else {
@@ -3094,6 +3133,7 @@ pub(crate) async fn build_validator_tx(
         config.sui_chain_digest()?,
         checkpoint_epoch,
         metrics,
+        verified_epochs,
     )
     .await?;
     Ok(Some(transaction))
@@ -3111,6 +3151,7 @@ pub async fn validator_tx_draft(
     next_epoch_signing_key: Option<&Bls12381PrivateKey>,
     allow_first_registration: bool,
     caller: draft_check::Caller,
+    verified_epochs: Option<&Arc<VerifiedEpochs>>,
 ) -> anyhow::Result<Option<draft_check::Draft>> {
     let validator_address = config.validator_address()?;
 
@@ -3208,7 +3249,10 @@ pub async fn validator_tx_draft(
             .get_service_info(GetServiceInfoRequest::default())
             .await?
             .into_inner();
-        let current_epoch = service_info.epoch();
+        let current_epoch = match verified_epochs {
+            Some(epochs) => epochs.epoch(EpochRead::ValidatorTx, service_info.epoch())?,
+            None => service_info.epoch(),
+        };
         let pop = protocol_key.proof_of_possession(
             hashi_ids.hashi_object_id,
             current_epoch,
@@ -3403,6 +3447,7 @@ pub async fn sweep_to_address_balance(
             chain_id,
             onchain_state.latest_checkpoint_epoch(),
             metrics,
+            onchain_state.verified_epochs(),
         )
         .await
         {
@@ -3434,6 +3479,7 @@ pub async fn sweep_to_address_balance(
             chain_id,
             onchain_state.latest_checkpoint_epoch(),
             metrics,
+            onchain_state.verified_epochs(),
         )
         .await?;
         swept += consumed;
@@ -3472,6 +3518,7 @@ async fn bootstrap(
     chain_id: Digest,
     checkpoint_epoch: u64,
     metrics: Option<&Metrics>,
+    verified_epochs: Option<&Arc<VerifiedEpochs>>,
 ) -> anyhow::Result<Option<usize>> {
     let sender = signer.verifying_key().derive_address();
     let probe = draft_check::Draft::new(
@@ -3511,6 +3558,7 @@ async fn bootstrap(
         chain_id,
         checkpoint_epoch,
         metrics,
+        verified_epochs,
     )
     .await?;
     tracing::info!(
@@ -3641,14 +3689,22 @@ async fn execute_sweep(
     chain_id: Digest,
     checkpoint_epoch: u64,
     metrics: Option<&Metrics>,
+    verified_epochs: Option<&Arc<VerifiedEpochs>>,
 ) -> anyhow::Result<(usize, bool)> {
     let draft = draft_check::Draft::new(
         builder,
         signer.verifying_key().derive_address(),
         draft_check::Caller::Sweep,
     )?;
-    let transaction =
-        checked_transaction(client, &draft, chain_id, Some(checkpoint_epoch), metrics).await?;
+    let transaction = checked_transaction(
+        client,
+        &draft,
+        chain_id,
+        Some(checkpoint_epoch),
+        metrics,
+        verified_epochs,
+    )
+    .await?;
     let consumed = transaction.gas_payment.objects.len().saturating_sub(1);
     let coin_paid = transaction
         .gas_payment
@@ -4719,8 +4775,15 @@ mod tests {
             )
             .unwrap();
             let mut client = Client::new(format!("http://{addr}").as_str()).unwrap();
-            let checked =
-                checked_transaction(&mut client, &draft, Digest::ZERO, None, Some(&metrics)).await;
+            let checked = checked_transaction(
+                &mut client,
+                &draft,
+                Digest::ZERO,
+                None,
+                Some(&metrics),
+                None,
+            )
+            .await;
             assert_eq!(checked.is_ok(), signs);
             assert_eq!(
                 metrics.sui_tx_refused_total.get() - refusals_before,
@@ -4731,6 +4794,59 @@ mod tests {
                 u64::from(expect == Expect::CoinRefused)
             );
         }
+
+        let window_epochs = Arc::new(VerifiedEpochs::new(
+            Arc::new(
+                crate::verified_reader::CommitteeRange::new(
+                    crate::verified_reader::test_support::committee(
+                        2,
+                        &crate::verified_reader::test_support::key(1),
+                    ),
+                )
+                .unwrap(),
+            ),
+            crate::verified_reader::VerificationMode::Enforce,
+            Vec::<Client>::new(),
+            None,
+        ));
+        let fullnode = Fullnode {
+            simulated: honest.clone(),
+            executed: Arc::new(AtomicBool::new(false)),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = futures::stream::unfold(listener, |listener| async move {
+            let result = listener.accept().await.map(|(stream, _)| stream);
+            Some((result, listener))
+        });
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(TransactionExecutionServiceServer::new(fullnode))
+                .serve_with_incoming(incoming),
+        );
+        let draft = draft_check::Draft::new(
+            abort_reconfig(),
+            signer.verifying_key().derive_address(),
+            draft_check::Caller::Node,
+        )
+        .unwrap();
+        let mut client = Client::new(format!("http://{addr}").as_str()).unwrap();
+        let refusals_before = metrics.sui_tx_refused_total.get();
+        let refused = checked_transaction(
+            &mut client,
+            &draft,
+            Digest::ZERO,
+            None,
+            Some(&metrics),
+            Some(&window_epochs),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            refused.downcast_ref::<Refusal>(),
+            Some(&Refusal::WindowStartsAfterVerifiedEpoch { start: 4, epoch: 2 })
+        );
+        assert_eq!(metrics.sui_tx_refused_total.get() - refusals_before, 1);
 
         let other_chain = Digest::new([1; 32]);
         let mut simulated = honest.clone();

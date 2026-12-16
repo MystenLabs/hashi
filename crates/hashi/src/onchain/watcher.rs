@@ -40,6 +40,7 @@ use crate::verified_reader::CheckpointVerifier;
 use crate::verified_reader::SignedSummary;
 use crate::verified_reader::SummaryHeader;
 use crate::verified_reader::VerificationMode;
+use crate::verified_reader::VerifiedEpochs;
 
 /// Reconnect if the checkpoint stream goes silent this long. A half-open h2
 /// stream yields neither an item nor an error, so an unbounded read hangs — the
@@ -56,6 +57,7 @@ const LOG_EVERY: Duration = Duration::from_secs(600);
 pub struct ClockVerification {
     pub mode: VerificationMode,
     pub verifier: CheckpointVerifier<sui_rpc::Client>,
+    pub epochs: Arc<VerifiedEpochs>,
 }
 
 enum Clock {
@@ -78,6 +80,7 @@ pub async fn watcher(
         Some(ClockVerification {
             mode: VerificationMode::Enforce,
             verifier,
+            ..
         }) => (
             Clock::Enforced(Box::new(ClockChecks::new(verifier, metrics.clone()))),
             None,
@@ -85,6 +88,7 @@ pub async fn watcher(
         Some(ClockVerification {
             mode: VerificationMode::Shadow,
             verifier,
+            ..
         }) => {
             let (samples, mut queued) = mpsc::channel(SHADOW_QUEUE);
             let mut checks = ClockChecks::new(verifier, metrics.clone());

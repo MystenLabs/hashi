@@ -2078,6 +2078,16 @@ mod tests {
             ] {
                 assert_eq!(checks(result), 0, "node {i} counted {result}");
             }
+            for read in ["window_start", "next_reconfig_epoch", "validator_tx"] {
+                assert_eq!(
+                    metrics
+                        .sui_verified_epoch_disagreements_total
+                        .with_label_values(&[read])
+                        .get(),
+                    0,
+                    "node {i} disagreed on {read}"
+                );
+            }
             assert!(
                 metrics.sui_verified_committee_epoch.get() >= sui_epoch as i64,
                 "node {i}"

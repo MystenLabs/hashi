@@ -1,8 +1,8 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -20,6 +20,8 @@ use sui_sdk_types::ValidatorAggregatedSignature;
 use sui_sdk_types::ValidatorCommittee;
 use tokio::time::Instant;
 
+use super::range::CommitteeRange;
+use super::range::committee_verifier;
 use super::reader::DecodeError;
 use super::summary::SummaryHeader;
 use super::summary::next_committee;
@@ -29,7 +31,6 @@ const CATCH_UP_RETRY: Duration = Duration::from_secs(30);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_SUMMARY_BYTES: usize = 64 * 1024;
 const MAX_BITMAP_BYTES: usize = 4 * 1024;
-const TOTAL_VOTING_POWER: u64 = 10_000;
 
 #[derive(Clone, Debug)]
 pub struct SignedSummary {
@@ -171,7 +172,7 @@ pub enum CheckError {
 }
 
 pub struct CheckpointVerifier<S> {
-    committees: BTreeMap<u64, ValidatorCommitteeSignatureVerifier>,
+    range: Arc<CommitteeRange>,
     latest: Option<SummaryHeader>,
     epoch_floor: u64,
     sources: Vec<S>,
@@ -180,26 +181,28 @@ pub struct CheckpointVerifier<S> {
 
 impl<S: SummarySource> CheckpointVerifier<S> {
     pub fn new(anchor: ValidatorCommittee, sources: Vec<S>) -> anyhow::Result<Self> {
-        check_anchor(&anchor)?;
-        Ok(Self {
-            committees: BTreeMap::from([(anchor.epoch, committee_verifier(anchor)?)]),
+        Ok(Self::with_range(
+            Arc::new(CommitteeRange::new(anchor)?),
+            sources,
+        ))
+    }
+
+    pub fn with_range(range: Arc<CommitteeRange>, sources: Vec<S>) -> Self {
+        Self {
+            range,
             latest: None,
             epoch_floor: 0,
             sources,
             retry_at: None,
-        })
+        }
     }
 
     pub fn newest_committee_epoch(&self) -> u64 {
-        self.committees
-            .last_key_value()
-            .map_or(0, |(epoch, _)| *epoch)
+        self.range.newest_epoch()
     }
 
-    pub fn committee(&self, epoch: u64) -> Option<&ValidatorCommittee> {
-        self.committees
-            .get(&epoch)
-            .map(ValidatorCommitteeSignatureVerifier::committee)
+    pub fn committee(&self, epoch: u64) -> Option<ValidatorCommittee> {
+        self.range.committee(epoch)
     }
 
     pub async fn start(
@@ -287,31 +290,31 @@ impl<S: SummarySource> CheckpointVerifier<S> {
         if !stale {
             self.catch_up(header.epoch).await?;
         }
-        let committee =
-            self.committees
-                .get(&header.epoch)
-                .ok_or_else(|| CheckError::NoCommittee {
-                    epoch: header.epoch,
-                    cause: "only a newer summary fetches committees".to_owned(),
-                })?;
-        verify(committee, &header, summary)?;
+        let committee = self
+            .range
+            .get(header.epoch)
+            .ok_or_else(|| CheckError::NoCommittee {
+                epoch: header.epoch,
+                cause: "only a newer summary fetches committees".to_owned(),
+            })?;
+        verify(&committee, &header, summary)?;
         if stale {
             return Ok(Checked::Stale(header));
         }
         self.latest = Some(header);
+        self.range.advance_clock(header.epoch);
         let ended = verified_next_committee(&summary.bcs)
             .ok()
             .flatten()
-            .map(|(epoch, next)| self.committees.entry(epoch).or_insert(next))
+            .map(|next| self.range.insert(next))
             .is_some();
         self.epoch_floor = header.epoch.saturating_add(u64::from(ended));
-        self.committees
-            .retain(|epoch, _| epoch.saturating_add(1) >= header.epoch);
+        self.range.retain_from(header.epoch.saturating_sub(1));
         Ok(Checked::Advanced(header))
     }
 
     async fn catch_up(&mut self, epoch: u64) -> Result<(), CheckError> {
-        if self.committees.contains_key(&epoch) {
+        if self.range.get(epoch).is_some() {
             return Ok(());
         }
         let no_committee = |cause: String| CheckError::NoCommittee { epoch, cause };
@@ -327,10 +330,8 @@ impl<S: SummarySource> CheckpointVerifier<S> {
             return Err(no_committee(format!("retrying shortly after: {failure}")));
         }
         for ended in newest..epoch {
-            match self.fetch_next_committee(ended).await {
-                Ok(next) => {
-                    self.committees.insert(ended + 1, next);
-                }
+            match fetch_next_committee(&mut self.sources, &self.range, ended).await {
+                Ok(next) => self.range.insert(next),
                 Err(error) => {
                     let failure = format!("{error:#}");
                     self.retry_at = Some((Instant::now() + CATCH_UP_RETRY, failure.clone()));
@@ -341,41 +342,79 @@ impl<S: SummarySource> CheckpointVerifier<S> {
         self.retry_at = None;
         Ok(())
     }
+}
 
-    async fn fetch_next_committee(
-        &mut self,
-        ended: u64,
-    ) -> anyhow::Result<ValidatorCommitteeSignatureVerifier> {
-        let Self {
-            committees,
-            sources,
-            ..
-        } = self;
-        let committee = committees
-            .get(&ended)
-            .with_context(|| format!("no committee for epoch {ended}"))?;
-        let mut failures = Vec::with_capacity(sources.len());
-        for source in sources.iter_mut() {
-            match fetch_end_of_epoch(source, committee, ended).await {
+impl<S> Drop for CheckpointVerifier<S> {
+    fn drop(&mut self) {
+        self.range.clear_clock();
+    }
+}
+
+pub(super) async fn verify_next_epoch<S: SummarySource>(
+    sources: &mut [S],
+    range: &CommitteeRange,
+    ended: u64,
+) -> anyhow::Result<u64> {
+    let next = fetch_next_committee(sources, range, ended).await?;
+    let epoch = next.committee().epoch;
+    range.insert(next);
+    Ok(epoch)
+}
+
+async fn fetch_next_committee<S: SummarySource>(
+    sources: &mut [S],
+    range: &CommitteeRange,
+    ended: u64,
+) -> anyhow::Result<ValidatorCommitteeSignatureVerifier> {
+    let committee = range
+        .get(ended)
+        .with_context(|| format!("no committee for epoch {ended}"))?;
+    let mut failures = Vec::new();
+    let mut tried = Vec::new();
+    for named in 0..sources.len() {
+        let sequence_number = match tokio::time::timeout(
+            FETCH_TIMEOUT,
+            sources[named].last_checkpoint(ended),
+        )
+        .await
+        {
+            Ok(Ok(sequence_number)) => sequence_number,
+            Ok(Err(error)) => {
+                failures.push(format!("{error:#}"));
+                continue;
+            }
+            Err(_) => {
+                failures.push(format!(
+                    "no last checkpoint of epoch {ended} in {FETCH_TIMEOUT:?}"
+                ));
+                continue;
+            }
+        };
+        if tried.contains(&sequence_number) {
+            continue;
+        }
+        tried.push(sequence_number);
+        let order =
+            std::iter::once(named).chain((0..sources.len()).filter(|other| *other != named));
+        for serving in order {
+            match end_of_epoch(&mut sources[serving], &committee, ended, sequence_number).await {
                 Ok(next) => return Ok(next),
                 Err(error) => failures.push(format!("{error:#}")),
             }
         }
-        anyhow::bail!(
-            "no source served epoch {ended}'s last checkpoint: {}",
-            failures.join("; ")
-        )
     }
+    anyhow::bail!(
+        "no source served epoch {ended}'s last checkpoint: {}",
+        failures.join("; ")
+    )
 }
 
-async fn fetch_end_of_epoch<S: SummarySource>(
+async fn end_of_epoch<S: SummarySource>(
     source: &mut S,
     committee: &ValidatorCommitteeSignatureVerifier,
     ended: u64,
+    sequence_number: u64,
 ) -> anyhow::Result<ValidatorCommitteeSignatureVerifier> {
-    let sequence_number = tokio::time::timeout(FETCH_TIMEOUT, source.last_checkpoint(ended))
-        .await
-        .with_context(|| format!("no last checkpoint of epoch {ended} in {FETCH_TIMEOUT:?}"))??;
     let summary = tokio::time::timeout(FETCH_TIMEOUT, source.signed_summary(sequence_number))
         .await
         .with_context(|| format!("no checkpoint {sequence_number} in {FETCH_TIMEOUT:?}"))??;
@@ -387,9 +426,8 @@ async fn fetch_end_of_epoch<S: SummarySource>(
         header.epoch
     );
     verify(committee, &header, &summary)?;
-    let (_, next) = verified_next_committee(&summary.bcs)?
-        .with_context(|| format!("checkpoint {sequence_number} does not end epoch {ended}"))?;
-    Ok(next)
+    verified_next_committee(&summary.bcs)?
+        .with_context(|| format!("checkpoint {sequence_number} does not end epoch {ended}"))
 }
 
 fn verify(
@@ -410,122 +448,24 @@ fn verify(
 
 fn verified_next_committee(
     summary_bcs: &[u8],
-) -> anyhow::Result<Option<(u64, ValidatorCommitteeSignatureVerifier)>> {
+) -> anyhow::Result<Option<ValidatorCommitteeSignatureVerifier>> {
     next_committee(summary_bcs)?
-        .map(|committee| Ok((committee.epoch, committee_verifier(committee)?)))
+        .map(committee_verifier)
         .transpose()
-}
-
-fn check_anchor(anchor: &ValidatorCommittee) -> anyhow::Result<()> {
-    let stake: u128 = anchor
-        .members
-        .iter()
-        .map(|member| u128::from(member.stake))
-        .sum();
-    anyhow::ensure!(
-        stake == u128::from(TOTAL_VOTING_POWER),
-        "the epoch {} anchor committee has {stake} voting power, not Sui's {TOTAL_VOTING_POWER}",
-        anchor.epoch
-    );
-    anyhow::ensure!(
-        anchor
-            .members
-            .windows(2)
-            .all(|pair| pair[0].public_key < pair[1].public_key),
-        "the epoch {} anchor committee doesn't list distinct keys in ascending order",
-        anchor.epoch
-    );
-    Ok(())
-}
-
-fn committee_verifier(
-    committee: ValidatorCommittee,
-) -> anyhow::Result<ValidatorCommitteeSignatureVerifier> {
-    let stake = committee
-        .members
-        .iter()
-        .try_fold(0u64, |total, member| total.checked_add(member.stake));
-    anyhow::ensure!(
-        stake.is_some_and(|stake| stake > 0),
-        "epoch {}'s committee has no stake, or more than a u64 holds",
-        committee.epoch
-    );
-    Ok(ValidatorCommitteeSignatureVerifier::new(committee)?)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::Source;
     use super::super::test_support::committee;
     use super::super::test_support::key;
     use super::super::test_support::signed;
     use super::super::test_support::summary_bcs;
     use super::*;
+    use std::collections::BTreeMap;
     use std::collections::BTreeSet;
     use sui_crypto::bls12381::Bls12381PrivateKey;
     use sui_sdk_types::ValidatorCommitteeMember;
-
-    #[derive(Default)]
-    struct Source {
-        last_checkpoints: BTreeMap<u64, u64>,
-        summaries: BTreeMap<u64, SignedSummary>,
-        latest: Option<SignedSummary>,
-        latest_failures: usize,
-        failing_once: BTreeSet<u64>,
-        delay: Duration,
-        fetches: usize,
-    }
-
-    impl SummarySource for Source {
-        fn last_checkpoint(
-            &mut self,
-            epoch: u64,
-        ) -> impl Future<Output = anyhow::Result<u64>> + Send {
-            self.fetches += 1;
-            let found = self
-                .last_checkpoints
-                .get(&epoch)
-                .copied()
-                .with_context(|| format!("no epoch {epoch}"));
-            let delay = self.delay;
-            async move {
-                tokio::time::sleep(delay).await;
-                found
-            }
-        }
-
-        fn signed_summary(
-            &mut self,
-            sequence_number: u64,
-        ) -> impl Future<Output = anyhow::Result<SignedSummary>> + Send {
-            self.fetches += 1;
-            let found = if self.failing_once.remove(&sequence_number) {
-                Err(anyhow::anyhow!("unavailable"))
-            } else {
-                self.summaries
-                    .get(&sequence_number)
-                    .cloned()
-                    .with_context(|| format!("checkpoint {sequence_number} is pruned"))
-            };
-            let delay = self.delay;
-            async move {
-                tokio::time::sleep(delay).await;
-                found
-            }
-        }
-
-        fn latest_signed_summary(
-            &mut self,
-        ) -> impl Future<Output = anyhow::Result<SignedSummary>> + Send {
-            self.fetches += 1;
-            let found = if self.latest_failures > 0 {
-                self.latest_failures -= 1;
-                Err(anyhow::anyhow!("unavailable"))
-            } else {
-                self.latest.clone().context("no checkpoints")
-            };
-            async move { found }
-        }
-    }
 
     fn verifier(anchor: ValidatorCommittee, sources: Vec<Source>) -> CheckpointVerifier<Source> {
         CheckpointVerifier::new(anchor, sources).unwrap()
@@ -703,6 +643,35 @@ mod tests {
         );
         assert!(
             SignedSummary::from_proto(&checkpoint(genuine.bcs.to_vec(), many_signers)).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn catch_up_takes_the_sequence_and_the_summary_from_different_sources() {
+        let (signer, next_signer) = (key(1), key(2));
+        let numbering = Source {
+            last_checkpoints: BTreeMap::from([(5, 100)]),
+            ..Source::default()
+        };
+        let serving = Source {
+            summaries: BTreeMap::from([(
+                100,
+                signed(
+                    summary_bcs(5, 100, Some(committee(6, &next_signer))),
+                    5,
+                    &signer,
+                ),
+            )]),
+            ..Source::default()
+        };
+
+        let checked = verifier(committee(5, &signer), vec![numbering, serving])
+            .check(&signed(summary_bcs(6, 150, None), 6, &next_signer))
+            .await;
+
+        assert!(
+            matches!(checked, Ok(Checked::Advanced(header)) if header.epoch == 6),
+            "{checked:?}"
         );
     }
 
