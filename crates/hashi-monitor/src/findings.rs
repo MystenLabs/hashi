@@ -451,7 +451,7 @@ pub enum BtcRpcInconsistency {
         seen_script: ScriptBuf,
     },
     /// A UTXO the monitor's UTXO pool holds does not exist on Bitcoin at the
-    /// daily pool check. Bitcoin confirmed it once.
+    /// pool check. Bitcoin confirmed it once.
     UtxoVanished {
         outpoint: OutPoint,
         first_seen: UnixSeconds,

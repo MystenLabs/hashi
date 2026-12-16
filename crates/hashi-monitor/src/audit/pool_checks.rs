@@ -8,7 +8,7 @@
 //! - A suspect spend is a Bitcoin spend that the auditor has not yet judged.
 //!
 //! How it works:
-//! 1. Check Bitcoin at the first maintenance tick, then after `UTXO_CHECK_INTERVAL` seconds since the last successful check.
+//! 1. Check Bitcoin at the first maintenance tick, then `pool_check_interval_secs` after the last successful check.
 //!    Every held UTXO is read at any depth up to the tip the check starts at. One
 //!    not found there is `UtxoVanished`.
 //! 2. Drop each suspect spend that the pool no longer holds. A completed
@@ -31,7 +31,7 @@
 //!    request is more than `DEPOSIT_REQUEST_WATCH` before the Sui cursor.
 //!    The log repeats at each check until an approval comes.
 //! 8. Report `SourceStale` for the pool check when none has succeeded for
-//!    `UTXO_CHECK_INTERVAL` plus `SOURCE_STALE_LIMIT`. Before the first
+//!    `pool_check_interval_secs` plus `SOURCE_STALE_LIMIT`. Before the first
 //!    success, count from the start of the audit loop, after the first
 //!    catch-up.
 
@@ -48,11 +48,6 @@ use hashi_types::guardian::time::UnixSeconds;
 use hashi_types::guardian::time::now_timestamp_secs;
 use std::collections::HashMap;
 use std::collections::HashSet;
-
-/// How long after a successful pool check the next one is due, in seconds.
-/// Every tick runs on the one audit task, so a check delays the polls by
-/// the time its batched lookups take.
-const UTXO_CHECK_INTERVAL: u64 = 24 * 60 * 60;
 
 impl Auditor {
     /// Check each pool UTXO on Bitcoin and keep unexplained spends for `check_suspect_spends`.
@@ -89,17 +84,17 @@ impl Auditor {
     }
 
     /// Whether a pool check is due at `now`: none has succeeded in this run,
-    /// or the last one finished `UTXO_CHECK_INTERVAL` ago or more.
+    /// or the last one finished `pool_check_interval_secs` ago or more.
     pub fn pool_check_due(&self, now: UnixSeconds) -> bool {
         self.last_successful_pool_check
-            .is_none_or(|last| now.saturating_sub(last) >= UTXO_CHECK_INTERVAL)
+            .is_none_or(|last| now.saturating_sub(last) >= self.cfg.pool_check_interval_secs)
     }
 
     /// A `SourceStale` finding when no pool check has succeeded for
-    /// `UTXO_CHECK_INTERVAL` plus `SOURCE_STALE_LIMIT` at `now`.
+    /// `pool_check_interval_secs` plus `SOURCE_STALE_LIMIT` at `now`.
     pub fn stale_pool_check(&self, now: UnixSeconds) -> Option<MonitorFinding> {
         let checked_through = self.last_successful_pool_check.unwrap_or(self.started_at);
-        let limit_secs = UTXO_CHECK_INTERVAL + SOURCE_STALE_LIMIT;
+        let limit_secs = self.cfg.pool_check_interval_secs + SOURCE_STALE_LIMIT;
         (now.saturating_sub(checked_through) > limit_secs).then_some(MonitorFinding::SourceStale {
             source: SOURCE_UTXO,
             checked_through,
@@ -622,9 +617,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_pool_check_that_does_not_succeed_is_stale() {
-        let cfg = Config::for_tests();
+        let mut cfg = Config::for_tests();
+        cfg.pool_check_interval_secs = 7_200;
         let mut auditor = auditor_with(&cfg, Arc::new(MonitorMetrics::new()));
-        let limit_secs = UTXO_CHECK_INTERVAL + SOURCE_STALE_LIMIT;
+        let limit_secs = 7_200 + SOURCE_STALE_LIMIT;
         let stale = |checked_through| {
             Some(MonitorFinding::SourceStale {
                 source: SOURCE_UTXO,
@@ -650,14 +646,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pool_check_is_due_until_one_succeeds_and_a_day_after() {
-        let cfg = Config::for_tests();
+    async fn a_pool_check_is_due_until_one_succeeds_and_an_interval_after() {
+        let mut cfg = Config::for_tests();
+        cfg.pool_check_interval_secs = 7_200;
         let mut auditor = auditor_with(&cfg, Arc::new(MonitorMetrics::new()));
         assert!(auditor.pool_check_due(1_000));
 
         auditor.last_successful_pool_check = Some(1_000);
-        assert!(!auditor.pool_check_due(1_000 + UTXO_CHECK_INTERVAL - 1));
-        assert!(auditor.pool_check_due(1_000 + UTXO_CHECK_INTERVAL));
+        assert!(!auditor.pool_check_due(1_000 + 7_199));
+        assert!(auditor.pool_check_due(1_000 + 7_200));
     }
 
     const MINED_AT_THE_TIP: &str = r#"[{"result":{"hex":"HEX","blockhash":"1111111111111111111111111111111111111111111111111111111111111111","confirmations":1},"error":null,"id":0}]"#;

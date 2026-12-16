@@ -26,10 +26,11 @@
 //! 6. A `DepositApproved` must match a held deposit's amount and script. It
 //!    marks the deposit approved, also when it does not match: Move mints on
 //!    it.
-//! 7. Once a day, `check` asks Bitcoin about every held UTXO. It reports
-//!    spent and missing UTXOs, and old ones in Move's pool.
-//!    `log_unapproved_past_deadline` logs the unapproved deposits that are
-//!    past their deadline. `approval_stall` reports overdue ones that look valid.
+//! 7. At each pool check, the auditor asks Bitcoin about every held UTXO.
+//!    `check` reports missing UTXOs and old ones in Move's pool, and returns
+//!    spent ones as suspects. `log_unapproved_past_deadline` logs the
+//!    unapproved deposits that are past their deadline. At each maintenance
+//!    tick, `approval_stall` reports overdue ones that look valid.
 //! 8. The pool keeps no record of spent UTXOs. Move refuses a request after
 //!    the first DC, so every add for a UTXO comes before its spend.
 //!
@@ -38,7 +39,7 @@
 //! stays an unapproved deposit.
 //!
 //! UTXOs in Move's pool: the pool value and the pool gauges use only these.
-//! The daily check looks up every held UTXO, but `UtxoTooOld` covers only
+//! The pool check looks up every held UTXO, but `UtxoTooOld` covers only
 //! these.
 //! - A deposit enters Move's pool when the monitor has seen both its Bitcoin
 //!   confirmation and its Sui `DepositApproved`.

@@ -24,15 +24,15 @@
 //! 6. Every `MAINTENANCE_INTERVAL`, run one maintenance tick in this order:
 //!    1. Remove the closed machines and add their flows to the pool. Log the open flows.
 //!       This step is first, so each later step sees only open machines and a current pool.
-//!    2. Check Bitcoin when the daily pool check is due.
+//!    2. Check Bitcoin when the pool check is due.
 //!    3. Check that the UTXO pool backs the hBTC supply.
 //!    4. Report timing violations and stalled deposit approvals, and judge suspect spends. These have no order rule.
-//!    5. Report a source, the daily pool check, or the hBTC supply or settings read that is behind
+//!    5. Report a source, the pool check, or the hBTC supply or settings read that is behind
 //!       its limit.
 //!       This step comes after steps 2 and 3, so a check that succeeds in this tick is not stale.
 //!    6. Save the snapshot once `SNAPSHOT_SAVE_INTERVAL` seconds have passed since the last save.
 //!       Then report a save that is behind its limit. This step is last.
-//! 7. Check Bitcoin at the first maintenance tick. Repeat successful pool checks after `UTXO_CHECK_INTERVAL` seconds.
+//! 7. Check Bitcoin at the first maintenance tick. Repeat successful pool checks after `pool_check_interval_secs`.
 //! 8. Judge suspect spends after the Sui cursor passes the Bitcoin lookup time.
 //! 9. In the loop, log a failed source tick. The next tick of that source retries it.
 //!
@@ -493,7 +493,7 @@ impl Auditor {
         self.report_findings("deposits", stall.as_slice());
     }
 
-    /// Report a source, the daily pool check, or the hBTC supply or settings read that is behind
+    /// Report a source, the pool check, or the hBTC supply or settings read that is behind
     /// its limit.
     fn check_staleness(&mut self) {
         let now = now_timestamp_secs();
