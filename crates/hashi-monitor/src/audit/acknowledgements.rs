@@ -7,6 +7,7 @@ use std::path::Path;
 use anyhow::Context;
 use bitcoin::OutPoint;
 use serde::Deserialize;
+use sui_sdk_types::StructTag;
 
 use super::Auditor;
 use crate::findings::BtcRpcInconsistency;
@@ -18,6 +19,15 @@ use crate::findings::MonitorFinding;
 struct AcknowledgementFile {
     #[serde(default)]
     acknowledgements: Vec<AcknowledgementEntry>,
+    #[serde(default)]
+    ignored_types: Vec<String>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct AcknowledgementList {
+    pub(super) acknowledged: BTreeSet<FindingIdentity>,
+    /// Types of later package versions, in Sui's canonical form.
+    pub(super) ignored_types: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -35,14 +45,18 @@ impl Auditor {
             return;
         };
         match read_acknowledgements(&path).await {
-            Ok(acknowledged) => {
-                if acknowledged != self.acknowledged {
+            Ok(list) => {
+                if list.acknowledged != self.acknowledged
+                    || list.ignored_types != self.ignored_types
+                {
                     tracing::info!(
-                        entries = acknowledged.len(),
+                        entries = list.acknowledged.len(),
+                        ignored_types = list.ignored_types.len(),
                         path = %path.display(),
                         "read the acknowledgement file"
                     );
-                    self.acknowledged = acknowledged;
+                    self.acknowledged = list.acknowledged;
+                    self.ignored_types = list.ignored_types;
                 }
             }
             Err(error) => {
@@ -105,21 +119,43 @@ impl Auditor {
     }
 }
 
-async fn read_acknowledgements(path: &Path) -> anyhow::Result<BTreeSet<FindingIdentity>> {
+async fn read_acknowledgements(path: &Path) -> anyhow::Result<AcknowledgementList> {
     let text = tokio::fs::read_to_string(path)
         .await
         .context("failed to read the file")?;
     parse_acknowledgements(&text)
 }
 
-fn parse_acknowledgements(text: &str) -> anyhow::Result<BTreeSet<FindingIdentity>> {
+fn parse_acknowledgements(text: &str) -> anyhow::Result<AcknowledgementList> {
     let tree: serde_yaml::Value = serde_yaml::from_str(text).context("failed to parse the yaml")?;
     if tree.is_null() {
-        return Ok(BTreeSet::new());
+        return Ok(AcknowledgementList::default());
     }
     let file: AcknowledgementFile =
         serde_yaml::from_value(tree).context("failed to parse the yaml")?;
-    file.acknowledgements.into_iter().map(canonical).collect()
+    Ok(AcknowledgementList {
+        acknowledged: file
+            .acknowledgements
+            .into_iter()
+            .map(canonical)
+            .collect::<anyhow::Result<_>>()?,
+        ignored_types: file
+            .ignored_types
+            .iter()
+            .map(|name| canonical_type(name))
+            .collect::<anyhow::Result<_>>()?,
+    })
+}
+
+fn canonical_type(name: &str) -> anyhow::Result<String> {
+    let tag: StructTag = name
+        .parse()
+        .with_context(|| format!("ignored type {name}: not a type name"))?;
+    anyhow::ensure!(
+        tag.type_params().is_empty(),
+        "ignored type {name}: list a type without its type parameters"
+    );
+    Ok(tag.to_string())
 }
 
 fn canonical(entry: AcknowledgementEntry) -> anyhow::Result<FindingIdentity> {
@@ -350,7 +386,9 @@ mod tests {
     fn the_logged_entry_reads_back_as_the_findings_identity() {
         for finding in [spend(1), vanished(2)] {
             assert_eq!(
-                parse_acknowledgements(&file_of(std::slice::from_ref(&finding))).unwrap(),
+                parse_acknowledgements(&file_of(std::slice::from_ref(&finding)))
+                    .unwrap()
+                    .acknowledged,
                 BTreeSet::from([finding.identity().unwrap()])
             );
         }
@@ -359,10 +397,14 @@ mod tests {
     #[test]
     fn only_entries_that_a_finding_can_have_are_read() {
         let outpoint = outpoint(1);
-        assert!(parse_acknowledgements("").unwrap().is_empty());
+        assert_eq!(
+            parse_acknowledgements("").unwrap(),
+            AcknowledgementList::default()
+        );
         assert!(
             parse_acknowledgements("acknowledgements: []\n")
                 .unwrap()
+                .acknowledged
                 .is_empty()
         );
         for entry in [
@@ -375,6 +417,25 @@ mod tests {
         ] {
             assert!(
                 parse_acknowledgements(&format!("acknowledgements:\n  - {entry}\n")).is_err(),
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn ignored_types_read_in_canonical_form_and_without_type_parameters() {
+        assert_eq!(
+            parse_acknowledgements("ignored_types:\n  - \"0x22::added::Event\"\n")
+                .unwrap()
+                .ignored_types,
+            BTreeSet::from([
+                "0x0000000000000000000000000000000000000000000000000000000000000022::added::Event"
+                    .to_string()
+            ])
+        );
+        for entry in ["not a type", "0x22::added::Event<u64>"] {
+            assert!(
+                parse_acknowledgements(&format!("ignored_types:\n  - \"{entry}\"\n")).is_err(),
                 "{entry}"
             );
         }

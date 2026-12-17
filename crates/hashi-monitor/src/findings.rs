@@ -349,6 +349,24 @@ pub enum MonitorFinding {
         path: String,
         error: String,
     },
+    UnknownType {
+        type_name: String,
+        used_as: UnknownTypeUse,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub enum UnknownTypeUse {
+    Event,
+    ProposalEvent,
+    ProposalType,
+    Parameter,
+}
+
+impl UnknownTypeUse {
+    pub fn ignorable(self) -> bool {
+        matches!(self, Self::Event | Self::Parameter)
+    }
 }
 
 impl MonitorFinding {
@@ -402,6 +420,7 @@ impl MonitorFinding {
             | Self::SourceStale { .. }
             | Self::SnapshotStale { .. }
             | Self::PauseKeyUnusable { .. }
+            | Self::UnknownType { .. }
             | Self::GuardianInconsistency(_) => Tier::Essential,
         }
     }
@@ -448,7 +467,8 @@ impl MonitorFinding {
             | Self::PauseKeyUnusable { .. }
             | Self::GuardianClockSkew { .. }
             | Self::GuardianInconsistency(_)
-            | Self::AcknowledgementFileUnreadable { .. } => false,
+            | Self::AcknowledgementFileUnreadable { .. }
+            | Self::UnknownType { .. } => false,
         }
     }
 
@@ -474,6 +494,7 @@ impl MonitorFinding {
             Self::GuardianClockSkew { .. } => "GuardianClockSkew",
             Self::GuardianInconsistency(_) => "GuardianInconsistency",
             Self::AcknowledgementFileUnreadable { .. } => "AcknowledgementFileUnreadable",
+            Self::UnknownType { .. } => "UnknownType",
         }
     }
 
@@ -500,7 +521,8 @@ impl MonitorFinding {
             | Self::PauseKeyUnusable { .. }
             | Self::GuardianClockSkew { .. }
             | Self::GuardianInconsistency(_)
-            | Self::AcknowledgementFileUnreadable { .. } => return None,
+            | Self::AcknowledgementFileUnreadable { .. }
+            | Self::UnknownType { .. } => return None,
         };
         Some(FindingIdentity {
             kind: self.kind().to_string(),
@@ -850,6 +872,9 @@ impl fmt::Display for MonitorFinding {
                     f,
                     "AcknowledgementFileUnreadable(path={path}, error={error})"
                 )
+            }
+            Self::UnknownType { type_name, used_as } => {
+                write!(f, "UnknownType(type={type_name}, used_as={used_as:?})")
             }
         }
     }

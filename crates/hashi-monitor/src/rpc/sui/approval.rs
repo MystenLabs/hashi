@@ -42,9 +42,15 @@
 //! - An approval comes from a `WithdrawalPickedForProcessing` event.
 
 use anyhow::Context;
+use hashi_types::move_types::DepositApproved;
+use hashi_types::move_types::DepositRequested;
 use hashi_types::move_types::HashiEvent;
+use hashi_types::move_types::MoveType;
+use hashi_types::move_types::PackageUpgraded;
 use hashi_types::move_types::PackageVersions;
+use hashi_types::move_types::WithdrawalPickedForProcessing;
 use sui_rpc::proto::sui::rpc::v2::Event;
+use sui_sdk_types::StructTag;
 
 use crate::domain::MonitorEvent;
 use crate::domain::MonitorWithdrawalEvent;
@@ -53,8 +59,33 @@ use crate::domain::SuiDepositRequestedEvent;
 use crate::findings::MonitorFinding;
 use crate::keys::HashiBTCKeys;
 
-/// Parse the monitored event a Sui event carries into `events`, or its
-/// findings into `findings` if it fails a check.
+fn decodes(package_versions: &PackageVersions, event_type: &StructTag) -> bool {
+    DepositRequested::matches(package_versions, event_type)
+        || DepositApproved::matches(package_versions, event_type)
+        || WithdrawalPickedForProcessing::matches(package_versions, event_type)
+        || PackageUpgraded::matches(package_versions, event_type)
+}
+
+pub fn parse_hashi_event(
+    package_versions: &PackageVersions,
+    event: Event,
+) -> anyhow::Result<(StructTag, Option<HashiEvent>)> {
+    let contents = event
+        .contents
+        .context("Sui event is missing BCS contents")?;
+    let event_type = contents
+        .name()
+        .parse::<StructTag>()
+        .context("Sui returned an event with an invalid type")?;
+    let event = decodes(package_versions, &event_type)
+        .then(|| HashiEvent::try_parse(package_versions, &contents))
+        .transpose()
+        .context("failed to parse Hashi Sui event")?
+        .flatten();
+    Ok((event_type, event))
+}
+
+#[cfg(test)]
 pub fn parse_event(
     package_versions: &PackageVersions,
     hashi_btc_keys: &HashiBTCKeys,
@@ -62,12 +93,17 @@ pub fn parse_event(
     events: &mut Vec<MonitorEvent>,
     findings: &mut Vec<MonitorFinding>,
 ) -> anyhow::Result<()> {
-    let contents = event
-        .contents
-        .context("Sui event is missing BCS contents")?;
-    let event = HashiEvent::try_parse(package_versions, &contents)
-        .context("failed to parse Hashi Sui event")?;
+    let (_, event) = parse_hashi_event(package_versions, event)?;
+    handle_event(event, hashi_btc_keys, events, findings);
+    Ok(())
+}
 
+pub fn handle_event(
+    event: Option<HashiEvent>,
+    hashi_btc_keys: &HashiBTCKeys,
+    events: &mut Vec<MonitorEvent>,
+    findings: &mut Vec<MonitorFinding>,
+) {
     match event {
         Some(HashiEvent::WithdrawalPickedForProcessing(event)) => {
             match MonitorWithdrawalEvent::from_sui_event(event) {
@@ -88,7 +124,6 @@ pub fn parse_event(
         }
         Some(_) | None => {}
     }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -67,6 +67,7 @@ a fault that moves no Bitcoin. A notice tells of a change and needs no action.
 | `SnapshotStale` | Essential | No snapshot save has succeeded for 12 hours. |
 | `PauseKeyUnusable` | Essential | A pause key can't be read, or its address balance can't cover every pause step it may sign. See [Pause key balances](#pause-key-balances). |
 | `AcknowledgementFileUnreadable` | Warning | The acknowledgement file can't be read or parsed. The last list read since startup stays in use. |
+| `UnknownType` | Essential | A later Hashi package version added a type this release does not know: an event type, a proposal type, or another event's type parameter. It repeats every 5 minutes until a release knows it or, unless it comes from an event of the `proposal` module, the acknowledgement file ignores it. |
 
 ### Acknowledging a finding
 
@@ -87,6 +88,17 @@ autopause. Its first report always shows, and so does the first spend or
 vanishing seen after a pool check, or the re-read of a pending withdrawal's
 input, reads the outpoint unspent. A restart can show it once more. An
 acknowledged outpoint still counts in the pool value.
+
+List an `UnknownType` under `ignored_types` only once our release notes mark
+it as carrying nothing the monitor tracks. It then raises no finding, from its
+first sighting on, only an INFO line `ignored unknown type` at each tick, and
+its events stay skipped. A type from an event of the `proposal` module stays
+reported until a release knows it.
+
+```yaml
+ignored_types:
+  - "<address>::<module>::<Name>"
+```
 
 ## Running the monitor
 
@@ -117,7 +129,8 @@ cargo run -p hashi-monitor -- \
   `snapshot.json` in the bucket:
   the position of each source, every open flow, the deposit approvals still
   being checked, when the last full Bitcoin pass ran, which findings that can
-  be acknowledged have shown, and the UTXO pool.
+  be acknowledged have shown, the Hashi package versions and unknown types
+  learned, and the UTXO pool.
 - A restart continues from the snapshot. It reads no event twice and skips
   none.
 - The first run has no snapshot. It starts at the bridge's genesis with an
