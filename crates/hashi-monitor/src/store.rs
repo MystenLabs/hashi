@@ -35,6 +35,7 @@ use object_store::gcp::GoogleCloudStorageBuilder;
 use object_store::path::Path;
 use serde::Deserialize;
 use serde::Serialize;
+use sui_sdk_types::Address;
 
 use crate::config::Config;
 use crate::domain::SuiDepositApprovedEvent;
@@ -42,6 +43,7 @@ use crate::domain::utxo_pool::SuspectSpend;
 use crate::domain::utxo_pool::UtxoPool;
 use crate::domain::utxo_pool::UtxoWire;
 use crate::findings::FindingIdentity;
+use crate::findings::UnknownTypeUse;
 use crate::rpc::guardian::GuardianCursor;
 use crate::state_machine::DepositStateMachine;
 use crate::state_machine::WithdrawalStateMachine;
@@ -89,6 +91,10 @@ pub struct AuditState {
     pub btc_checked_through: Option<UnixSeconds>,
     #[serde(default)]
     pub shown_findings: BTreeSet<FindingIdentity>,
+    #[serde(default)]
+    pub package_versions: Vec<(u64, Address)>,
+    #[serde(default)]
+    pub unknown_types: Vec<(String, UnknownTypeUse)>,
 }
 
 impl Snapshot {
@@ -273,6 +279,11 @@ mod tests {
                 }
                 .to_string(),
             }]),
+            package_versions: vec![(2, Address::new([0x22; 32]))],
+            unknown_types: vec![(
+                format!("{}::added::Event", Address::new([0x22; 32])),
+                UnknownTypeUse::Event,
+            )],
         }
     }
 

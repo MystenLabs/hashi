@@ -104,6 +104,9 @@ impl PackageVersions {
 ///    is not enough, because the readers would decode its bytes as the old
 ///    layout. Readers fail loudly on types they do not implement; they
 ///    never guess a layout.
+/// 5. A type an upgrade adds to an event, as the event or a type parameter,
+///    is an essential `UnknownType` in `hashi-monitor` until its
+///    `KNOWN_LATER_TYPES` lists it.
 ///
 /// The package-wide version the *tree* ships as is a separate axis: see the
 /// `PACKAGE_VERSION` doc in `packages/hashi/sources/core/versioning.move`

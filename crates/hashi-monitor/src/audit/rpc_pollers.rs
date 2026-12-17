@@ -67,6 +67,8 @@ pub struct RpcPollers {
     pub(super) settings_version: u64,
     /// When the last good settings read finished.
     pub(super) settings_read_at: UnixSeconds,
+    /// The package version the `UpgradeCap` held at startup, with its id.
+    pub(super) newest_package: Option<(u64, Address)>,
 }
 
 impl RpcPollers {
@@ -80,7 +82,7 @@ impl RpcPollers {
         let (hashi_btc_keys, hashi_object_id) = guardian_poller
             .read_hashi_identity(cfg.deployment.bitcoin_network)
             .await?;
-        let mut sui_poller = SuiPoller::new(&cfg.sui, hashi_btc_keys, sui_start)?;
+        let mut sui_poller = SuiPoller::new(&cfg.sui, hashi_btc_keys, hashi_object_id, sui_start)?;
         let read = sui_poller.read_settings(hashi_object_id).await?;
         let confirmations = checked_confirmation_threshold(
             read.settings.confirmation_threshold,
@@ -107,6 +109,7 @@ impl RpcPollers {
             onchain_settings: read.settings,
             settings_version: read.version,
             settings_read_at: now_timestamp_secs(),
+            newest_package: read.newest_package,
         })
     }
 
@@ -163,6 +166,7 @@ impl Auditor {
         let up_to = self.rpc_pollers.latest_sui_checkpoint().await?;
         while let Some(poll) = self.rpc_pollers.sui_poller.poll(up_to).await? {
             self.report_findings("sui", &poll.findings);
+            self.learn_unknown_types(poll.unknown_types);
             self.ingest_batch(poll.events);
             self.metrics
                 .set_checked_through(SOURCE_SUI, self.rpc_pollers.sui_read_until());
@@ -429,6 +433,7 @@ impl RpcPollers {
             },
             settings_version: 0,
             settings_read_at: timestamp,
+            newest_package: None,
         }
     }
 }

@@ -181,6 +181,7 @@ mod tests {
         SettingsRead {
             settings: settings(3, 300),
             version,
+            newest_package: None,
         }
     }
 
@@ -301,6 +302,7 @@ mod tests {
         auditor.apply_settings(SettingsRead {
             settings: settings(3, 300),
             version: 7,
+            newest_package: None,
         });
 
         let pollers = &auditor.rpc_pollers;

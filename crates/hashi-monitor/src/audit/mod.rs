@@ -23,7 +23,7 @@
 //!    Before each Bitcoin tick, re-read Hashi's deposit settings. See `settings`.
 //! 6. Every `MAINTENANCE_INTERVAL`, run one maintenance tick in this order:
 //!    1. Remove the closed machines and add their flows to the pool. Log the open flows.
-//!       Re-read the acknowledgement file.
+//!       Re-read the acknowledgement file, then report the unknown types.
 //!       This step is first, so each later step sees only open machines, a current pool and the
 //!       current acknowledgements.
 //!    2. Check Bitcoin when the pool check is due.
@@ -59,6 +59,7 @@ use crate::domain::utxo_pool::UtxoPool;
 use crate::findings::AlertMode;
 use crate::findings::FindingIdentity;
 use crate::findings::MonitorFinding;
+use crate::findings::UnknownTypeUse;
 use crate::metrics::MonitorMetrics;
 use crate::metrics::SOURCE_BTC;
 use crate::metrics::SOURCE_GUARDIAN;
@@ -66,6 +67,7 @@ use crate::metrics::SOURCE_SNAPSHOT;
 use crate::metrics::SOURCE_SUI;
 use crate::rpc::PollCursor;
 use crate::rpc::guardian::GuardianCursor;
+use crate::rpc::sui::knows_later_type;
 use crate::rpc::sui::package_genesis;
 use crate::state_machine::DepositStateMachine;
 use crate::state_machine::WithdrawalStateMachine;
@@ -95,6 +97,7 @@ mod pool_checks;
 mod pool_maintenance;
 mod rpc_pollers;
 mod settings;
+mod unknown_types;
 
 pub(crate) use rpc_pollers::SOURCE_STALE_LIMIT;
 
@@ -189,6 +192,11 @@ pub struct Auditor {
     /// The running or last autopause. See `autopause`.
     pause_task: Option<tokio::task::JoinHandle<()>>,
     acknowledged: BTreeSet<FindingIdentity>,
+    /// Types of later package versions the acknowledgement file lists.
+    ignored_types: BTreeSet<String>,
+    /// Types of later package versions this release does not know, kept
+    /// across restarts and reported at each maintenance tick.
+    unknown_types: BTreeSet<(String, UnknownTypeUse)>,
     shown_findings: BTreeSet<FindingIdentity>,
     suppression_save_due: bool,
 }
@@ -256,11 +264,20 @@ impl Auditor {
             last_deposit_approval: None,
             pause_task: None,
             acknowledged: BTreeSet::new(),
+            ignored_types: BTreeSet::new(),
+            unknown_types: BTreeSet::new(),
             shown_findings: BTreeSet::new(),
             suppression_save_due: false,
         };
         if let Some(state) = state {
             auditor.restore(state);
+        }
+        if let Some(newest) = auditor.rpc_pollers.newest_package {
+            auditor
+                .rpc_pollers
+                .sui_poller
+                .seed_package_versions(newest)
+                .await?;
         }
         auditor.reload_acknowledgements().await;
         // A pruned start leaves the pool incomplete.
@@ -308,12 +325,24 @@ impl Auditor {
                 .collect(),
             btc_checked_through: self.rpc_pollers.btc_checked_through,
             shown_findings: self.shown_findings.clone(),
+            package_versions: self
+                .rpc_pollers
+                .sui_poller
+                .package_versions()
+                .iter()
+                .filter(|(version, _)| **version != 1)
+                .map(|(version, id)| (*version, *id))
+                .collect(),
+            unknown_types: self.unknown_types.iter().cloned().collect(),
         }
     }
 
     /// Hold the state a snapshot saved. Each approval's deadline starts again at its next
     /// first check, so time the monitor was down cannot make it `Unverified`.
     fn restore(&mut self, state: AuditState) {
+        self.rpc_pollers
+            .sui_poller
+            .learn_package_versions(&state.package_versions);
         for sm in state.withdrawals {
             self.pending_withdrawals.insert(sm.wid(), sm);
         }
@@ -329,6 +358,12 @@ impl Auditor {
         }
         self.rpc_pollers.btc_checked_through = state.btc_checked_through;
         self.shown_findings = state.shown_findings;
+        self.unknown_types.extend(
+            state
+                .unknown_types
+                .into_iter()
+                .filter(|(type_name, _)| !knows_later_type(type_name)),
+        );
     }
 
     fn ingest(&mut self, event: MonitorEvent) -> Vec<MonitorFinding> {
@@ -542,6 +577,7 @@ impl Auditor {
         // First, so every later step sees only open machines and a current pool.
         self.gc_and_update_pool();
         self.reload_acknowledgements().await;
+        self.report_unknown_types();
         self.check_utxo_pool_if_due();
         self.check_hbtc_supply().await;
         // These have no order rule.
@@ -727,6 +763,8 @@ mod tests {
             last_deposit_approval: None,
             pause_task: None,
             acknowledged: BTreeSet::new(),
+            ignored_types: BTreeSet::new(),
+            unknown_types: BTreeSet::new(),
             shown_findings: BTreeSet::new(),
             suppression_save_due: false,
         }
@@ -947,6 +985,8 @@ mod tests {
             last_deposit_approval: None,
             pause_task: None,
             acknowledged: BTreeSet::new(),
+            ignored_types: BTreeSet::new(),
+            unknown_types: BTreeSet::new(),
             shown_findings: BTreeSet::new(),
             suppression_save_due: false,
         }
