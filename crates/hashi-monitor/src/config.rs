@@ -21,6 +21,7 @@
 //!   deployment in sui-operations stores that shape verbatim.
 
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -31,6 +32,14 @@ use serde::Deserialize;
 
 use crate::findings::AlertMode;
 use crate::timing::Timing;
+
+const DEFAULT_POOL_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
+const POOL_CHECK_INTERVAL_SECS_RANGE: RangeInclusive<u64> =
+    60 * 60..=DEFAULT_POOL_CHECK_INTERVAL_SECS;
+
+fn default_pool_check_interval_secs() -> u64 {
+    DEFAULT_POOL_CHECK_INTERVAL_SECS
+}
 
 /// Configuration of the continuous monitor.
 #[derive(Clone, Debug, Deserialize)]
@@ -49,6 +58,11 @@ pub struct Config {
     /// The findings that alert. Omit for `strict`, where every finding alerts.
     #[serde(default)]
     pub alert_mode: AlertMode,
+    /// Seconds after a successful UTXO pool check before the next is due, an
+    /// hour to a day. Omit for a day. The check holds the audit task while it
+    /// runs.
+    #[serde(default = "default_pool_check_interval_secs")]
+    pub pool_check_interval_secs: u64,
     /// Configure to allow the monitor to pause the bridge.
     pub pause: Option<PauseConfig>,
 }
@@ -151,7 +165,15 @@ impl Config {
         let mut tree: serde_yaml::Value =
             serde_yaml::from_str(text).context("failed to parse config yaml")?;
         resolve_env_references(&mut tree, "")?;
-        serde_yaml::from_value(tree).context("failed to parse config yaml")
+        let config: Self = serde_yaml::from_value(tree).context("failed to parse config yaml")?;
+        anyhow::ensure!(
+            POOL_CHECK_INTERVAL_SECS_RANGE.contains(&config.pool_check_interval_secs),
+            "pool_check_interval_secs must be from {} to {}, not {}",
+            POOL_CHECK_INTERVAL_SECS_RANGE.start(),
+            POOL_CHECK_INTERVAL_SECS_RANGE.end(),
+            config.pool_check_interval_secs
+        );
+        Ok(config)
     }
 }
 
@@ -222,6 +244,7 @@ impl Config {
                 http_headers: BTreeMap::new(),
             },
             alert_mode: AlertMode::Strict,
+            pool_check_interval_secs: DEFAULT_POOL_CHECK_INTERVAL_SECS,
             pause: None,
         }
     }
@@ -258,6 +281,26 @@ mod tests {
         let yaml = format!("{}\nalert_mode: essential\n", sample_config_yaml());
         let config = Config::from_yaml(&yaml).unwrap();
         assert_eq!(config.alert_mode, AlertMode::Essential);
+    }
+
+    #[test]
+    fn the_pool_check_interval_is_a_day_unless_set_from_an_hour_to_a_day() {
+        let config = Config::from_yaml(&sample_config_yaml()).unwrap();
+        assert_eq!(config.pool_check_interval_secs, 86_400);
+
+        let with_interval = |secs: u64| {
+            format!(
+                "{}\npool_check_interval_secs: {secs}\n",
+                sample_config_yaml()
+            )
+        };
+        let config = Config::from_yaml(&with_interval(3_600)).unwrap();
+        assert_eq!(config.pool_check_interval_secs, 3_600);
+
+        for secs in [3_599, 86_401] {
+            let error = format!("{:#}", Config::from_yaml(&with_interval(secs)).unwrap_err());
+            assert!(error.contains("pool_check_interval_secs"), "{error}");
+        }
     }
 
     #[test]

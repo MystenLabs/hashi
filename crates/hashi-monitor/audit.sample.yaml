@@ -60,6 +60,10 @@ btc:
 # The other findings are then WARN log lines. The README lists both groups.
 # alert_mode: strict
 
+# Seconds after a successful UTXO pool check before the next is due, from
+# 3600 to 86400, the default. See the README before going below a day.
+# pool_check_interval_secs: 86400
+
 # Omit for audit-only operation.
 # pause:
 #   transaction_rpc_url: "https://fullnode.testnet.sui.io:443"

@@ -10,7 +10,7 @@
 //! How it works:
 //! 1. Remove closed state machines, then add their complete flows to the pool.
 //! 2. Check Bitcoin at the first maintenance tick.
-//! 3. Repeat successful checks after `UTXO_CHECK_INTERVAL` seconds.
+//! 3. Repeat successful checks after `pool_check_interval_secs`.
 //! 4. Retry failed checks at the next maintenance tick.
 //!
 //! Assumptions:

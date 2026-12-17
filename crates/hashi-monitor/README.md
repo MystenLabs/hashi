@@ -17,10 +17,10 @@ Move cannot see.
   amount and bridge script, confirmed in time. Move delays the mint after
   the approval, so a finding can come before the mint.
 - **The UTXO pool.** The monitor keeps its own pool of the UTXOs the bridge
-  holds, changed only by Bitcoin facts. It checks each UTXO on Bitcoin once a
-  day, and it checks that the pool backs the hBTC supply on Sui. A deposit
-  with no Sui approval stays in the pool, but only the UTXOs in Move's pool
-  count in the pool value.
+  holds, changed only by Bitcoin facts. It checks each UTXO on Bitcoin, once a
+  day by default, and it checks that the pool backs the hBTC supply on Sui. A
+  deposit with no Sui approval stays in the pool, but only the UTXOs in Move's
+  pool count in the pool value.
 - **The guardian.** Each withdrawal log has a `seq` that the guardian's
   limiter takes once, in order. A repeat, a gap, or a jump is a finding.
 - **Itself.** A source that falls behind, a snapshot that cannot be saved, or
@@ -52,7 +52,7 @@ act on the other findings. They show a delay or a fault that moves no Bitcoin.
 | `DepositUnbacked` | Yes | An approved deposit's outpoint holds no Bitcoin output that pays the approval. `Spent`: the monitor's node or the reference source shows it spent before the mint. `Unverified`: neither source shows an output that pays the approval within 3 minutes after the monitor first checks it. `NotFound`: the monitor's node alone does not find it. |
 | `DepositMismatch` | Yes | Two events of one deposit request disagree: the approval and the Bitcoin payment, the approval and its request, or two requests. |
 | `DepositLate` | Yes | An approved deposit's Bitcoin block is more than 2 hours after the approval. A miner can date a block at most 2 hours ahead, so Hashi approved before Bitcoin confirmed the payment. |
-| `DepositApprovalStalled` | No | At least 2 deposits that look valid have no approval 3 hours after the later of their latest request and their Bitcoin block, and no deposit was approved since. A sanction leaves one valid-looking deposit unapproved, so 1 alone is not a finding. Unapproved deposits are logged as `deposit not approved` at each daily pool check, with the causes the monitor can infer: a wrong amount, a block more than 1 day after the request, or a sanction or withheld approval. |
+| `DepositApprovalStalled` | No | At least 2 deposits that look valid have no approval 3 hours after the later of their latest request and their Bitcoin block, and no deposit was approved since. A sanction leaves one valid-looking deposit unapproved, so 1 alone is not a finding. Unapproved deposits are logged as `deposit not approved` at each pool check, with the causes the monitor can infer: a wrong amount, a block more than 1 day after the request, or a sanction or withheld approval. |
 | `UtxoUnexpectedSpend` | Yes | A pool UTXO was spent outside a Hashi withdrawal. This includes an input of a pending withdrawal that another transaction spent. The monitor asks Bitcoin if the withdrawal's own transaction is in a block. It re-reads that input first, and one back in the UTXO set, as after a reorg, waits for a later tick. |
 | `UtxoOutsideMovePoolSpent` | Yes | A withdrawal spent a UTXO that is not in Move's pool: the pool never held it, or held it as a deposit with no approval. The monitor missed an event, or Move has a fault. |
 | `UtxoOriginConflict` | Yes | A deposit and a withdrawal's change claim one outpoint. Move refuses a request for held change, so an insider or a Move fault is the cause. |
@@ -61,7 +61,7 @@ act on the other findings. They show a delay or a fault that moves no Bitcoin.
 | `GuardianInconsistency` | Yes | Two logs for one `seq`, a missing `seq`, a skip of more than 10 seqs, or a log with an output address that the monitor cannot read. |
 | `GuardianClockSkew` | No | A guardian log's signed time differs from S3's time by more than 30 s. The cause is the guardian's clock or a slow S3 write. |
 | `BtcRpcInconsistency` | Yes | A Bitcoin answer contradicts an earlier one: a lying node or a reorg. |
-| `SourceStale` | Yes | Sui, the guardian, or Bitcoin is checked more than 3 hours behind, no daily pool check succeeded for 27 hours, no hBTC supply or settings read succeeded for 3 hours, or no pause key check succeeded for 3 hours. |
+| `SourceStale` | Yes | Sui, the guardian, or Bitcoin is checked more than 3 hours behind, no pool check succeeded for `pool_check_interval_secs` plus 3 hours, no hBTC supply or settings read succeeded for 3 hours, or no pause key check succeeded for 3 hours. |
 | `SnapshotStale` | Yes | No snapshot save has succeeded for 12 hours. |
 | `PauseKeyUnusable` | Yes | A pause key can't be read, or its address balance can't cover every pause step it may sign. See [Pause key balances](#pause-key-balances). |
 
@@ -132,6 +132,12 @@ complete example.
   [Autopause](#autopause) for how the deposit checks use it.
 - `alert_mode` is optional. It picks the findings that alert: `strict`, the
   default, or `essential`. See [Findings](#findings).
+- `pool_check_interval_secs` is optional: the seconds after a successful
+  pool check before the next is due, from 3600 to 86400, the default. A check
+  holds up the deposit checks, which must judge each approval well before its
+  mint, 10 minutes after the approval by default, so time one on a pool sized
+  for growth before going below a day. Standing findings then repeat sooner;
+  see [Alerting](#alerting).
 - Any string value may be `env:NAME`. The monitor replaces it with the
   environment variable `NAME` at startup.
 - An unknown key is an error.
@@ -206,7 +212,8 @@ One stalled source can then neither pause the bridge nor hide a fake deposit.
 
 Some findings repeat until their cause is fixed. Fix the cause before
 unpausing the bridge, or turn autopause off first, or the monitor pauses it
-again.
+again. A standing `UtxoUnexpectedSpend` repeats at every pool check, so turn
+autopause off before unpausing after one.
 
 ## Alerting
 
@@ -221,6 +228,10 @@ The monitor decides what is wrong. An alerting system needs only these rules:
 4. `time() - hashi_monitor_autopause_last_timestamp_seconds < 3600`: an
    autopause succeeded or failed in the last hour. Each `result` fires on its
    own.
+
+Each pool check repeats its standing findings, and a failing autopause with
+them. With an hourly pool check, use 7200 in rules 1 and 4, or those alerts
+resolve and fire again at each check.
 
 A restart clears the finding metric. The restart reads the events after the
 last save again, so their findings come again.
