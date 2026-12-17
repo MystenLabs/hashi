@@ -22,10 +22,13 @@
 //! 3. The cursor advances through the last checkpoint the node declared
 //!    complete. The transactions of later checkpoints wait for the next poll,
 //!    so a checkpoint is ingested whole.
-//! 4. Only the monitored events and `PackageUpgraded` are decoded, and a
-//!    `PackageUpgraded` adds its version before the events after it are read.
-//!    Each type in a Hashi event's type that a later version defined and this
-//!    release does not know goes to the auditor's unknown types.
+//! 4. Only the monitored events, `PackageUpgraded`, and the creation and
+//!    execution of upgrade, enable and disable proposals are decoded. A
+//!    `PackageUpgraded` adds its version, if new, before the events after it
+//!    are read, and pairs with the oldest unpaired executed upgrade proposal
+//!    before it in its transaction. Each type in a Hashi event's type that a
+//!    later version defined and this release does not know goes to the
+//!    auditor's unknown types.
 //!
 //! Assumptions:
 //! - Each type keeps the address of the package version that defined it.
@@ -35,6 +38,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::VecDeque;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -75,9 +79,13 @@ use crate::findings::MonitorFinding;
 use crate::findings::UnknownTypeUse;
 use crate::keys::HashiBTCKeys;
 use crate::time::utc_timestamp;
+use versions::PROPOSAL_READ_BUDGET;
+use versions::VersionEvent;
+use versions::VersionProposal;
 
 pub mod approval;
 pub mod hbtc_supply;
+pub mod versions;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const PAGE_SIZE: u32 = 1_000;
@@ -207,10 +215,11 @@ pub struct HashiSettings {
     pub deposit_delay_secs: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SettingsRead {
     pub settings: HashiSettings,
     pub version: u64,
+    pub enabled_versions: BTreeSet<u64>,
     pub newest_package: Option<(u64, Address)>,
 }
 
@@ -269,6 +278,13 @@ async fn read_settings_object(
             ),
         },
         version,
+        enabled_versions: hashi
+            .versioning
+            .enabled_versions
+            .contents
+            .iter()
+            .copied()
+            .collect(),
         newest_package: hashi
             .versioning
             .upgrade_cap
@@ -277,12 +293,14 @@ async fn read_settings_object(
     })
 }
 
-/// What one Sui poll read: the events of the new range, and the findings of
-/// events that failed a check.
+/// What one Sui poll read: the events of the new range, the findings of events
+/// that failed a check, the version notices, and what changed the versions.
+#[derive(Default)]
 pub struct SuiPoll {
     pub events: Vec<MonitorEvent>,
     pub findings: Vec<MonitorFinding>,
     pub unknown_types: Vec<(String, UnknownTypeUse)>,
+    pub versions: Vec<VersionEvent>,
 }
 
 pub struct SuiPoller {
@@ -438,9 +456,8 @@ impl SuiPoller {
             return Ok(None);
         };
 
-        let mut events = Vec::with_capacity(scan.transactions.len());
-        let mut findings = Vec::new();
-        let mut unknown_types = Vec::new();
+        let mut poll = SuiPoll::default();
+        let mut proposals = Vec::new();
         for transaction in scan.transactions {
             let checkpoint = transaction
                 .checkpoint
@@ -467,8 +484,12 @@ impl SuiPoller {
                 }
                 None => {}
             }
-            self.parse_transaction(transaction, &mut events, &mut findings, &mut unknown_types)?;
+            self.parse_transaction(transaction, &mut poll, &mut proposals)?;
         }
+        poll.findings.extend(
+            self.version_proposal_notices(proposals, PROPOSAL_READ_BUDGET)
+                .await,
+        );
 
         let scanned_through_timestamp = self.checkpoint_timestamp(completed_checkpoint).await?;
         self.next_checkpoint = completed_checkpoint.saturating_add(1);
@@ -481,15 +502,11 @@ impl SuiPoller {
             completed_checkpoint,
             end_reason = ?scan.end_reason,
             last_read_checkpoint_timestamp = %utc_timestamp(self.last_read_checkpoint_timestamp),
-            events = events.len(),
-            findings = findings.len(),
+            events = poll.events.len(),
+            findings = poll.findings.len(),
             "completed Sui event range"
         );
-        Ok(Some(SuiPoll {
-            events,
-            findings,
-            unknown_types,
-        }))
+        Ok(Some(poll))
     }
 
     /// Verify that the node retains the required history.
@@ -636,16 +653,19 @@ impl SuiPoller {
         )
     }
 
-    /// Parse the monitored events of one transaction into `events`. An event
-    /// that fails a check adds its findings to `findings` instead. A
-    /// `PackageUpgraded` adds its version before the events after it parse.
+    /// Parse the monitored events of one transaction into `poll`. An event
+    /// that fails a check adds its findings instead. A `PackageUpgraded` adds
+    /// its version, if new, before the events after it parse, and pairs with
+    /// the oldest unpaired executed upgrade proposal before it in the
+    /// transaction. Each version proposal created goes to `proposals`, for a
+    /// read after the scan.
     fn parse_transaction(
         &mut self,
         transaction: ExecutedTransaction,
-        events: &mut Vec<MonitorEvent>,
-        findings: &mut Vec<MonitorFinding>,
-        unknown_types: &mut Vec<(String, UnknownTypeUse)>,
+        poll: &mut SuiPoll,
+        proposals: &mut Vec<(Address, VersionProposal)>,
     ) -> anyhow::Result<()> {
+        let checkpoint = transaction.checkpoint;
         let sui_events = transaction
             .events
             .map(|transaction_events| transaction_events.events)
@@ -659,15 +679,45 @@ impl SuiPoller {
             "filtered Sui transaction is missing events"
         );
 
+        let mut upgrade_pairs = VecDeque::new();
         for sui_event in sui_events {
             let (event_type, event) =
                 approval::parse_hashi_event(&self.package_versions, sui_event)?;
-            if let Some(HashiEvent::PackageUpgraded(upgrade)) = &event {
-                self.package_versions
-                    .insert(upgrade.version, upgrade.package);
+            match &event {
+                Some(HashiEvent::PackageUpgraded(upgrade)) => {
+                    if self.package_versions.get(upgrade.version).is_none() {
+                        self.package_versions
+                            .insert(upgrade.version, upgrade.package);
+                    }
+                    poll.versions.push(VersionEvent::Upgraded {
+                        version: upgrade.version,
+                        package: upgrade.package,
+                        pair: upgrade_pairs.pop_front(),
+                    });
+                }
+                Some(HashiEvent::ProposalCreated(created)) => proposals.extend(
+                    VersionProposal::of(&self.package_versions, &created.proposal_type)
+                        .map(|proposal| (created.proposal_id, proposal)),
+                ),
+                Some(HashiEvent::ProposalExecuted(executed)) => {
+                    self.read_executed_proposal(executed, &mut upgrade_pairs, poll)?
+                }
+                _ => {}
             }
-            self.add_unknown_types(&event_type, unknown_types);
-            approval::handle_event(event, &self.hashi_btc_keys, events, findings);
+            self.add_unknown_types(&event_type, &mut poll.unknown_types);
+            approval::handle_event(
+                event,
+                &self.hashi_btc_keys,
+                &mut poll.events,
+                &mut poll.findings,
+            );
+        }
+        if !upgrade_pairs.is_empty() {
+            tracing::warn!(
+                ?checkpoint,
+                unpaired = upgrade_pairs.len(),
+                "an executed upgrade proposal has no PackageUpgraded after it in its transaction"
+            );
         }
         Ok(())
     }
@@ -813,6 +863,7 @@ pub mod tests {
     use super::*;
     use crate::domain::MonitorWithdrawalEvent;
     use crate::domain::WithdrawalEventType;
+    use crate::findings::VersionChange;
     use crate::test_utils::test_hashi_btc_keys;
     use hashi_types::move_types::ConfigValue;
 
@@ -1198,7 +1249,7 @@ pub mod tests {
                 (bag, bag, 0u64, bag, None::<u64>, Vec::<u8>::new()),
                 config,
                 Vec::<(String, ConfigValue)>::new(),
-                (Vec::<u64>::new(), None::<u64>),
+                (vec![1u64], None::<u64>),
                 bag,
                 (bag, bag),
                 bag,
@@ -1245,6 +1296,7 @@ pub mod tests {
                     deposit_delay_secs: 600,
                 },
                 version: 10,
+                enabled_versions: BTreeSet::from([1]),
                 newest_package: None,
             }
         );
@@ -1392,10 +1444,26 @@ pub mod tests {
         checkpoints: PrunedLedger,
         transactions: Vec<ExecutedTransaction>,
         filters: RecordedFilters,
+        proposals: BTreeMap<Address, Bcs>,
     }
 
     #[tonic::async_trait]
     impl LedgerService for ScriptedLedger {
+        async fn get_object(
+            &self,
+            request: tonic::Request<GetObjectRequest>,
+        ) -> Result<tonic::Response<GetObjectResponse>, tonic::Status> {
+            let id: Address = request.into_inner().object_id().parse().unwrap();
+            let contents = self
+                .proposals
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| tonic::Status::not_found("no such object"))?;
+            let mut object = Object::default();
+            object.contents = Some(contents);
+            Ok(tonic::Response::new(GetObjectResponse::new(object)))
+        }
+
         async fn get_service_info(
             &self,
             request: tonic::Request<GetServiceInfoRequest>,
@@ -1483,6 +1551,13 @@ pub mod tests {
     async fn scripted_poller(
         transactions: Vec<ExecutedTransaction>,
     ) -> (SuiPoller, RecordedFilters) {
+        scripted_poller_serving(transactions, BTreeMap::new()).await
+    }
+
+    async fn scripted_poller_serving(
+        transactions: Vec<ExecutedTransaction>,
+        proposals: BTreeMap<Address, Bcs>,
+    ) -> (SuiPoller, RecordedFilters) {
         let filters = RecordedFilters::default();
         let config = serve(ScriptedLedger {
             checkpoints: PrunedLedger {
@@ -1491,6 +1566,7 @@ pub mod tests {
             },
             transactions,
             filters: filters.clone(),
+            proposals,
         })
         .await;
         let poller = SuiPoller::new(&config, test_hashi_btc_keys(), HASHI_OBJECT, 0).unwrap();
@@ -1517,13 +1593,20 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn a_scanned_upgrade_adds_its_package_version() {
+    async fn a_scanned_upgrade_adds_its_package_version_and_a_repeat_keeps_the_first() {
         let upgraded = Address::new([0x22; 32]);
-        let (mut poller, _) = scripted_poller(vec![transaction_at(
-            40,
-            Some(vec![package_upgraded_event(upgraded, 2)]),
-            Some("digest"),
-        )])
+        let (mut poller, _) = scripted_poller(vec![
+            transaction_at(
+                40,
+                Some(vec![package_upgraded_event(upgraded, 2)]),
+                Some("digest"),
+            ),
+            transaction_at(
+                41,
+                Some(vec![package_upgraded_event(Address::new([0x99; 32]), 2)]),
+                Some("digest"),
+            ),
+        ])
         .await;
 
         poller.poll(100).await.unwrap();
@@ -1759,6 +1842,196 @@ pub mod tests {
                     UnknownTypeUse::Parameter
                 ),
             ]
+        );
+    }
+
+    fn event_with(name: String, contents: impl serde::Serialize) -> Event {
+        let mut bcs = Bcs::serialize(&contents).unwrap();
+        bcs.name = Some(name);
+        let mut event = Event::default();
+        event.contents = Some(bcs);
+        event
+    }
+
+    fn proposal_event(event: &str, proposal: &str) -> String {
+        format!("{PACKAGE_ID}::proposal::{event}<{PACKAGE_ID}::{proposal}>")
+    }
+
+    #[tokio::test]
+    async fn an_upgrade_pairs_with_the_executed_proposal_before_it_in_its_transaction() {
+        let (v2, v3) = (Address::new([0x22; 32]), Address::new([0x33; 32]));
+        let executed = event_with(
+            proposal_event("ProposalExecuted", "upgrade::Upgrade"),
+            (Address::new([0x55; 32]), (vec![0xab_u8; 32], false)),
+        );
+        let (mut poller, _) = scripted_poller(vec![transaction_at(
+            40,
+            Some(vec![
+                package_upgraded_event(v2, 2),
+                executed,
+                package_upgraded_event(v3, 3),
+            ]),
+            Some("digest"),
+        )])
+        .await;
+
+        let poll = poller.poll(100).await.unwrap().unwrap();
+
+        assert_eq!(
+            poll.versions,
+            vec![
+                VersionEvent::Upgraded {
+                    version: 2,
+                    package: v2,
+                    pair: None,
+                },
+                VersionEvent::Upgraded {
+                    version: 3,
+                    package: v3,
+                    pair: Some((format!("0x{}", "ab".repeat(32)), false)),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_executed_enable_is_recorded_and_an_executed_disable_is_a_notice() {
+        let (enabling, disabling) = (Address::new([0x55; 32]), Address::new([0x66; 32]));
+        let (mut poller, _) = scripted_poller(vec![transaction_at(
+            40,
+            Some(vec![
+                event_with(
+                    proposal_event("ProposalExecuted", "enable_version::EnableVersion"),
+                    (enabling, 5u64),
+                ),
+                event_with(
+                    proposal_event("ProposalExecuted", "disable_version::DisableVersion"),
+                    (disabling, 1u64),
+                ),
+            ]),
+            Some("digest"),
+        )])
+        .await;
+
+        let poll = poller.poll(100).await.unwrap().unwrap();
+
+        assert_eq!(
+            poll.versions,
+            vec![VersionEvent::Enabled {
+                proposal_id: enabling,
+                version: 5,
+            }]
+        );
+        assert_eq!(
+            poll.findings,
+            vec![MonitorFinding::VersionDisabled {
+                proposal_id: disabling,
+                version: 1,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_version_proposal_notice_reads_its_payload_and_an_unreadable_one_stays_unread() {
+        let (upgrade, enable) = (Address::new([0x55; 32]), Address::new([0x66; 32]));
+        let (mut poller, _) = scripted_poller_serving(
+            vec![transaction_at(
+                40,
+                Some(vec![
+                    event_with(
+                        proposal_event("ProposalCreated", "upgrade::Upgrade"),
+                        (upgrade, 0u64),
+                    ),
+                    event_with(
+                        proposal_event("ProposalCreated", "enable_version::EnableVersion"),
+                        (enable, 0u64),
+                    ),
+                ]),
+                Some("digest"),
+            )],
+            BTreeMap::from([(upgrade, upgrade_proposal(upgrade))]),
+        )
+        .await;
+
+        let poll = poller.poll(100).await.unwrap().unwrap();
+
+        assert_eq!(
+            poll.findings,
+            vec![
+                MonitorFinding::UpgradeProposed {
+                    proposal_id: upgrade,
+                    digest: Some(format!("0x{}", "cd".repeat(32))),
+                    exclusive: Some(true),
+                },
+                MonitorFinding::VersionChangeProposed {
+                    proposal_id: enable,
+                    change: VersionChange::Enable,
+                    version: None,
+                },
+            ]
+        );
+    }
+
+    fn upgrade_proposal(id: Address) -> Bcs {
+        Bcs::serialize(&(
+            id,
+            Address::ZERO,
+            Vec::<Address>::new(),
+            0u64,
+            0u64,
+            None::<u64>,
+            Vec::<(String, String)>::new(),
+            (vec![0xcd_u8; 32], true),
+        ))
+        .unwrap()
+    }
+
+    #[derive(Clone)]
+    struct HangingLedger;
+
+    #[tonic::async_trait]
+    impl LedgerService for HangingLedger {
+        async fn get_object(
+            &self,
+            _request: tonic::Request<GetObjectRequest>,
+        ) -> Result<tonic::Response<GetObjectResponse>, tonic::Status> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_proposal_read_stops_at_the_budget() {
+        let proposal = Address::new([0x55; 32]);
+        let unread = vec![MonitorFinding::UpgradeProposed {
+            proposal_id: proposal,
+            digest: None,
+            exclusive: None,
+        }];
+        let mut hanging = poller_for(HangingLedger).await;
+        let started = std::time::Instant::now();
+
+        let notices = hanging
+            .version_proposal_notices(
+                vec![(proposal, VersionProposal::Upgrade)],
+                Duration::from_millis(100),
+            )
+            .await;
+
+        assert_eq!(notices, unread);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let (mut readable, _) = scripted_poller_serving(
+            vec![],
+            BTreeMap::from([(proposal, upgrade_proposal(proposal))]),
+        )
+        .await;
+        assert_eq!(
+            readable
+                .version_proposal_notices(
+                    vec![(proposal, VersionProposal::Upgrade)],
+                    Duration::ZERO
+                )
+                .await,
+            unread
         );
     }
 }

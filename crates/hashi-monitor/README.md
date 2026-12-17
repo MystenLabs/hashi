@@ -42,7 +42,8 @@ A finding that does not alert is a WARN log line `monitor finding`, and it
 does not set the metric.
 
 Every operator must act on an essential finding. It shows a loss of Bitcoin
-backing, a broken protocol rule, or a check or a pause that cannot run. An event that
+backing, a broken protocol rule, a check or a pause that cannot run, or package
+code or version policy the operator has not checked. An event that
 comes before the event it depends on breaks a rule. A warning shows a delay or
 a fault that moves no Bitcoin. A notice tells of a change and needs no action.
 
@@ -68,6 +69,13 @@ a fault that moves no Bitcoin. A notice tells of a change and needs no action.
 | `PauseKeyUnusable` | Essential | A pause key can't be read, or its address balance can't cover every pause step it may sign. See [Pause key balances](#pause-key-balances). |
 | `AcknowledgementFileUnreadable` | Warning | The acknowledgement file can't be read or parsed. The last list read since startup stays in use. |
 | `UnknownType` | Essential | A later Hashi package version added a type this release does not know: an event type, a proposal type, or another event's type parameter. It repeats every 5 minutes until a release knows it or, unless it comes from an event of the `proposal` module, the acknowledgement file ignores it. |
+| `UpgradeProposed` | Notice | A package upgrade was proposed, with its digest and `exclusive` flag, or `unread`. |
+| `VersionChangeProposed` | Notice | Enabling or disabling a package version was proposed. |
+| `VersionDisabled` | Notice | A proposal disabled a package version. |
+| `UpgradeUnlisted` | Essential | An executed upgrade whose digest and `exclusive` flag aren't under `upgrades`. |
+| `UpgradeWithoutProposal` | Essential | A package upgrade without its upgrade proposal. |
+| `VersionEnabled` | Essential | A proposal enabled a retired or unpublished package version. |
+| `VersionNotRebuilt` | Essential | An enabled package version not yet acknowledged as rebuilt. |
 
 ### Acknowledging a finding
 
@@ -100,6 +108,21 @@ ignored_types:
   - "<address>::<module>::<Name>"
 ```
 
+The essential version findings repeat every 5 minutes. Acknowledge
+`UpgradeWithoutProposal` and `VersionNotRebuilt` by version once you have
+rebuilt it, and `VersionEnabled` by `<proposal id>:<version>` once you know
+why. An `UpgradeUnlisted` clears only when `upgrades` lists its pair: the
+rebuilt digest and the `exclusive` flag our release notes give. That also
+covers the version it added. Quote each subject, in one `acknowledgements` list:
+
+```yaml
+acknowledgements:
+  - {kind: VersionNotRebuilt, subject: "1"}
+  - {kind: VersionEnabled, subject: "<proposal id>:<version>"}
+upgrades:
+  - {digest: "0x<64 hex digits>", exclusive: false}
+```
+
 ## Running the monitor
 
 You need:
@@ -129,8 +152,8 @@ cargo run -p hashi-monitor -- \
   `snapshot.json` in the bucket:
   the position of each source, every open flow, the deposit approvals still
   being checked, when the last full Bitcoin pass ran, which findings that can
-  be acknowledged have shown, the Hashi package versions and unknown types
-  learned, and the UTXO pool.
+  be acknowledged have shown, the Hashi package versions, unknown types and
+  version changes learned, and the UTXO pool.
 - A restart continues from the snapshot. It reads no event twice and skips
   none.
 - The first run has no snapshot. It starts at the bridge's genesis with an

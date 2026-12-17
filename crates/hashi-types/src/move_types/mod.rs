@@ -973,10 +973,20 @@ pub struct EnableVersion {
     pub version: u64,
 }
 
+impl MoveType for EnableVersion {
+    const MODULE: &'static str = "enable_version";
+    const NAME: &'static str = "EnableVersion";
+}
+
 /// Rust version of the Move hashi::disable_version::DisableVersion type.
 #[derive(Debug, Clone, serde_derive::Deserialize, serde_derive::Serialize)]
 pub struct DisableVersion {
     pub version: u64,
+}
+
+impl MoveType for DisableVersion {
+    const MODULE: &'static str = "disable_version";
+    const NAME: &'static str = "DisableVersion";
 }
 
 /// Rust version of the Move hashi::upgrade::Upgrade type.
@@ -984,6 +994,11 @@ pub struct DisableVersion {
 pub struct Upgrade {
     pub digest: Vec<u8>,
     pub exclusive: bool,
+}
+
+impl MoveType for Upgrade {
+    const MODULE: &'static str = "upgrade";
+    const NAME: &'static str = "Upgrade";
 }
 
 /// Rust version of the Move hashi::emergency_pause::EmergencyPause type.

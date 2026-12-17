@@ -7,6 +7,7 @@ use std::path::Path;
 use anyhow::Context;
 use bitcoin::OutPoint;
 use serde::Deserialize;
+use sui_sdk_types::Address;
 use sui_sdk_types::StructTag;
 
 use super::Auditor;
@@ -21,6 +22,15 @@ struct AcknowledgementFile {
     acknowledgements: Vec<AcknowledgementEntry>,
     #[serde(default)]
     ignored_types: Vec<String>,
+    #[serde(default)]
+    upgrades: Vec<UpgradeEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpgradeEntry {
+    digest: String,
+    exclusive: bool,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -28,6 +38,8 @@ pub(super) struct AcknowledgementList {
     pub(super) acknowledged: BTreeSet<FindingIdentity>,
     /// Types of later package versions, in Sui's canonical form.
     pub(super) ignored_types: BTreeSet<String>,
+    /// The upgrade pairs a runner rebuilt, as (digest, exclusive).
+    pub(super) upgrades: BTreeSet<(String, bool)>,
 }
 
 #[derive(Deserialize)]
@@ -48,15 +60,18 @@ impl Auditor {
             Ok(list) => {
                 if list.acknowledged != self.acknowledged
                     || list.ignored_types != self.ignored_types
+                    || list.upgrades != self.listed_upgrades
                 {
                     tracing::info!(
                         entries = list.acknowledged.len(),
                         ignored_types = list.ignored_types.len(),
+                        upgrades = list.upgrades.len(),
                         path = %path.display(),
                         "read the acknowledgement file"
                     );
                     self.acknowledged = list.acknowledged;
                     self.ignored_types = list.ignored_types;
+                    self.listed_upgrades = list.upgrades;
                 }
             }
             Err(error) => {
@@ -144,7 +159,23 @@ fn parse_acknowledgements(text: &str) -> anyhow::Result<AcknowledgementList> {
             .iter()
             .map(|name| canonical_type(name))
             .collect::<anyhow::Result<_>>()?,
+        upgrades: file
+            .upgrades
+            .iter()
+            .map(|entry| Ok((canonical_digest(&entry.digest)?, entry.exclusive)))
+            .collect::<anyhow::Result<_>>()?,
     })
+}
+
+fn canonical_digest(digest: &str) -> anyhow::Result<String> {
+    let bytes = hex::decode(digest.strip_prefix("0x").unwrap_or(digest))
+        .with_context(|| format!("upgrade digest {digest}: not hex"))?;
+    anyhow::ensure!(
+        bytes.len() == 32,
+        "upgrade digest {digest}: {} bytes, not 32",
+        bytes.len()
+    );
+    Ok(format!("0x{}", hex::encode(bytes)))
 }
 
 fn canonical_type(name: &str) -> anyhow::Result<String> {
@@ -172,6 +203,34 @@ fn canonical(entry: AcknowledgementEntry) -> anyhow::Result<FindingIdentity> {
                 .with_context(|| format!("{identity}: the subject is not an outpoint"))?;
             Ok(FindingIdentity {
                 subject: outpoint.to_string(),
+                ..identity
+            })
+        }
+        ("UpgradeWithoutProposal", None) | ("VersionNotRebuilt", None) => {
+            let version: u64 = identity
+                .subject
+                .parse()
+                .with_context(|| format!("{identity}: the subject is not a version"))?;
+            Ok(FindingIdentity {
+                subject: version.to_string(),
+                ..identity
+            })
+        }
+        ("VersionEnabled", None) => {
+            let (proposal_id, version) = identity
+                .subject
+                .split_once(':')
+                .and_then(|(proposal_id, version)| {
+                    Some((
+                        proposal_id.parse::<Address>().ok()?,
+                        version.parse::<u64>().ok()?,
+                    ))
+                })
+                .with_context(|| {
+                    format!("{identity}: the subject is not <proposal id>:<version>")
+                })?;
+            Ok(FindingIdentity {
+                subject: format!("{proposal_id}:{version}"),
                 ..identity
             })
         }
@@ -439,5 +498,52 @@ mod tests {
                 "{entry}"
             );
         }
+    }
+
+    #[test]
+    fn upgrades_read_as_canonical_pairs_of_32_byte_digests() {
+        let text = format!(
+            "upgrades:\n  - {{digest: \"0x{}\", exclusive: true}}\n  - {{digest: \"{}\", exclusive: false}}\n",
+            "AB".repeat(32),
+            "cd".repeat(32)
+        );
+        assert_eq!(
+            parse_acknowledgements(&text).unwrap().upgrades,
+            BTreeSet::from([
+                (format!("0x{}", "ab".repeat(32)), true),
+                (format!("0x{}", "cd".repeat(32)), false),
+            ])
+        );
+        for digest in ["ab".repeat(31), "not hex".to_string()] {
+            let text = format!("upgrades:\n  - {{digest: \"{digest}\", exclusive: true}}\n");
+            assert!(parse_acknowledgements(&text).is_err(), "{digest}");
+        }
+    }
+
+    #[test]
+    fn version_findings_are_acknowledged_by_version_or_proposal_and_an_upgrade_is_not() {
+        let proposal_id: Address = "0x44".parse().unwrap();
+        let text = "acknowledgements:\n  - {kind: VersionNotRebuilt, subject: \"02\"}\n  - {kind: UpgradeWithoutProposal, subject: \"3\"}\n  - {kind: VersionEnabled, subject: \"0x44:4\"}\n";
+        let findings = [
+            MonitorFinding::VersionNotRebuilt { version: 2 },
+            MonitorFinding::UpgradeWithoutProposal {
+                version: 3,
+                package: Address::ZERO,
+            },
+            MonitorFinding::VersionEnabled {
+                proposal_id,
+                version: 4,
+            },
+        ];
+
+        assert_eq!(
+            parse_acknowledgements(text).unwrap().acknowledged,
+            findings
+                .iter()
+                .filter_map(MonitorFinding::identity)
+                .collect()
+        );
+        let unlisted = "acknowledgements:\n  - {kind: UpgradeUnlisted, subject: \"2\"}\n";
+        assert!(parse_acknowledgements(unlisted).is_err());
     }
 }
