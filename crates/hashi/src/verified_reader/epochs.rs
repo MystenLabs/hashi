@@ -5,13 +5,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Context;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tracing::Instrument;
 
 use super::VerificationMode;
 use super::range::ClockEpoch;
+use super::range::ClockState;
 use super::range::CommitteeRange;
 use super::ratchet::SummarySource;
 use super::ratchet::verify_next_epoch;
@@ -21,6 +21,7 @@ const FETCH_RETRY: Duration = Duration::from_secs(30);
 const FETCH_DEADLINE: Duration = Duration::from_secs(60);
 const BOUNDARY_LAG: Duration = Duration::from_secs(120);
 const LOG_EVERY: Duration = Duration::from_secs(600);
+const MAX_HELD: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EpochRead {
@@ -44,7 +45,19 @@ pub struct VerifiedEpochs<S = sui_rpc::Client> {
     mode: VerificationMode,
     metrics: Option<Arc<Metrics>>,
     on_demand: Mutex<OnDemand<S>>,
+    held: parking_lot::Mutex<Held>,
     logged: parking_lot::Mutex<HashMap<&'static str, Instant>>,
+}
+
+#[derive(Default)]
+struct Held {
+    observations: Vec<Observation>,
+    draining: bool,
+}
+
+enum Observation {
+    Read { read: EpochRead, endpoint: u64 },
+    Window { start: u64, described: String },
 }
 
 struct OnDemand<S> {
@@ -67,6 +80,7 @@ impl<S: SummarySource + 'static> VerifiedEpochs<S> {
                 sources,
                 failed: None,
             }),
+            held: parking_lot::Mutex::new(Held::default()),
             logged: parking_lot::Mutex::new(HashMap::new()),
         }
     }
@@ -90,38 +104,95 @@ impl<S: SummarySource + 'static> VerifiedEpochs<S> {
                 Err(self.range.newest_epoch())
             }
             VerificationMode::Shadow => {
-                if self.range.clock_epoch().is_some() {
-                    let this = Arc::clone(self);
-                    tokio::spawn(
-                        async move {
-                            if !this.covers(start).await {
-                                this.count_late_window();
-                                this.settle_window(start, deadline, &described).await;
-                            }
-                        }
-                        .in_current_span(),
-                    );
+                match self.range.clock_state() {
+                    ClockState::Running(_) => self.check_window(start, deadline, described),
+                    ClockState::Starting => self.hold(Observation::Window { start, described }),
+                    ClockState::Stopped => {}
                 }
                 Ok(())
             }
         }
     }
 
-    pub fn epoch(self: &Arc<Self>, read: EpochRead, endpoint: u64) -> anyhow::Result<u64> {
-        let clock = self.range.clock_epoch();
-        if let Some(clock) = clock
-            && !(clock.epoch..=self.range.newest_epoch()).contains(&endpoint)
-        {
+    fn check_window(self: &Arc<Self>, start: u64, deadline: Instant, described: String) {
+        let this = Arc::clone(self);
+        tokio::spawn(
+            async move {
+                if !this.covers(start).await {
+                    this.count_late_window();
+                    this.settle_window(start, deadline, &described).await;
+                }
+            }
+            .in_current_span(),
+        );
+    }
+
+    pub async fn epoch(self: &Arc<Self>, read: EpochRead, endpoint: u64) -> anyhow::Result<u64> {
+        match self.range.clock_state() {
+            ClockState::Running(clock) => self.check(read, endpoint, clock),
+            ClockState::Starting => self.hold(Observation::Read { read, endpoint }),
+            ClockState::Stopped => {}
+        }
+        match self.mode {
+            VerificationMode::Shadow => Ok(endpoint),
+            VerificationMode::Enforce => self.verified_epoch(endpoint).await,
+        }
+    }
+
+    async fn verified_epoch(&self, endpoint: u64) -> anyhow::Result<u64> {
+        match self.range.clock_state() {
+            ClockState::Running(_) => {}
+            ClockState::Starting => anyhow::bail!("no verified Sui epoch yet"),
+            ClockState::Stopped => anyhow::bail!("Sui checkpoint verification has stopped"),
+        }
+        anyhow::ensure!(
+            self.covers(endpoint).await,
+            "the endpoint is in Sui epoch {endpoint}, but verified committees reach only epoch {}",
+            self.range.newest_epoch()
+        );
+        Ok(self.range.newest_epoch())
+    }
+
+    fn check(self: &Arc<Self>, read: EpochRead, endpoint: u64, clock: ClockEpoch) {
+        if !(clock.epoch..=self.range.newest_epoch()).contains(&endpoint) {
             let this = Arc::clone(self);
             tokio::spawn(
                 async move { this.compare(read, endpoint, clock).await }.in_current_span(),
             );
         }
-        match self.mode {
-            VerificationMode::Shadow => Ok(endpoint),
-            VerificationMode::Enforce => clock
-                .map(|clock| clock.epoch)
-                .context("no verified Sui epoch yet"),
+    }
+
+    fn hold(self: &Arc<Self>, observation: Observation) {
+        let mut held = self.held.lock();
+        if held.observations.len() < MAX_HELD {
+            held.observations.push(observation);
+        }
+        if !held.draining {
+            held.draining = true;
+            let this = Arc::clone(self);
+            tokio::spawn(async move { this.drain_held().await }.in_current_span());
+        }
+    }
+
+    async fn drain_held(self: Arc<Self>) {
+        self.range
+            .wait_until(|range| range.clock_state() != ClockState::Starting)
+            .await;
+        let observations = {
+            let mut held = self.held.lock();
+            held.draining = false;
+            std::mem::take(&mut held.observations)
+        };
+        let ClockState::Running(clock) = self.range.clock_state() else {
+            return;
+        };
+        for observation in observations {
+            match observation {
+                Observation::Read { read, endpoint } => self.check(read, endpoint, clock),
+                Observation::Window { start, described } => {
+                    self.check_window(start, Instant::now() + BOUNDARY_LAG, described)
+                }
+            }
         }
     }
 
@@ -148,7 +219,7 @@ impl<S: SummarySource + 'static> VerifiedEpochs<S> {
     async fn covers(&self, start: u64) -> bool {
         let held = self.range.newest_epoch();
         if start == held.saturating_add(1) {
-            self.fetch_next(held).await;
+            self.fetch_next(held, None).await;
         }
         start <= self.range.newest_epoch()
     }
@@ -160,20 +231,31 @@ impl<S: SummarySource + 'static> VerifiedEpochs<S> {
     }
 
     async fn settles(&self, epoch: u64, deadline: Instant) -> bool {
-        loop {
-            let held = self.range.newest_epoch();
-            if epoch <= held || self.range.clock_epoch().is_none() {
-                return true;
+        let settled = || epoch <= self.range.newest_epoch() || self.range.clock_epoch().is_none();
+        let settling = async {
+            loop {
+                if settled() {
+                    return true;
+                }
+                let held = self.range.newest_epoch();
+                if epoch > held.saturating_add(1) {
+                    return false;
+                }
+                self.fetch_next(held, Some(deadline)).await;
+                if settled() {
+                    return true;
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(FETCH_RETRY) => {}
+                    () = self.range.wait_until(|range| {
+                        epoch <= range.newest_epoch() || range.clock_epoch().is_none()
+                    }) => {}
+                }
             }
-            if epoch > held.saturating_add(1) || Instant::now() >= deadline {
-                return false;
-            }
-            self.fetch_next(held).await;
-            if epoch <= self.range.newest_epoch() {
-                return true;
-            }
-            tokio::time::sleep_until(deadline.min(Instant::now() + FETCH_RETRY)).await;
-        }
+        };
+        tokio::time::timeout_at(deadline, settling)
+            .await
+            .unwrap_or_else(|_| settled())
     }
 
     fn count_late_window(&self) {
@@ -191,7 +273,14 @@ impl<S: SummarySource + 'static> VerifiedEpochs<S> {
         });
     }
 
-    async fn fetch_next(&self, ended: u64) {
+    async fn fetch_next(&self, ended: u64, deadline: Option<Instant>) {
+        tokio::select! {
+            () = self.try_fetch_next(ended, deadline) => {}
+            () = self.range.wait_until(|range| range.newest_epoch() > ended) => {}
+        }
+    }
+
+    async fn try_fetch_next(&self, ended: u64, deadline: Option<Instant>) {
         let mut on_demand = self.on_demand.lock().await;
         if self.range.newest_epoch() != ended
             || on_demand
@@ -201,12 +290,12 @@ impl<S: SummarySource + 'static> VerifiedEpochs<S> {
             return;
         }
         let OnDemand { sources, failed } = &mut *on_demand;
-        let fetched = tokio::time::timeout(
-            FETCH_DEADLINE,
-            verify_next_epoch(sources, &self.range, ended),
-        )
-        .await
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer in {FETCH_DEADLINE:?}")));
+        let limit = Instant::now() + FETCH_DEADLINE;
+        let until = deadline.map_or(limit, |deadline| deadline.min(limit));
+        let fetched =
+            tokio::time::timeout_at(until, verify_next_epoch(sources, &self.range, ended)).await;
+        let cut_short = fetched.is_err() && until < limit;
+        let fetched = fetched.unwrap_or_else(|_| Err(anyhow::anyhow!("no answer in time")));
         if let Some(metrics) = &self.metrics {
             metrics
                 .sui_next_epoch_fetches_total
@@ -223,7 +312,9 @@ impl<S: SummarySource + 'static> VerifiedEpochs<S> {
                 tracing::info!(epoch, "Verified the next Sui epoch's committee on demand");
             }
             Err(error) => {
-                *failed = Some((ended, Instant::now()));
+                if !cut_short {
+                    *failed = Some((ended, Instant::now()));
+                }
                 self.warn_at_most_every("fetch", || {
                     format!(
                         "No verified committee for the Sui epoch after {ended}: {error:#}. Further \
@@ -265,6 +356,7 @@ impl<S: SummarySource + 'static> VerifiedEpochs<S> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::collections::BTreeSet;
 
     use super::super::CheckpointVerifier;
     use super::super::range::committee_verifier;
@@ -283,9 +375,25 @@ mod tests {
         Arc<VerifiedEpochs<Source>>,
         Arc<Metrics>,
     ) {
-        let range = Arc::new(CommitteeRange::new(committee(5, &key(1))).unwrap());
+        let (range, epochs, metrics) = unstarted(mode, sources);
         range.advance_clock(5);
+        (range, epochs, metrics)
+    }
+
+    fn unstarted(
+        mode: VerificationMode,
+        sources: Vec<Source>,
+    ) -> (
+        Arc<CommitteeRange>,
+        Arc<VerifiedEpochs<Source>>,
+        Arc<Metrics>,
+    ) {
         let metrics = Arc::new(Metrics::new(&prometheus::Registry::new()));
+        let range = Arc::new(
+            CommitteeRange::new(committee(5, &key(1)))
+                .unwrap()
+                .with_metrics(Arc::clone(&metrics)),
+        );
         let epochs = Arc::new(VerifiedEpochs::new(
             Arc::clone(&range),
             mode,
@@ -328,7 +436,52 @@ mod tests {
         let_spawned_tasks_run().await;
         assert_eq!(range.clock_epoch().map(|clock| clock.epoch), Some(5));
         assert_eq!(range.newest_epoch(), 6);
+        assert_eq!(metrics.sui_verified_committee_epoch.get(), 6);
         assert_eq!(disagreements(&metrics, EpochRead::WindowStart), 1);
+        assert_eq!(metrics.sui_late_window_starts_total.get(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_enforced_window_proceeds_once_the_range_reaches_it() {
+        let slow = Source {
+            delay: Duration::from_secs(50),
+            ..ending_epoch_5()
+        };
+        let (range, epochs, _) = epochs(VerificationMode::Enforce, vec![slow]);
+        let starting = tokio::spawn({
+            let epochs = Arc::clone(&epochs);
+            async move { epochs.window_start(6, "a transaction".into()).await }
+        });
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        range.insert(committee_verifier(committee(6, &key(2))).unwrap());
+
+        let started = tokio::time::timeout(Duration::from_secs(1), starting).await;
+        assert_eq!(started.unwrap().unwrap(), Ok(()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_window_whose_fetch_outlasts_the_boundarys_lag_is_counted_without_backing_off() {
+        let late = Source {
+            delay: Duration::from_secs(25),
+            failing_once: BTreeSet::from([100]),
+            ..ending_epoch_5()
+        };
+        let (_, epochs, metrics) = epochs(VerificationMode::Shadow, vec![late]);
+        let fetches = |result: &str| {
+            metrics
+                .sui_next_epoch_fetches_total
+                .with_label_values(&[result])
+                .get()
+        };
+
+        assert_eq!(epochs.window_start(6, "a transaction".into()).await, Ok(()));
+        tokio::time::sleep(BOUNDARY_LAG + Duration::from_secs(1)).await;
+        assert_eq!(disagreements(&metrics, EpochRead::WindowStart), 1);
+        assert_eq!(fetches("failed"), 2);
+        assert_eq!(epochs.window_start(6, "a transaction".into()).await, Ok(()));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+
+        assert_eq!(fetches("verified"), 1);
         assert_eq!(metrics.sui_late_window_starts_total.get(), 1);
     }
 
@@ -337,7 +490,7 @@ mod tests {
         let (_, epochs, metrics) = epochs(VerificationMode::Shadow, vec![]);
 
         assert_eq!(epochs.window_start(9, "a transaction".into()).await, Ok(()));
-        assert_eq!(epochs.epoch(EpochRead::ValidatorTx, 9).unwrap(), 9);
+        assert_eq!(epochs.epoch(EpochRead::ValidatorTx, 9).await.unwrap(), 9);
         let_spawned_tasks_run().await;
 
         assert_eq!(disagreements(&metrics, EpochRead::WindowStart), 1);
@@ -345,12 +498,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enforcing_reads_take_the_verified_clock_epoch() {
-        let (_, epochs, metrics) = epochs(VerificationMode::Enforce, vec![]);
+    async fn an_enforcing_read_returns_the_readers_epoch_once_it_covers_the_endpoints() {
+        let (range, epochs, _) = epochs(VerificationMode::Enforce, vec![ending_epoch_5()]);
 
-        assert_eq!(epochs.epoch(EpochRead::NextReconfigEpoch, 9).unwrap(), 5);
+        assert_eq!(epochs.epoch(EpochRead::ValidatorTx, 6).await.unwrap(), 6);
+        assert_eq!(range.clock_epoch().map(|clock| clock.epoch), Some(5));
+        assert_eq!(
+            epochs.epoch(EpochRead::NextReconfigEpoch, 5).await.unwrap(),
+            6
+        );
+        assert!(epochs.epoch(EpochRead::NextReconfigEpoch, 8).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_read_before_the_first_verified_checkpoint_is_compared_once_it_arrives() {
+        let (range, epochs, metrics) = unstarted(VerificationMode::Shadow, vec![]);
+
+        assert_eq!(epochs.epoch(EpochRead::ValidatorTx, 9).await.unwrap(), 9);
         let_spawned_tasks_run().await;
-        assert_eq!(disagreements(&metrics, EpochRead::NextReconfigEpoch), 1);
+        assert_eq!(disagreements(&metrics, EpochRead::ValidatorTx), 0);
+        range.advance_clock(5);
+        let_spawned_tasks_run().await;
+
+        assert_eq!(disagreements(&metrics, EpochRead::ValidatorTx), 1);
+    }
+
+    #[tokio::test]
+    async fn a_window_before_the_first_verified_checkpoint_is_checked_once_it_arrives() {
+        let (range, epochs, metrics) = unstarted(VerificationMode::Shadow, vec![]);
+
+        assert_eq!(epochs.window_start(9, "a transaction".into()).await, Ok(()));
+        let_spawned_tasks_run().await;
+        assert_eq!(metrics.sui_late_window_starts_total.get(), 0);
+        range.advance_clock(5);
+        let_spawned_tasks_run().await;
+
+        assert_eq!(metrics.sui_late_window_starts_total.get(), 1);
+        assert_eq!(disagreements(&metrics, EpochRead::WindowStart), 1);
+    }
+
+    #[tokio::test]
+    async fn a_read_held_until_the_verifier_stops_is_never_compared() {
+        let (range, epochs, metrics) = unstarted(VerificationMode::Shadow, vec![]);
+
+        assert_eq!(epochs.epoch(EpochRead::ValidatorTx, 9).await.unwrap(), 9);
+        drop(CheckpointVerifier::<Source>::with_range(
+            Arc::clone(&range),
+            vec![],
+        ));
+        let_spawned_tasks_run().await;
+        range.advance_clock(5);
+        let_spawned_tasks_run().await;
+
+        assert_eq!(disagreements(&metrics, EpochRead::ValidatorTx), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -418,7 +618,7 @@ mod tests {
         ));
 
         assert_eq!(epochs.window_start(9, "a transaction".into()).await, Ok(()));
-        assert_eq!(epochs.epoch(EpochRead::ValidatorTx, 9).unwrap(), 9);
+        assert_eq!(epochs.epoch(EpochRead::ValidatorTx, 9).await.unwrap(), 9);
         let_spawned_tasks_run().await;
 
         assert_eq!(range.clock_epoch(), None);

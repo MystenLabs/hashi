@@ -12,17 +12,28 @@ use parking_lot::Mutex;
 use parking_lot::RwLock;
 use sui_crypto::bls12381::ValidatorCommitteeSignatureVerifier;
 use sui_sdk_types::ValidatorCommittee;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::db::Database;
+use crate::metrics::Metrics;
 
 const TOTAL_VOTING_POWER: u64 = 10_000;
 const COMMITTEE_CACHE_VERSION: u8 = 1;
 
 pub struct CommitteeRange {
     committees: RwLock<BTreeMap<u64, Arc<ValidatorCommitteeSignatureVerifier>>>,
-    clock: Mutex<Option<ClockEpoch>>,
+    clock: Mutex<ClockState>,
+    changed: watch::Sender<()>,
     store: Option<Store>,
+    metrics: Option<Arc<Metrics>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockState {
+    Starting,
+    Running(ClockEpoch),
+    Stopped,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,22 +79,33 @@ impl CommitteeRange {
         check_anchor(&anchor)?;
         let anchor_epoch = anchor.epoch;
         let anchor = committee_verifier(anchor)?;
-        let committees = match stored.keys().next_back() {
+        let committees = match stored.keys().next_back().copied() {
             Some(newest) => {
                 tracing::info!(
                     newest,
                     anchor = anchor_epoch,
                     "Resuming Sui checkpoint verification from stored committees"
                 );
+                let mut stored = stored;
+                if newest == anchor_epoch.saturating_add(1) {
+                    stored.insert(anchor_epoch, Arc::new(anchor));
+                }
                 stored
             }
             None => BTreeMap::from([(anchor_epoch, Arc::new(anchor))]),
         };
         Ok(Self {
             committees: RwLock::new(committees),
-            clock: Mutex::new(None),
+            clock: Mutex::new(ClockState::Starting),
+            changed: watch::Sender::new(()),
             store,
+            metrics: None,
         })
+    }
+
+    pub fn with_metrics(mut self, metrics: Arc<Metrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     pub fn newest_epoch(&self) -> u64 {
@@ -102,20 +124,39 @@ impl CommitteeRange {
     }
 
     pub fn clock_epoch(&self) -> Option<ClockEpoch> {
+        match *self.clock.lock() {
+            ClockState::Running(clock) => Some(clock),
+            ClockState::Starting | ClockState::Stopped => None,
+        }
+    }
+
+    pub(super) fn clock_state(&self) -> ClockState {
         *self.clock.lock()
     }
 
     pub(super) fn clear_clock(&self) {
-        *self.clock.lock() = None;
+        *self.clock.lock() = ClockState::Stopped;
+        self.changed.send_replace(());
     }
 
     pub(super) fn advance_clock(&self, epoch: u64) {
         let mut clock = self.clock.lock();
-        if clock.is_none_or(|clock| clock.epoch != epoch) {
-            *clock = Some(ClockEpoch {
+        if !matches!(*clock, ClockState::Running(running) if running.epoch == epoch) {
+            *clock = ClockState::Running(ClockEpoch {
                 epoch,
                 since: Instant::now(),
             });
+            drop(clock);
+            self.changed.send_replace(());
+        }
+    }
+
+    pub(super) async fn wait_until(&self, ready: impl Fn(&Self) -> bool) {
+        let mut changed = self.changed.subscribe();
+        while !ready(self) {
+            if changed.changed().await.is_err() {
+                return;
+            }
         }
     }
 
@@ -124,6 +165,14 @@ impl CommitteeRange {
             Entry::Occupied(_) => None,
             Entry::Vacant(slot) => Some(slot.insert(Arc::new(verifier)).clone()),
         };
+        if added.is_some() {
+            if let Some(metrics) = &self.metrics {
+                metrics
+                    .sui_verified_committee_epoch
+                    .set(self.newest_epoch() as i64);
+            }
+            self.changed.send_replace(());
+        }
         if let (Some(added), Some(store)) = (added, &self.store)
             && let Some(db) = store.db.upgrade()
             && let Err(error) = db.store_sui_committee(&store.cache_id, added.committee())
@@ -288,6 +337,29 @@ mod tests {
         assert_eq!(resumed.newest_epoch(), 7);
         assert!(
             matches!(checked, Ok(Checked::Advanced(header)) if header.epoch == 7),
+            "{checked:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restart_one_epoch_past_the_anchor_still_verifies_the_anchors_last_checkpoint() {
+        let (_dir, db) = database();
+        let (anchor, next) = (key(1), key(2));
+        let range = persisted(&anchor, "chain", &db);
+        end_epoch(&range, 5, &anchor, &next).await;
+        drop(range);
+
+        let resumed = persisted(&anchor, "chain", &db);
+        let checked = CheckpointVerifier::<Source>::with_range(Arc::clone(&resumed), vec![])
+            .check(&signed(
+                summary_bcs(5, 500, Some(committee(6, &next))),
+                5,
+                &anchor,
+            ))
+            .await;
+
+        assert!(
+            matches!(checked, Ok(Checked::Advanced(header)) if header.epoch == 5),
             "{checked:?}"
         );
     }

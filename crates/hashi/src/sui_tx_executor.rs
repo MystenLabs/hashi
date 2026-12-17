@@ -3250,7 +3250,11 @@ pub async fn validator_tx_draft(
             .await?
             .into_inner();
         let current_epoch = match verified_epochs {
-            Some(epochs) => epochs.epoch(EpochRead::ValidatorTx, service_info.epoch())?,
+            Some(epochs) => {
+                epochs
+                    .epoch(EpochRead::ValidatorTx, service_info.epoch())
+                    .await?
+            }
             None => service_info.epoch(),
         };
         let pop = protocol_key.proof_of_possession(
