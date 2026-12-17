@@ -1807,15 +1807,15 @@ impl Metrics {
             .unwrap(),
             db_syncs_total: register_int_counter_with_registry!(
                 "hashi_db_syncs_total",
-                "Syncs to disk made when storing AVID rows, failed ones included; sampled with the \
-                 other database metrics",
+                "Syncs to disk made when storing AVID rows or verified Sui committees, failed ones \
+                 included; sampled with the other database metrics",
                 registry,
             )
             .unwrap(),
             db_sync_seconds_total: register_counter_with_registry!(
                 "hashi_db_sync_seconds_total",
-                "Seconds spent in syncs to disk made when storing AVID rows; sampled with the other \
-                 database metrics",
+                "Seconds spent in syncs to disk made when storing AVID rows or verified Sui \
+                 committees; sampled with the other database metrics",
                 registry,
             )
             .unwrap(),

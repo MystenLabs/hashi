@@ -446,11 +446,14 @@ impl Hashi {
                 })
                 .collect::<anyhow::Result<Vec<_>>>()
                 .and_then(|sources| {
-                    let range = Arc::new(verified_reader::CommitteeRange::persisted(
-                        anchor,
-                        self.config.sui_chain_id(),
-                        Arc::clone(&self.db),
-                    )?);
+                    let range = Arc::new(
+                        verified_reader::CommitteeRange::persisted(
+                            anchor,
+                            self.config.sui_chain_id(),
+                            Arc::clone(&self.db),
+                        )?
+                        .with_metrics(Arc::clone(&self.metrics)),
+                    );
                     let epochs = Arc::new(verified_reader::VerifiedEpochs::new(
                         Arc::clone(&range),
                         mode,
@@ -813,10 +816,14 @@ impl Hashi {
             .await?
             .into_inner();
         let sui_epoch = match self.onchain_state().verified_epochs() {
-            Some(epochs) => epochs.epoch(
-                verified_reader::EpochRead::NextReconfigEpoch,
-                service_info.epoch(),
-            )?,
+            Some(epochs) => {
+                epochs
+                    .epoch(
+                        verified_reader::EpochRead::NextReconfigEpoch,
+                        service_info.epoch(),
+                    )
+                    .await?
+            }
             None => service_info.epoch(),
         };
         let hashi_epoch = self.onchain_state().epoch();
