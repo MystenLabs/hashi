@@ -23,7 +23,8 @@
 //!    Before each Bitcoin tick, re-read Hashi's deposit settings. See `settings`.
 //! 6. Every `MAINTENANCE_INTERVAL`, run one maintenance tick in this order:
 //!    1. Remove the closed machines and add their flows to the pool. Log the open flows.
-//!       Re-read the acknowledgement file, then report the unknown types.
+//!       Re-read the acknowledgement file, then report the unknown types and
+//!       the version findings.
 //!       This step is first, so each later step sees only open machines, a current pool and the
 //!       current acknowledgements.
 //!    2. Check Bitcoin when the pool check is due.
@@ -69,6 +70,7 @@ use crate::rpc::PollCursor;
 use crate::rpc::guardian::GuardianCursor;
 use crate::rpc::sui::knows_later_type;
 use crate::rpc::sui::package_genesis;
+use crate::rpc::sui::versions::ExecutedUpgrade;
 use crate::state_machine::DepositStateMachine;
 use crate::state_machine::WithdrawalStateMachine;
 use crate::store::AuditState;
@@ -82,6 +84,7 @@ use hashi_types::guardian::s3::S3HourDirectory;
 use hashi_types::guardian::time::UnixSeconds;
 use hashi_types::guardian::time::now_timestamp_secs;
 use rpc_pollers::RpcPollers;
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -98,6 +101,7 @@ mod pool_maintenance;
 mod rpc_pollers;
 mod settings;
 mod unknown_types;
+mod versions;
 
 pub(crate) use rpc_pollers::SOURCE_STALE_LIMIT;
 
@@ -197,6 +201,11 @@ pub struct Auditor {
     /// Types of later package versions this release does not know, kept
     /// across restarts.
     unknown_types: BTreeSet<(String, UnknownTypeUse)>,
+    listed_upgrades: BTreeSet<(String, bool)>,
+    executed_upgrades: BTreeMap<u64, ExecutedUpgrade>,
+    upgrades_without_proposal: BTreeMap<u64, Address>,
+    enabling_proposals: BTreeSet<(Address, u64)>,
+    enabled_at_last_tick: BTreeSet<u64>,
     shown_findings: BTreeSet<FindingIdentity>,
     suppression_save_due: bool,
 }
@@ -266,9 +275,15 @@ impl Auditor {
             acknowledged: BTreeSet::new(),
             ignored_types: BTreeSet::new(),
             unknown_types: BTreeSet::new(),
+            listed_upgrades: BTreeSet::new(),
+            executed_upgrades: BTreeMap::new(),
+            upgrades_without_proposal: BTreeMap::new(),
+            enabling_proposals: BTreeSet::new(),
+            enabled_at_last_tick: BTreeSet::new(),
             shown_findings: BTreeSet::new(),
             suppression_save_due: false,
         };
+        auditor.enabled_at_last_tick = auditor.rpc_pollers.enabled_versions.clone();
         if let Some(state) = state {
             auditor.restore(state);
         }
@@ -335,6 +350,17 @@ impl Auditor {
                 .map(|(version, id)| (*version, *id))
                 .collect(),
             unknown_types: self.unknown_types.iter().cloned().collect(),
+            executed_upgrades: self
+                .executed_upgrades
+                .iter()
+                .map(|(version, upgrade)| (*version, upgrade.clone()))
+                .collect(),
+            upgrades_without_proposal: self
+                .upgrades_without_proposal
+                .iter()
+                .map(|(version, package)| (*version, *package))
+                .collect(),
+            enabling_proposals: self.enabling_proposals.iter().copied().collect(),
         }
     }
 
@@ -365,6 +391,10 @@ impl Auditor {
                 .into_iter()
                 .filter(|(type_name, _)| !knows_later_type(type_name)),
         );
+        self.executed_upgrades.extend(state.executed_upgrades);
+        self.upgrades_without_proposal
+            .extend(state.upgrades_without_proposal);
+        self.enabling_proposals.extend(state.enabling_proposals);
     }
 
     fn ingest(&mut self, event: MonitorEvent) -> Vec<MonitorFinding> {
@@ -579,6 +609,7 @@ impl Auditor {
         self.gc_and_update_pool();
         self.reload_acknowledgements().await;
         self.report_unknown_types();
+        self.report_versions();
         self.check_utxo_pool_if_due();
         self.check_hbtc_supply().await;
         // These have no order rule.
@@ -766,6 +797,11 @@ mod tests {
             acknowledged: BTreeSet::new(),
             ignored_types: BTreeSet::new(),
             unknown_types: BTreeSet::new(),
+            listed_upgrades: BTreeSet::new(),
+            executed_upgrades: BTreeMap::new(),
+            upgrades_without_proposal: BTreeMap::new(),
+            enabling_proposals: BTreeSet::new(),
+            enabled_at_last_tick: BTreeSet::new(),
             shown_findings: BTreeSet::new(),
             suppression_save_due: false,
         }
@@ -988,6 +1024,11 @@ mod tests {
             acknowledged: BTreeSet::new(),
             ignored_types: BTreeSet::new(),
             unknown_types: BTreeSet::new(),
+            listed_upgrades: BTreeSet::new(),
+            executed_upgrades: BTreeMap::new(),
+            upgrades_without_proposal: BTreeMap::new(),
+            enabling_proposals: BTreeSet::new(),
+            enabled_at_last_tick: BTreeSet::new(),
             shown_findings: BTreeSet::new(),
             suppression_save_due: false,
         }

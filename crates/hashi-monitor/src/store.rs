@@ -45,6 +45,7 @@ use crate::domain::utxo_pool::UtxoWire;
 use crate::findings::FindingIdentity;
 use crate::findings::UnknownTypeUse;
 use crate::rpc::guardian::GuardianCursor;
+use crate::rpc::sui::versions::ExecutedUpgrade;
 use crate::state_machine::DepositStateMachine;
 use crate::state_machine::WithdrawalStateMachine;
 
@@ -95,6 +96,12 @@ pub struct AuditState {
     pub package_versions: Vec<(u64, Address)>,
     #[serde(default)]
     pub unknown_types: Vec<(String, UnknownTypeUse)>,
+    #[serde(default)]
+    pub executed_upgrades: Vec<(u64, ExecutedUpgrade)>,
+    #[serde(default)]
+    pub upgrades_without_proposal: Vec<(u64, Address)>,
+    #[serde(default)]
+    pub enabling_proposals: Vec<(Address, u64)>,
 }
 
 impl Snapshot {
@@ -284,6 +291,16 @@ mod tests {
                 format!("{}::added::Event", Address::new([0x22; 32])),
                 UnknownTypeUse::Event,
             )],
+            executed_upgrades: vec![(
+                2,
+                ExecutedUpgrade {
+                    package: Address::new([0x22; 32]),
+                    digest: format!("0x{}", "ab".repeat(32)),
+                    exclusive: false,
+                },
+            )],
+            upgrades_without_proposal: vec![(3, Address::new([0x33; 32]))],
+            enabling_proposals: vec![(Address::new([0x44; 32]), 4)],
         }
     }
 

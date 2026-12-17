@@ -10,8 +10,8 @@
 //! Assumptions:
 //! - Every finding but a notice needs an operator action.
 //! - Every operator must act on an essential finding. It shows a loss of
-//!   Bitcoin backing, a broken protocol rule, or a check or a pause that
-//!   cannot run.
+//!   Bitcoin backing, a broken protocol rule, a check or a pause that cannot
+//!   run, or package code or version policy the operator has not checked.
 //!   An event that comes before the event it depends on breaks a rule.
 //! - A warning shows a delay or a fault that moves no Bitcoin. `AlertMode`
 //!   decides if it alerts.
@@ -353,6 +353,43 @@ pub enum MonitorFinding {
         type_name: String,
         used_as: UnknownTypeUse,
     },
+    UpgradeProposed {
+        proposal_id: Address,
+        digest: Option<String>,
+        exclusive: Option<bool>,
+    },
+    VersionChangeProposed {
+        proposal_id: Address,
+        change: VersionChange,
+        version: Option<u64>,
+    },
+    VersionDisabled {
+        proposal_id: Address,
+        version: u64,
+    },
+    UpgradeUnlisted {
+        version: u64,
+        package: Address,
+        digest: String,
+        exclusive: bool,
+    },
+    UpgradeWithoutProposal {
+        version: u64,
+        package: Address,
+    },
+    VersionEnabled {
+        proposal_id: Address,
+        version: u64,
+    },
+    VersionNotRebuilt {
+        version: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VersionChange {
+    Enable,
+    Disable,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -406,6 +443,9 @@ impl MonitorFinding {
             // `WithdrawalUnapproved`, and a theft of an input is a `UtxoUnexpectedSpend`.
             Self::WithdrawalStuck { .. } => Tier::Warning,
             Self::AcknowledgementFileUnreadable { .. } => Tier::Warning,
+            Self::UpgradeProposed { .. }
+            | Self::VersionChangeProposed { .. }
+            | Self::VersionDisabled { .. } => Tier::Notice,
             Self::WithdrawalUnapproved { .. }
             | Self::WithdrawalInvalid { .. }
             | Self::DepositUnbacked { .. }
@@ -421,6 +461,10 @@ impl MonitorFinding {
             | Self::SnapshotStale { .. }
             | Self::PauseKeyUnusable { .. }
             | Self::UnknownType { .. }
+            | Self::UpgradeUnlisted { .. }
+            | Self::UpgradeWithoutProposal { .. }
+            | Self::VersionEnabled { .. }
+            | Self::VersionNotRebuilt { .. }
             | Self::GuardianInconsistency(_) => Tier::Essential,
         }
     }
@@ -468,7 +512,14 @@ impl MonitorFinding {
             | Self::GuardianClockSkew { .. }
             | Self::GuardianInconsistency(_)
             | Self::AcknowledgementFileUnreadable { .. }
-            | Self::UnknownType { .. } => false,
+            | Self::UnknownType { .. }
+            | Self::UpgradeProposed { .. }
+            | Self::VersionChangeProposed { .. }
+            | Self::VersionDisabled { .. }
+            | Self::UpgradeUnlisted { .. }
+            | Self::UpgradeWithoutProposal { .. }
+            | Self::VersionEnabled { .. }
+            | Self::VersionNotRebuilt { .. } => false,
         }
     }
 
@@ -495,15 +546,29 @@ impl MonitorFinding {
             Self::GuardianInconsistency(_) => "GuardianInconsistency",
             Self::AcknowledgementFileUnreadable { .. } => "AcknowledgementFileUnreadable",
             Self::UnknownType { .. } => "UnknownType",
+            Self::UpgradeProposed { .. } => "UpgradeProposed",
+            Self::VersionChangeProposed { .. } => "VersionChangeProposed",
+            Self::VersionDisabled { .. } => "VersionDisabled",
+            Self::UpgradeUnlisted { .. } => "UpgradeUnlisted",
+            Self::UpgradeWithoutProposal { .. } => "UpgradeWithoutProposal",
+            Self::VersionEnabled { .. } => "VersionEnabled",
+            Self::VersionNotRebuilt { .. } => "VersionNotRebuilt",
         }
     }
 
     pub fn identity(&self) -> Option<FindingIdentity> {
-        let (reason, outpoint) = match self {
-            Self::UtxoUnexpectedSpend { outpoint, .. } => (None, outpoint),
+        let (reason, subject) = match self {
+            Self::UtxoUnexpectedSpend { outpoint, .. } => (None, outpoint.to_string()),
             Self::BtcRpcInconsistency(BtcRpcInconsistency::UtxoVanished { outpoint, .. }) => {
-                (Some("UtxoVanished"), outpoint)
+                (Some("UtxoVanished"), outpoint.to_string())
             }
+            Self::UpgradeWithoutProposal { version, .. } | Self::VersionNotRebuilt { version } => {
+                (None, version.to_string())
+            }
+            Self::VersionEnabled {
+                proposal_id,
+                version,
+            } => (None, format!("{proposal_id}:{version}")),
             Self::WithdrawalUnapproved { .. }
             | Self::WithdrawalStuck { .. }
             | Self::WithdrawalInvalid { .. }
@@ -522,12 +587,16 @@ impl MonitorFinding {
             | Self::GuardianClockSkew { .. }
             | Self::GuardianInconsistency(_)
             | Self::AcknowledgementFileUnreadable { .. }
-            | Self::UnknownType { .. } => return None,
+            | Self::UnknownType { .. }
+            | Self::UpgradeProposed { .. }
+            | Self::VersionChangeProposed { .. }
+            | Self::VersionDisabled { .. }
+            | Self::UpgradeUnlisted { .. } => return None,
         };
         Some(FindingIdentity {
             kind: self.kind().to_string(),
             reason: reason.map(str::to_string),
-            subject: outpoint.to_string(),
+            subject,
         })
     }
 }
@@ -875,6 +944,57 @@ impl fmt::Display for MonitorFinding {
             }
             Self::UnknownType { type_name, used_as } => {
                 write!(f, "UnknownType(type={type_name}, used_as={used_as:?})")
+            }
+            Self::UpgradeProposed {
+                proposal_id,
+                digest,
+                exclusive,
+            } => write!(
+                f,
+                "UpgradeProposed(proposal={proposal_id}, digest={}, exclusive={})",
+                digest.as_deref().unwrap_or("unread"),
+                exclusive.map_or("unread".to_string(), |exclusive| exclusive.to_string())
+            ),
+            Self::VersionChangeProposed {
+                proposal_id,
+                change,
+                version,
+            } => write!(
+                f,
+                "VersionChangeProposed(proposal={proposal_id}, change={change:?}, version={})",
+                version.map_or("unread".to_string(), |version| version.to_string())
+            ),
+            Self::VersionDisabled {
+                proposal_id,
+                version,
+            } => write!(
+                f,
+                "VersionDisabled(proposal={proposal_id}, version={version})"
+            ),
+            Self::UpgradeUnlisted {
+                version,
+                package,
+                digest,
+                exclusive,
+            } => write!(
+                f,
+                "UpgradeUnlisted(version={version}, package={package}, digest={digest}, exclusive={exclusive})"
+            ),
+            Self::UpgradeWithoutProposal { version, package } => {
+                write!(
+                    f,
+                    "UpgradeWithoutProposal(version={version}, package={package})"
+                )
+            }
+            Self::VersionEnabled {
+                proposal_id,
+                version,
+            } => write!(
+                f,
+                "VersionEnabled(proposal={proposal_id}, version={version})"
+            ),
+            Self::VersionNotRebuilt { version } => {
+                write!(f, "VersionNotRebuilt(version={version})")
             }
         }
     }

@@ -74,6 +74,7 @@ impl Auditor {
             pollers.settings = applied;
         }
         pollers.settings_version = read.version;
+        pollers.enabled_versions = read.enabled_versions;
         pollers.settings_read_at = now_timestamp_secs();
         self.metrics.set_deposit_settings(applied, onchain);
     }
@@ -167,6 +168,7 @@ mod tests {
     use bitcoin::absolute::LockTime;
     use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::transaction::Version;
+    use std::collections::BTreeSet;
     use std::sync::Arc;
     use sui_sdk_types::Address;
 
@@ -181,6 +183,7 @@ mod tests {
         SettingsRead {
             settings: settings(3, 300),
             version,
+            enabled_versions: BTreeSet::new(),
             newest_package: None,
         }
     }
@@ -302,6 +305,7 @@ mod tests {
         auditor.apply_settings(SettingsRead {
             settings: settings(3, 300),
             version: 7,
+            enabled_versions: BTreeSet::new(),
             newest_package: None,
         });
 

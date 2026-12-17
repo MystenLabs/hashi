@@ -3657,6 +3657,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64ct",
+ "bcs",
  "bitcoin",
  "clap",
  "e2e-tests",

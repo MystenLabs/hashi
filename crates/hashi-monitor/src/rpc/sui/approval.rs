@@ -48,10 +48,13 @@ use hashi_types::move_types::HashiEvent;
 use hashi_types::move_types::MoveType;
 use hashi_types::move_types::PackageUpgraded;
 use hashi_types::move_types::PackageVersions;
+use hashi_types::move_types::ProposalCreated;
+use hashi_types::move_types::ProposalExecuted;
 use hashi_types::move_types::WithdrawalPickedForProcessing;
 use sui_rpc::proto::sui::rpc::v2::Event;
 use sui_sdk_types::StructTag;
 
+use super::versions::VersionProposal;
 use crate::domain::MonitorEvent;
 use crate::domain::MonitorWithdrawalEvent;
 use crate::domain::SuiDepositApprovedEvent;
@@ -64,6 +67,14 @@ fn decodes(package_versions: &PackageVersions, event_type: &StructTag) -> bool {
         || DepositApproved::matches(package_versions, event_type)
         || WithdrawalPickedForProcessing::matches(package_versions, event_type)
         || PackageUpgraded::matches(package_versions, event_type)
+        || ((ProposalCreated::matches(package_versions, event_type)
+            || ProposalExecuted::matches(package_versions, event_type))
+            && event_type
+                .type_params()
+                .first()
+                .is_some_and(|proposal_type| {
+                    VersionProposal::of(package_versions, proposal_type).is_some()
+                }))
 }
 
 pub fn parse_hashi_event(

@@ -37,6 +37,7 @@ use crate::state_machine::WithdrawalStateMachine;
 use bitcoin::Txid;
 use hashi_types::guardian::time::UnixSeconds;
 use hashi_types::guardian::time::now_timestamp_secs;
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::time::Duration;
 use sui_sdk_types::Address;
@@ -69,6 +70,8 @@ pub struct RpcPollers {
     pub(super) settings_read_at: UnixSeconds,
     /// The package version the `UpgradeCap` held at startup, with its id.
     pub(super) newest_package: Option<(u64, Address)>,
+    /// The enabled package versions at the last good settings read.
+    pub(super) enabled_versions: BTreeSet<u64>,
 }
 
 impl RpcPollers {
@@ -110,6 +113,7 @@ impl RpcPollers {
             settings_version: read.version,
             settings_read_at: now_timestamp_secs(),
             newest_package: read.newest_package,
+            enabled_versions: read.enabled_versions,
         })
     }
 
@@ -167,6 +171,7 @@ impl Auditor {
         while let Some(poll) = self.rpc_pollers.sui_poller.poll(up_to).await? {
             self.report_findings("sui", &poll.findings);
             self.learn_unknown_types(poll.unknown_types).await;
+            self.learn_versions(poll.versions);
             self.ingest_batch(poll.events);
             self.metrics
                 .set_checked_through(SOURCE_SUI, self.rpc_pollers.sui_read_until());
@@ -434,6 +439,7 @@ impl RpcPollers {
             settings_version: 0,
             settings_read_at: timestamp,
             newest_package: None,
+            enabled_versions: BTreeSet::new(),
         }
     }
 }

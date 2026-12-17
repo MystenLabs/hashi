@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+bcs.workspace = true
 bitcoin.workspace = true
 clap.workspace = true
 futures.workspace = true
