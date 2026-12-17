@@ -50,9 +50,11 @@ fn decode(bytes: &[u8]) -> Result<Vec<ExecutionDigests>, DecodeError> {
         0 => {
             let transactions = reader.sequence(execution_digests)?;
             let signatures_at = reader.offset();
-            let signed = reader.sequence(|reader| reader.sequence(Reader::skip_bytes))?;
-            if signed.len() != transactions.len() {
+            if reader.length()? != transactions.len() {
                 return Err(reader.error_at(signatures_at));
+            }
+            for _ in 0..transactions.len() {
+                reader.sequence(Reader::skip_bytes)?;
             }
             transactions
         }
@@ -273,9 +275,16 @@ mod tests {
             bcs::to_bytes(&Vec::<Vec<Vec<u8>>>::new()).unwrap(),
         ]
         .concat();
+        let padded_unsigned_v1 = [unsigned_v1.clone(), vec![0]].concat();
 
         assert!(checkpoint_transactions(&valid, contents_digest(&valid)).is_ok());
-        for bytes in [unknown_version, trailing, truncated, unsigned_v1] {
+        for bytes in [
+            unknown_version,
+            trailing,
+            truncated,
+            unsigned_v1,
+            padded_unsigned_v1,
+        ] {
             assert!(
                 matches!(
                     checkpoint_transactions(&bytes, contents_digest(&bytes)),
