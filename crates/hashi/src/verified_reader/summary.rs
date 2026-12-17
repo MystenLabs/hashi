@@ -9,6 +9,9 @@ use sui_sdk_types::IntentScope;
 use sui_sdk_types::IntentVersion;
 use sui_sdk_types::ValidatorCommittee;
 
+use super::reader::DecodeError;
+use super::reader::Reader;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SummaryHeader {
     pub epoch: u64,
@@ -17,15 +20,9 @@ pub struct SummaryHeader {
     pub timestamp_ms: u64,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("checkpoint summary bytes are malformed at byte {offset}")]
-pub struct DecodeError {
-    offset: usize,
-}
-
 impl SummaryHeader {
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        let mut reader = Reader { bytes, offset: 0 };
+        let mut reader = Reader::new("summary", bytes);
         let epoch = reader.u64()?;
         let sequence_number = reader.u64()?;
         let _network_total_transactions = reader.u64()?;
@@ -62,46 +59,4 @@ pub fn next_committee(summary_bcs: &[u8]) -> Result<Option<ValidatorCommittee>, 
             epoch: summary.epoch.saturating_add(1),
             members: end_of_epoch.next_epoch_committee,
         }))
-}
-
-struct Reader<'a> {
-    bytes: &'a [u8],
-    offset: usize,
-}
-
-impl Reader<'_> {
-    fn take<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
-        let taken = self
-            .offset
-            .checked_add(N)
-            .and_then(|end| self.bytes.get(self.offset..end))
-            .and_then(|bytes| <[u8; N]>::try_from(bytes).ok())
-            .ok_or(DecodeError {
-                offset: self.offset,
-            })?;
-        self.offset += N;
-        Ok(taken)
-    }
-
-    fn u64(&mut self) -> Result<u64, DecodeError> {
-        self.take().map(u64::from_le_bytes)
-    }
-
-    fn option_tag(&mut self) -> Result<bool, DecodeError> {
-        let offset = self.offset;
-        match self.take::<1>()? {
-            [0] => Ok(false),
-            [1] => Ok(true),
-            _ => Err(DecodeError { offset }),
-        }
-    }
-
-    fn digest(&mut self) -> Result<Digest, DecodeError> {
-        let offset = self.offset;
-        let [length] = self.take::<1>()?;
-        if usize::from(length) != Digest::LENGTH {
-            return Err(DecodeError { offset });
-        }
-        self.take().map(Digest::new)
-    }
 }

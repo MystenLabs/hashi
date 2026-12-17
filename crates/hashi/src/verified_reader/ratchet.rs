@@ -20,7 +20,7 @@ use sui_sdk_types::ValidatorAggregatedSignature;
 use sui_sdk_types::ValidatorCommittee;
 use tokio::time::Instant;
 
-use super::summary::DecodeError;
+use super::reader::DecodeError;
 use super::summary::SummaryHeader;
 use super::summary::next_committee;
 use super::summary::signing_message;
