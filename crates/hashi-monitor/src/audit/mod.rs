@@ -33,7 +33,8 @@
 //!       its limit.
 //!       This step comes after steps 2 and 3, so a check that succeeds in this tick is not stale.
 //!    6. Save the snapshot once `SNAPSHOT_SAVE_INTERVAL` seconds have passed since the last save,
-//!       or sooner after a finding the file doesn't list first shows or a shown one is forgotten.
+//!       or sooner after a finding the file doesn't list first shows, a shown one is forgotten, or a
+//!       pool check reads a waiting suspect spend's outpoint unspent.
 //!       Then report a save that is behind its limit. This step is last.
 //! 7. Check Bitcoin at the first maintenance tick. Repeat successful pool checks after `pool_check_interval_secs`.
 //! 8. Judge suspect spends after the Sui cursor passes the Bitcoin lookup time.
@@ -189,7 +190,7 @@ pub struct Auditor {
     pause_task: Option<tokio::task::JoinHandle<()>>,
     acknowledged: BTreeSet<FindingIdentity>,
     shown_findings: BTreeSet<FindingIdentity>,
-    shown_findings_save_due: bool,
+    suppression_save_due: bool,
 }
 
 impl Auditor {
@@ -256,7 +257,7 @@ impl Auditor {
             pause_task: None,
             acknowledged: BTreeSet::new(),
             shown_findings: BTreeSet::new(),
-            shown_findings_save_due: false,
+            suppression_save_due: false,
         };
         if let Some(state) = state {
             auditor.restore(state);
@@ -465,7 +466,7 @@ impl Auditor {
             .await;
         match saved {
             Ok(()) => {
-                self.shown_findings_save_due = false;
+                self.suppression_save_due = false;
                 self.last_snapshot_save = now_timestamp_secs();
                 self.metrics
                     .set_checked_through(SOURCE_SNAPSHOT, self.last_snapshot_save);
@@ -522,10 +523,10 @@ impl Auditor {
         self.report_findings("progress", &stale);
     }
 
-    /// Save once `SNAPSHOT_SAVE_INTERVAL` has passed or a change to the shown
-    /// findings is due, then report a stale save.
+    /// Save once `SNAPSHOT_SAVE_INTERVAL` has passed or a change to the suppression
+    /// state is due, then report a stale save.
     async fn save_snapshot_if_due(&mut self) {
-        if self.shown_findings_save_due
+        if self.suppression_save_due
             || now_timestamp_secs().saturating_sub(self.last_snapshot_save)
                 >= SNAPSHOT_SAVE_INTERVAL
         {
@@ -727,7 +728,7 @@ mod tests {
             pause_task: None,
             acknowledged: BTreeSet::new(),
             shown_findings: BTreeSet::new(),
-            shown_findings_save_due: false,
+            suppression_save_due: false,
         }
     }
 
@@ -947,7 +948,7 @@ mod tests {
             pause_task: None,
             acknowledged: BTreeSet::new(),
             shown_findings: BTreeSet::new(),
-            shown_findings_save_due: false,
+            suppression_save_due: false,
         }
     }
 

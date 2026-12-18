@@ -257,6 +257,7 @@ mod tests {
                 SuspectSpend {
                     checked_at: 1_700_000_100,
                     amount: 2_000,
+                    read_unspent_since: false,
                 },
             )],
             hbtc_supply_above_pool_since: Some(1_700_000_600),
@@ -346,6 +347,24 @@ mod tests {
         let loaded = store.load().await.unwrap().unwrap();
         assert!(loaded.state.btc_checked_through.is_none());
         assert_eq!(loaded.state.deposits, snapshot.state.deposits);
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_saved_before_suspects_recorded_unspent_reads_loads_with_false() {
+        let store = SnapshotStore::in_memory();
+        let snapshot = Snapshot::new(&Config::for_tests(), state(), pool_with_a_utxo());
+        save(&store, &snapshot).await;
+        let key = Path::from(SNAPSHOT_KEY);
+        let bytes = store.store.get(&key).await.unwrap().bytes().await.unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        json["suspect_spends"][0][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("read_unspent_since")
+            .unwrap();
+        put(&store, &key, serde_json::to_vec(&json).unwrap()).await;
+
+        assert_eq!(store.load().await.unwrap(), Some(snapshot));
     }
 
     #[tokio::test]

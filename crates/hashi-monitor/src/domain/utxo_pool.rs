@@ -97,6 +97,8 @@ pub struct SuspectSpend {
     /// When the pool check, or a later re-read that found it unspent, finished.
     pub checked_at: UnixSeconds,
     pub amount: u64,
+    #[serde(default)]
+    pub read_unspent_since: bool,
 }
 
 /// Why a paid deposit has no approval, as far as the monitor can infer.
@@ -440,6 +442,7 @@ impl UtxoPool {
                         SuspectSpend {
                             checked_at: now,
                             amount: utxo.amount,
+                            read_unspent_since: false,
                         },
                     );
                 }
@@ -1130,6 +1133,7 @@ mod tests {
                 SuspectSpend {
                     checked_at: 1,
                     amount: 1_000,
+                    read_unspent_since: false,
                 }
             )])
         );

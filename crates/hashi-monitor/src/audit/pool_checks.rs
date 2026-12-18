@@ -10,7 +10,11 @@
 //! How it works:
 //! 1. Check Bitcoin at the first maintenance tick, then `pool_check_interval_secs` after the last successful check.
 //!    Every held UTXO is read at any depth up to the tip the check starts at. One
-//!    not found there is `UtxoVanished`.
+//!    not found there is `UtxoVanished`. One read unspent lets an acknowledged spend
+//!    or vanishing of it show again. A suspect spend of it already waiting is dropped
+//!    if no pending withdrawal lists it and its report would be suppressed. Otherwise
+//!    it is marked, and a marked spend reported without a re-read doesn't suppress the
+//!    next one. A later pool check that reads the outpoint spent clears the mark.
 //! 2. Drop each suspect spend that the pool no longer holds. A completed
 //!    withdrawal spent it.
 //! 3. Keep the other suspect spends until Sui polling passes their lookup
@@ -19,7 +23,8 @@
 //!    pending withdrawal lists. One that is back in it, as after a reorg that
 //!    returns the withdrawal's transaction to the mempool, waits again from
 //!    the re-read's time, so a later tick judges it instead of the next pool
-//!    check.
+//!    check. Finding it back also marks it and lets an acknowledged spend or
+//!    vanishing of it show again.
 //! 5. Clear a spend of an input that a pending withdrawal lists, if that
 //!    withdrawal's transaction is in a block. An output is spent only once,
 //!    so that transaction is the spender. Bitcoin Core cannot name the
@@ -49,6 +54,7 @@ use hashi_types::guardian::time::UnixSeconds;
 use hashi_types::guardian::time::now_timestamp_secs;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::hash_map::Entry;
 
 impl Auditor {
     /// Check each pool UTXO on Bitcoin and keep unexplained spends for `check_suspect_spends`.
@@ -87,9 +93,39 @@ impl Auditor {
         );
         // A suspect already waiting keeps its earlier time.
         for (outpoint, suspect) in suspects {
-            self.suspect_spends.entry(outpoint).or_insert(suspect);
+            self.suspect_spends
+                .entry(outpoint)
+                .and_modify(|waiting| waiting.read_unspent_since = false)
+                .or_insert(suspect);
         }
-        self.forget_shown_for_unspent(states);
+        let (spenders, _) = self.pending_spenders();
+        for (&outpoint, state) in states {
+            if !matches!(state, OutpointState::Unspent { .. }) {
+                continue;
+            }
+            let spend = MonitorFinding::UtxoUnexpectedSpend {
+                outpoint,
+                amount: 0,
+            };
+            let acknowledged_repeat = spend
+                .identity()
+                .is_some_and(|identity| self.suppresses(&identity));
+            if let Entry::Occupied(mut waiting) = self.suspect_spends.entry(outpoint) {
+                if acknowledged_repeat && !spenders.contains_key(&outpoint) {
+                    let suspect = waiting.remove();
+                    tracing::warn!(
+                        %outpoint,
+                        checked_at = suspect.checked_at,
+                        amount = suspect.amount,
+                        "the pool check read an acknowledged outpoint unspent; dropping its older spend"
+                    );
+                } else {
+                    waiting.get_mut().read_unspent_since = true;
+                    self.suppression_save_due = true;
+                }
+            }
+            self.forget_shown_for(outpoint);
+        }
         self.report_findings(SOURCE_UTXO, &findings);
     }
 
@@ -162,6 +198,11 @@ impl Auditor {
         let (claimed, unclaimed): (Vec<_>, Vec<_>) = ready
             .into_iter()
             .partition(|(outpoint, _)| spenders.contains_key(outpoint));
+        let read_unspent_since = unclaimed
+            .iter()
+            .filter(|(_, suspect)| suspect.read_unspent_since)
+            .map(|(outpoint, _)| *outpoint)
+            .collect::<Vec<_>>();
         let mut findings = unclaimed
             .into_iter()
             .map(|(outpoint, suspect)| MonitorFinding::UtxoUnexpectedSpend {
@@ -170,6 +211,12 @@ impl Auditor {
             })
             .collect::<Vec<_>>();
         self.report_findings(SOURCE_UTXO, &findings);
+        for outpoint in read_unspent_since {
+            self.forget_shown(&MonitorFinding::UtxoUnexpectedSpend {
+                outpoint,
+                amount: 0,
+            });
+        }
         let (unexpected, back, waiting_for_bitcoin) = self.judge_claimed_spends(claimed, &spenders);
         self.report_findings(SOURCE_UTXO, &unexpected);
         findings.extend(unexpected);
@@ -217,13 +264,16 @@ impl Auditor {
             .partition(|(outpoint, _)| unspent.get(outpoint).copied().unwrap_or(false));
         for (outpoint, suspect) in &back {
             tracing::info!(%outpoint, "no block holds the spend the pool check saw; checking again at a later tick");
+            self.forget_shown_for(*outpoint);
             self.suspect_spends.insert(
                 *outpoint,
                 SuspectSpend {
                     checked_at: reread_at,
                     amount: suspect.amount,
+                    read_unspent_since: true,
                 },
             );
+            self.suppression_save_due = true;
         }
         let txids = ready
             .iter()
@@ -312,6 +362,7 @@ mod tests {
             SuspectSpend {
                 checked_at: cursor,
                 amount: 5_000,
+                read_unspent_since: false,
             },
         );
         assert!(
@@ -343,6 +394,7 @@ mod tests {
             SuspectSpend {
                 checked_at: cursor - 1,
                 amount: 5_000,
+                read_unspent_since: false,
             },
         );
         assert!(
@@ -383,6 +435,152 @@ mod tests {
             requests[2].contains(r#""gettxout""#) && requests[2].contains(",1,false]"),
             "{requests:?}"
         );
+    }
+
+    fn acknowledge_shown(auditor: &mut Auditor, spend: &MonitorFinding) {
+        let identity = spend.identity().unwrap();
+        auditor.acknowledged.insert(identity.clone());
+        auditor.shown_findings.insert(identity);
+    }
+
+    fn auditor_with_older_spend(outpoint: OutPoint) -> Auditor {
+        let mut auditor = auditor_with(&Config::for_tests(), Arc::new(MonitorMetrics::new()));
+        assert!(
+            auditor
+                .utxo_pool
+                .add_deposit(&approved(BtcConfirmedDeposit {
+                    deposit_id: DepositId::new(outpoint.txid, outpoint.vout),
+                    amount: 5_000,
+                    script_pubkey: p2wpkh(0x54),
+                    block_time: 900,
+                }))
+                .is_empty()
+        );
+        let checked_at = auditor.rpc_pollers.sui_read_until() - 1;
+        auditor.suspect_spends.insert(
+            outpoint,
+            SuspectSpend {
+                checked_at,
+                amount: 5_000,
+                read_unspent_since: false,
+            },
+        );
+        auditor
+    }
+
+    fn unspent_states(outpoint: OutPoint, script_byte: u8) -> HashMap<OutPoint, OutpointState> {
+        let unspent = OutpointState::Unspent {
+            block_time: 900,
+            output: TxOut {
+                value: Amount::from_sat(5_000),
+                script_pubkey: p2wpkh(script_byte),
+            },
+        };
+        HashMap::from([(outpoint, unspent)])
+    }
+
+    #[tokio::test]
+    async fn a_pending_input_back_in_the_utxo_set_shows_its_next_spend() {
+        let mut bodies = synced_btc_node_answers();
+        bodies.push(UNSPENT.to_string());
+        let (mut auditor, outpoint, server) = auditor_with_spent_pending_input(txid(7), bodies);
+        let spend = MonitorFinding::UtxoUnexpectedSpend {
+            outpoint,
+            amount: 5_000,
+        };
+        acknowledge_shown(&mut auditor, &spend);
+
+        assert!(auditor.check_suspect_spends().is_empty());
+        server.join().unwrap();
+
+        assert_eq!(
+            auditor.unacknowledged("test", std::slice::from_ref(&spend)),
+            vec![spend]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unspent_read_drops_an_older_spend_an_acknowledgement_suppresses() {
+        let outpoint = OutPoint {
+            txid: txid(9),
+            vout: 1,
+        };
+        let mut auditor = auditor_with_older_spend(outpoint);
+        let spend = MonitorFinding::UtxoUnexpectedSpend {
+            outpoint,
+            amount: 5_000,
+        };
+        acknowledge_shown(&mut auditor, &spend);
+        let now = auditor.rpc_pollers.sui_read_until();
+
+        auditor.check_pool_states(&unspent_states(outpoint, 0x54), now);
+
+        assert!(auditor.check_suspect_spends().is_empty());
+        assert_eq!(
+            auditor.unacknowledged("test", std::slice::from_ref(&spend)),
+            vec![spend]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_listed_spend_judged_with_no_unspent_read_suppresses_its_repeats() {
+        let outpoint = OutPoint {
+            txid: txid(9),
+            vout: 1,
+        };
+        let mut auditor = auditor_with_older_spend(outpoint);
+        let spend = MonitorFinding::UtxoUnexpectedSpend {
+            outpoint,
+            amount: 5_000,
+        };
+        auditor.acknowledged.insert(spend.identity().unwrap());
+
+        assert_eq!(auditor.check_suspect_spends(), vec![spend.clone()]);
+        assert!(
+            auditor
+                .unacknowledged("test", std::slice::from_ref(&spend))
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_older_spend_read_unspent_is_still_reported_and_the_next_one_shows() {
+        let outpoint = OutPoint {
+            txid: txid(9),
+            vout: 1,
+        };
+        let mut auditor = auditor_with_older_spend(outpoint);
+        let spend = MonitorFinding::UtxoUnexpectedSpend {
+            outpoint,
+            amount: 5_000,
+        };
+        auditor.acknowledged.insert(spend.identity().unwrap());
+        let now = auditor.rpc_pollers.sui_read_until();
+
+        auditor.check_pool_states(&unspent_states(outpoint, 0x54), now);
+
+        assert!(auditor.suppression_save_due);
+        assert_eq!(auditor.check_suspect_spends(), vec![spend.clone()]);
+        assert_eq!(
+            auditor.unacknowledged("test", std::slice::from_ref(&spend)),
+            vec![spend]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pool_check_keeps_a_pending_inputs_spend_and_lets_its_next_spend_show() {
+        let (mut auditor, outpoint, _server) = auditor_with_spent_pending_input(txid(7), vec![]);
+        let spend = MonitorFinding::UtxoUnexpectedSpend {
+            outpoint,
+            amount: 5_000,
+        };
+        acknowledge_shown(&mut auditor, &spend);
+        let now = auditor.rpc_pollers.sui_read_until();
+
+        auditor.check_pool_states(&unspent_states(outpoint, 0x55), now);
+
+        assert!(auditor.suspect_spends.contains_key(&outpoint));
+        assert!(!auditor.suppresses(&spend.identity().unwrap()));
     }
 
     /// An auditor with a Bitcoin node that answers its requests with
@@ -428,6 +626,7 @@ mod tests {
             SuspectSpend {
                 checked_at,
                 amount: 5_000,
+                read_unspent_since: false,
             },
         );
         (auditor, outpoint, server)
@@ -565,6 +764,7 @@ mod tests {
             SuspectSpend {
                 checked_at,
                 amount: 4_000,
+                read_unspent_since: false,
             },
         );
 
@@ -601,6 +801,7 @@ mod tests {
             SuspectSpend {
                 checked_at: cursor - 1,
                 amount: 5_000,
+                read_unspent_since: false,
             },
         );
         // The withdrawal completed after the check: the pool took it, and
