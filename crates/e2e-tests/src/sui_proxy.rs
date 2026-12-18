@@ -44,6 +44,8 @@ type Rewrite = Arc<dyn Fn(&mut dyn Any) + Send + Sync>;
 type Withhold = Arc<dyn Fn(&dyn Any) -> bool + Send + Sync>;
 type Hold = Arc<dyn Fn(&rpc::ExecuteTransactionRequest) -> bool + Send + Sync>;
 
+const STREAM_BUFFER: usize = 1024;
+
 #[derive(Default)]
 struct Rules {
     rewrites: HashMap<TypeId, Vec<Rewrite>>,
@@ -325,14 +327,14 @@ impl Answers {
     ) -> Response<BoxStream<M>> {
         let (mut metadata, mut upstream, extensions) = response.into_parts();
         strip_encoding(&mut metadata);
-        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, receiver) = tokio::sync::mpsc::channel(STREAM_BUFFER);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     () = sender.closed() => return,
                     item = upstream.next() => {
                         let Some(item) = item else { return };
-                        if sender.send((Instant::now(), item)).is_err() {
+                        if sender.send((Instant::now(), item)).await.is_err() {
                             return;
                         }
                     }
@@ -481,6 +483,7 @@ impl TransactionExecutionService for Forward {
 mod tests {
     use std::sync::Arc;
     use std::sync::Mutex;
+    use std::sync::OnceLock;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -588,25 +591,37 @@ mod tests {
         assert!(proxy.held_transactions().is_empty());
         proxy.clear();
 
-        proxy.withhold::<SubscribeCheckpointsResponse>(|_| true);
-        let healthy_from = height(&healthy);
-        eventually("the healthy node verifies 10 more checkpoints", || {
-            height(&healthy) >= healthy_from + 10
+        let first_withheld = Arc::new(OnceLock::new());
+        let withheld = Arc::clone(&first_withheld);
+        proxy.withhold::<SubscribeCheckpointsResponse>(move |response| {
+            if let Some(cursor) = response
+                .checkpoint
+                .as_ref()
+                .is_some_and(|checkpoint| checkpoint.signature.is_some())
+                .then_some(response.cursor)
+                .flatten()
+            {
+                let _ = withheld.set(cursor);
+            }
+            true
+        });
+        eventually("a clock checkpoint is withheld", || {
+            first_withheld.get().is_some()
         })
         .await?;
-        let stopped = height(&proxied);
+        let withheld_from = i64::try_from(*first_withheld.get().expect("checked by the wait"))?;
         let healthy_from = height(&healthy);
-        eventually(
-            "the healthy node verifies 10 more checkpoints again",
-            || height(&healthy) >= healthy_from + 10,
-        )
+        eventually("the healthy node verifies 20 more checkpoints", || {
+            height(&healthy) >= healthy_from + 20
+        })
         .await?;
-        assert_eq!(height(&proxied), stopped);
-        assert!(proxy.withheld::<SubscribeCheckpointsResponse>() > 0);
+        let verified = height(&proxied);
+        assert!(verified < withheld_from, "{verified} >= {withheld_from}");
         proxy.clear();
-        eventually("the proxied node verifies again", || {
-            height(&proxied) > stopped
-        })
+        eventually(
+            "the proxied node's verified height reaches the first withheld cursor",
+            || height(&proxied) >= withheld_from,
+        )
         .await?;
 
         let timestamp =
