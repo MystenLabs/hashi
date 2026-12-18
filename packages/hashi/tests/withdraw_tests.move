@@ -5,8 +5,8 @@
 #[allow(implicit_const_copy)]
 module hashi::withdraw_tests;
 
-use hashi::{btc::BTC, test_utils, utxo, withdrawal_queue};
-use sui::{bcs, clock};
+use hashi::{btc::BTC, committee, test_utils, utxo, withdrawal_queue};
+use sui::{bcs, bls12381, clock};
 
 // ======== Test Addresses ========
 const VOTER1: address = @0x1;
@@ -681,6 +681,30 @@ fun test_archive_runs_while_paused() {
     assert!(hashi.bitcoin().withdrawal_queue().has_confirmed_txn(txn_id));
 
     clock.destroy_for_testing();
+    std::unit_test::destroy(hashi);
+}
+
+#[test]
+fun test_empty_archive_runs_while_paused_and_reconfiguring() {
+    let ctx = &mut test_utils::new_tx_context(OTHER_USER, 0);
+    let mut hashi = test_utils::create_hashi_with_committee(vector[VOTER1, VOTER2, VOTER3], ctx);
+    hashi.config_mut().set_paused(true);
+    let sk = test_utils::bls_sk_for_testing();
+    let public_key = bls12381::g1_to_uncompressed_g1(
+        &bls12381::g1_from_bytes(&test_utils::bls_min_pk_from_sk(&sk)),
+    );
+    let member = committee::new_committee_member(VOTER1, public_key, sk, 1);
+    let next = committee::new_committee(
+        1,
+        vector[member],
+        hashi::mpc_config::new_for_testing(800, 3333, 0),
+    );
+    hashi.committee_set_mut().set_pending_reconfig_for_testing(next);
+    assert!(hashi.config().paused());
+    assert!(hashi.committee_set().is_reconfiguring());
+
+    hashi::withdraw::archive_confirmed_withdrawals(&mut hashi, vector[]);
+
     std::unit_test::destroy(hashi);
 }
 
