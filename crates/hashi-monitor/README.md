@@ -72,7 +72,7 @@ a fault that moves no Bitcoin. A notice tells of a change and needs no action.
 | `UpgradeProposed` | Notice | A package upgrade was proposed, with its digest and `exclusive` flag, or `unread`. |
 | `VersionChangeProposed` | Notice | Enabling or disabling a package version was proposed. |
 | `VersionDisabled` | Notice | A proposal disabled a package version. |
-| `UpgradeUnlisted` | Essential | An executed upgrade whose digest and `exclusive` flag aren't under `upgrades`. |
+| `UpgradeUnlisted` | Essential | An executed upgrade whose version, digest and `exclusive` flag aren't under `upgrades`. |
 | `UpgradeWithoutProposal` | Essential | A package upgrade without its upgrade proposal. |
 | `VersionEnabled` | Essential | A proposal enabled a retired or unpublished package version. |
 | `VersionNotRebuilt` | Essential | An enabled package version not yet acknowledged as rebuilt. |
@@ -111,16 +111,17 @@ ignored_types:
 The essential version findings repeat every 5 minutes. Acknowledge
 `UpgradeWithoutProposal` and `VersionNotRebuilt` by version once you have
 rebuilt it, and `VersionEnabled` by `<proposal id>:<version>` once you know
-why. An `UpgradeUnlisted` clears only when `upgrades` lists its pair: the
-rebuilt digest and the `exclusive` flag our release notes give. That also
-covers the version it added. Quote each subject, in one `acknowledgements` list:
+why. An `UpgradeUnlisted` clears only when `upgrades` lists the release you
+rebuilt: its `PACKAGE_VERSION`, unquoted, its digest, and the `exclusive` flag
+our release notes give. That entry also clears the version's
+`VersionNotRebuilt`. Quote each subject, in one `acknowledgements` list:
 
 ```yaml
 acknowledgements:
   - {kind: VersionNotRebuilt, subject: "1"}
   - {kind: VersionEnabled, subject: "<proposal id>:<version>"}
 upgrades:
-  - {digest: "0x<64 hex digits>", exclusive: false}
+  - {version: 2, digest: "0x<64 hex digits>", exclusive: false}
 ```
 
 ## Running the monitor
@@ -175,6 +176,10 @@ cargo run -p hashi-monitor -- \
   every held deposit as approved. That monitor did not record approvals.
   Deposits paid after the upgrade are exact. To make the old ones exact too,
   delete `snapshot.json` and start again from genesis.
+- A snapshot from a monitor before upgrades were recorded lacks the upgrades
+  and enables it had already read, so they raise no `UpgradeUnlisted`,
+  `UpgradeWithoutProposal` or `VersionEnabled`. If any happened, our release
+  notes say how to check them.
 
 ## Config
 

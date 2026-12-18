@@ -57,24 +57,24 @@ impl Auditor {
         self.report_findings("versions", &findings);
     }
 
-    fn listed(&self, upgrade: &ExecutedUpgrade) -> bool {
+    fn listed(&self, version: u64, upgrade: &ExecutedUpgrade) -> bool {
         self.listed_upgrades
-            .contains(&(upgrade.digest.clone(), upgrade.exclusive))
+            .contains(&(version, upgrade.digest.clone(), upgrade.exclusive))
     }
 
-    /// Whether the acknowledgement file lists `upgrade`'s digest under either
-    /// flag, so its bytecode was rebuilt.
-    fn rebuilt(&self, upgrade: &ExecutedUpgrade) -> bool {
+    /// Whether the acknowledgement file lists `version` with `upgrade`'s digest
+    /// under either flag, so its bytecode was rebuilt.
+    fn rebuilt(&self, version: u64, upgrade: &ExecutedUpgrade) -> bool {
         self.listed_upgrades
             .iter()
-            .any(|(digest, _)| *digest == upgrade.digest)
+            .any(|(listed, digest, _)| *listed == version && *digest == upgrade.digest)
     }
 
     fn version_findings(&self) -> Vec<MonitorFinding> {
         let unlisted = self
             .executed_upgrades
             .iter()
-            .filter(|(_, upgrade)| !self.listed(upgrade))
+            .filter(|(version, upgrade)| !self.listed(**version, upgrade))
             .map(|(version, upgrade)| MonitorFinding::UpgradeUnlisted {
                 version: *version,
                 package: upgrade.package,
@@ -105,7 +105,7 @@ impl Auditor {
                 !self
                     .executed_upgrades
                     .get(version)
-                    .is_some_and(|upgrade| self.rebuilt(upgrade))
+                    .is_some_and(|upgrade| self.rebuilt(**version, upgrade))
             })
             .map(|version| MonitorFinding::VersionNotRebuilt { version: *version });
         unlisted
@@ -140,7 +140,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_listed_digest_covers_its_version_and_only_the_listed_pair_clears_the_upgrade() {
+    async fn a_listed_digest_rebuilds_its_version_and_only_the_executed_flag_clears_the_upgrade() {
         let mut auditor = auditor_with(&Config::for_tests(), Arc::new(MonitorMetrics::new()));
         auditor.rpc_pollers.enabled_versions = BTreeSet::from([2]);
         auditor.enabled_at_last_tick = BTreeSet::from([2]);
@@ -157,18 +157,44 @@ mod tests {
             ]
         );
 
-        auditor.listed_upgrades = BTreeSet::from([(digest(), true)]);
+        auditor.listed_upgrades = BTreeSet::from([(2, digest(), true)]);
         assert_eq!(auditor.version_findings(), vec![unlisted(2, digest())]);
 
-        auditor.listed_upgrades = BTreeSet::from([(digest(), false)]);
+        auditor.listed_upgrades = BTreeSet::from([(2, digest(), false)]);
         assert!(auditor.version_findings().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_listed_upgrade_covers_only_its_own_version() {
+        let mut auditor = auditor_with(&Config::for_tests(), Arc::new(MonitorMetrics::new()));
+        auditor.rpc_pollers.enabled_versions = BTreeSet::from([3]);
+        auditor.enabled_at_last_tick = BTreeSet::from([3]);
+        auditor.listed_upgrades = BTreeSet::from([(2, digest(), false)]);
+        auditor.learn_versions(
+            [2, 3]
+                .into_iter()
+                .map(|version| VersionEvent::Upgraded {
+                    version,
+                    package: Address::new([0x22; 32]),
+                    pair: Some((digest(), false)),
+                })
+                .collect(),
+        );
+
+        assert_eq!(
+            auditor.version_findings(),
+            vec![
+                unlisted(3, digest()),
+                MonitorFinding::VersionNotRebuilt { version: 3 }
+            ]
+        );
     }
 
     #[tokio::test]
     async fn a_second_record_for_a_version_cannot_replace_the_first() {
         let mut auditor = auditor_with(&Config::for_tests(), Arc::new(MonitorMetrics::new()));
         let forged = format!("0x{}", "cd".repeat(32));
-        auditor.listed_upgrades = BTreeSet::from([(forged.clone(), false)]);
+        auditor.listed_upgrades = BTreeSet::from([(5, forged.clone(), false)]);
         auditor.learn_versions(vec![
             VersionEvent::Upgraded {
                 version: 5,

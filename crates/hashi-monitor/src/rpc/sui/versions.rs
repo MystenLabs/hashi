@@ -110,15 +110,20 @@ impl SuiPoller {
 
     pub(super) async fn version_proposal_notices(
         &mut self,
-        mut proposals: Vec<(Address, VersionProposal)>,
+        proposals: Vec<(Address, VersionProposal)>,
         budget: Duration,
     ) -> Vec<MonitorFinding> {
-        proposals.sort_by_key(|(_, proposal)| *proposal != VersionProposal::Upgrade);
+        let mut order = (0..proposals.len()).collect::<Vec<_>>();
+        order.sort_by_key(|&index| proposals[index].1 != VersionProposal::Upgrade);
         let deadline = Instant::now() + budget;
         let mut unread = 0usize;
         let mut first_error = None;
-        let mut notices = Vec::with_capacity(proposals.len());
-        for (proposal_id, proposal) in proposals {
+        let mut notices = proposals
+            .iter()
+            .map(|&(proposal_id, proposal)| unread_notice(proposal_id, proposal))
+            .collect::<Vec<_>>();
+        for index in order {
+            let (proposal_id, proposal) = proposals[index];
             let read = if Instant::now() < deadline {
                 tokio::time::timeout_at(deadline, self.read_notice(proposal_id, proposal))
                     .await
@@ -126,11 +131,13 @@ impl SuiPoller {
             } else {
                 Err(anyhow::anyhow!("the read budget ran out"))
             };
-            notices.push(read.unwrap_or_else(|error| {
-                unread += 1;
-                first_error.get_or_insert(error);
-                unread_notice(proposal_id, proposal)
-            }));
+            match read {
+                Ok(notice) => notices[index] = notice,
+                Err(error) => {
+                    unread += 1;
+                    first_error.get_or_insert(error);
+                }
+            }
         }
         if let Some(error) = first_error {
             tracing::warn!(
@@ -211,7 +218,7 @@ fn decode_data<T: DeserializeOwned>(executed: &ProposalExecuted) -> anyhow::Resu
     })
 }
 
-fn unread_notice(proposal_id: Address, proposal: VersionProposal) -> MonitorFinding {
+pub(super) fn unread_notice(proposal_id: Address, proposal: VersionProposal) -> MonitorFinding {
     match proposal {
         VersionProposal::Upgrade => MonitorFinding::UpgradeProposed {
             proposal_id,

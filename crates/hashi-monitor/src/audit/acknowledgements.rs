@@ -29,6 +29,7 @@ struct AcknowledgementFile {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UpgradeEntry {
+    version: u64,
     digest: String,
     exclusive: bool,
 }
@@ -38,8 +39,8 @@ pub(super) struct AcknowledgementList {
     pub(super) acknowledged: BTreeSet<FindingIdentity>,
     /// Types of later package versions, in Sui's canonical form.
     pub(super) ignored_types: BTreeSet<String>,
-    /// The upgrade pairs a runner rebuilt, as (digest, exclusive).
-    pub(super) upgrades: BTreeSet<(String, bool)>,
+    /// The upgrades a runner rebuilt, as (version, digest, exclusive).
+    pub(super) upgrades: BTreeSet<(u64, String, bool)>,
 }
 
 #[derive(Deserialize)]
@@ -162,7 +163,13 @@ fn parse_acknowledgements(text: &str) -> anyhow::Result<AcknowledgementList> {
         upgrades: file
             .upgrades
             .iter()
-            .map(|entry| Ok((canonical_digest(&entry.digest)?, entry.exclusive)))
+            .map(|entry| {
+                Ok((
+                    entry.version,
+                    canonical_digest(&entry.digest)?,
+                    entry.exclusive,
+                ))
+            })
             .collect::<anyhow::Result<_>>()?,
     })
 }
@@ -501,22 +508,29 @@ mod tests {
     }
 
     #[test]
-    fn upgrades_read_as_canonical_pairs_of_32_byte_digests() {
+    fn upgrades_read_as_versions_with_canonical_32_byte_digests() {
         let text = format!(
-            "upgrades:\n  - {{digest: \"0x{}\", exclusive: true}}\n  - {{digest: \"{}\", exclusive: false}}\n",
+            "upgrades:\n  - {{version: 2, digest: \"0x{}\", exclusive: true}}\n  - {{version: 3, digest: \"{}\", exclusive: false}}\n",
             "AB".repeat(32),
             "cd".repeat(32)
         );
         assert_eq!(
             parse_acknowledgements(&text).unwrap().upgrades,
             BTreeSet::from([
-                (format!("0x{}", "ab".repeat(32)), true),
-                (format!("0x{}", "cd".repeat(32)), false),
+                (2, format!("0x{}", "ab".repeat(32)), true),
+                (3, format!("0x{}", "cd".repeat(32)), false),
             ])
         );
-        for digest in ["ab".repeat(31), "not hex".to_string()] {
-            let text = format!("upgrades:\n  - {{digest: \"{digest}\", exclusive: true}}\n");
-            assert!(parse_acknowledgements(&text).is_err(), "{digest}");
+        for entry in [
+            format!(
+                "{{version: 2, digest: \"{}\", exclusive: true}}",
+                "ab".repeat(31)
+            ),
+            "{version: 2, digest: \"not hex\", exclusive: true}".to_string(),
+            format!("{{digest: \"{}\", exclusive: true}}", "ab".repeat(32)),
+        ] {
+            let text = format!("upgrades:\n  - {entry}\n");
+            assert!(parse_acknowledgements(&text).is_err(), "{entry}");
         }
     }
 

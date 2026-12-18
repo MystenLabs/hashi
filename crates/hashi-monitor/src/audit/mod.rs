@@ -201,7 +201,7 @@ pub struct Auditor {
     /// Types of later package versions this release does not know, kept
     /// across restarts.
     unknown_types: BTreeSet<(String, UnknownTypeUse)>,
-    listed_upgrades: BTreeSet<(String, bool)>,
+    listed_upgrades: BTreeSet<(u64, String, bool)>,
     executed_upgrades: BTreeMap<u64, ExecutedUpgrade>,
     upgrades_without_proposal: BTreeMap<u64, Address>,
     enabling_proposals: BTreeSet<(Address, u64)>,
