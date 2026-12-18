@@ -23,15 +23,15 @@
 //!    Before each Bitcoin tick, re-read Hashi's deposit settings. See `settings`.
 //! 6. Every `MAINTENANCE_INTERVAL`, run one maintenance tick in this order:
 //!    1. Remove the closed machines and add their flows to the pool. Log the open flows.
-//!       Re-read the acknowledgement file, then report the unknown types and
-//!       the version findings.
+//!       Re-read the acknowledgement file, then report the unknown types. Locate and judge the
+//!       waiting version read, then report the version findings.
 //!       This step is first, so each later step sees only open machines, a current pool and the
 //!       current acknowledgements.
 //!    2. Check Bitcoin when the pool check is due.
 //!    3. Check that the UTXO pool backs the hBTC supply.
 //!    4. Report timing violations and stalled deposit approvals, and judge suspect spends. These have no order rule.
-//!    5. Report a source, the pool check, or the hBTC supply or settings read that is behind
-//!       its limit.
+//!    5. Report a source, the pool check, or the hBTC supply, settings or version read that
+//!       is behind its limit.
 //!       This step comes after steps 2 and 3, so a check that succeeds in this tick is not stale.
 //!    6. Save the snapshot once `SNAPSHOT_SAVE_INTERVAL` seconds have passed since the last save,
 //!       or sooner after a finding the file doesn't list first shows, a shown one is forgotten, or a
@@ -91,6 +91,7 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::time::Duration;
 use sui_sdk_types::Address;
+use versions::VersionReads;
 
 mod acknowledgements;
 mod approval_checks;
@@ -205,7 +206,7 @@ pub struct Auditor {
     executed_upgrades: BTreeMap<u64, ExecutedUpgrade>,
     upgrades_without_proposal: BTreeMap<u64, Address>,
     enabling_proposals: BTreeSet<(Address, u64)>,
-    enabled_at_last_tick: BTreeSet<u64>,
+    version_reads: VersionReads,
     shown_findings: BTreeSet<FindingIdentity>,
     suppression_save_due: bool,
 }
@@ -279,21 +280,21 @@ impl Auditor {
             executed_upgrades: BTreeMap::new(),
             upgrades_without_proposal: BTreeMap::new(),
             enabling_proposals: BTreeSet::new(),
-            enabled_at_last_tick: BTreeSet::new(),
+            version_reads: VersionReads::default(),
             shown_findings: BTreeSet::new(),
             suppression_save_due: false,
         };
-        auditor.enabled_at_last_tick = auditor.rpc_pollers.enabled_versions.clone();
-        if let Some(state) = state {
-            auditor.restore(state);
-        }
-        if let Some(newest) = auditor.rpc_pollers.newest_package {
+        auditor.resume(state);
+        let startup_read = std::mem::take(&mut auditor.rpc_pollers.startup_read);
+        if let Some(newest) = startup_read.upgrade_cap {
             auditor
                 .rpc_pollers
                 .sui_poller
                 .seed_package_versions(newest)
                 .await?;
         }
+        let changed_by = auditor.rpc_pollers.startup_changed_by.take();
+        auditor.offer_version_read(startup_read, changed_by);
         auditor.reload_acknowledgements().await;
         auditor.report_unknown_types();
         // A pruned start leaves the pool incomplete.
@@ -361,6 +362,22 @@ impl Auditor {
                 .map(|(version, package)| (*version, *package))
                 .collect(),
             enabling_proposals: self.enabling_proposals.iter().copied().collect(),
+            judged_version_read: self.version_reads.judged.clone(),
+            unjudged_version_events: self.version_reads.unjudged_events.clone(),
+            unexplained_version_changes: self.version_reads.unexplained.values().cloned().collect(),
+            judged_upgrade_caps: self
+                .version_reads
+                .judged_caps
+                .iter()
+                .map(|(version, package)| (*version, *package))
+                .collect(),
+        }
+    }
+
+    fn resume(&mut self, state: Option<AuditState>) {
+        match state {
+            Some(state) => self.restore(state),
+            None => self.version_reads.judged = Some(versions::published()),
         }
     }
 
@@ -395,6 +412,17 @@ impl Auditor {
         self.upgrades_without_proposal
             .extend(state.upgrades_without_proposal);
         self.enabling_proposals.extend(state.enabling_proposals);
+        self.version_reads.judged = state.judged_version_read;
+        self.version_reads.unjudged_events = state.unjudged_version_events;
+        self.version_reads
+            .judged_caps
+            .extend(state.judged_upgrade_caps);
+        self.version_reads.unexplained.extend(
+            state
+                .unexplained_version_changes
+                .into_iter()
+                .map(|change| (change.1.hashi_version, change)),
+        );
     }
 
     fn ingest(&mut self, event: MonitorEvent) -> Vec<MonitorFinding> {
@@ -578,14 +606,15 @@ impl Auditor {
         self.report_findings("deposits", stall.as_slice());
     }
 
-    /// Report a source, the pool check, or the hBTC supply or settings read that is behind
-    /// its limit.
+    /// Report a source, the pool check, or the hBTC supply, settings or version read that is
+    /// behind its limit.
     fn check_staleness(&mut self) {
         let now = now_timestamp_secs();
         let mut stale = self.rpc_pollers.stale_sources(now);
         stale.extend(self.stale_pool_check(now));
         stale.extend(self.stale_hbtc_supply(now));
         stale.extend(self.stale_settings(now));
+        stale.extend(self.stale_version_read(now));
         self.report_findings("progress", &stale);
     }
 
@@ -609,7 +638,7 @@ impl Auditor {
         self.gc_and_update_pool();
         self.reload_acknowledgements().await;
         self.report_unknown_types();
-        self.report_versions();
+        self.report_versions().await;
         self.check_utxo_pool_if_due();
         self.check_hbtc_supply().await;
         // These have no order rule.
@@ -801,7 +830,7 @@ mod tests {
             executed_upgrades: BTreeMap::new(),
             upgrades_without_proposal: BTreeMap::new(),
             enabling_proposals: BTreeSet::new(),
-            enabled_at_last_tick: BTreeSet::new(),
+            version_reads: VersionReads::default(),
             shown_findings: BTreeSet::new(),
             suppression_save_due: false,
         }
@@ -1028,7 +1057,7 @@ mod tests {
             executed_upgrades: BTreeMap::new(),
             upgrades_without_proposal: BTreeMap::new(),
             enabling_proposals: BTreeSet::new(),
-            enabled_at_last_tick: BTreeSet::new(),
+            version_reads: VersionReads::default(),
             shown_findings: BTreeSet::new(),
             suppression_save_due: false,
         }

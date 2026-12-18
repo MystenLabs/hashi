@@ -64,7 +64,7 @@ a fault that moves no Bitcoin. A notice tells of a change and needs no action.
 | `GuardianInconsistency` | Essential | Two logs for one `seq`, a missing `seq`, a skip of more than 10 seqs, or a log with an output address that the monitor cannot read. |
 | `GuardianClockSkew` | Warning | A guardian log's signed time differs from S3's time by more than 30 s. The cause is the guardian's clock or a slow S3 write. |
 | `BtcRpcInconsistency` | Essential | A Bitcoin answer contradicts an earlier one: a lying node or a reorg. |
-| `SourceStale` | Essential | Sui, the guardian, or Bitcoin is checked more than 3 hours behind, no pool check succeeded for `pool_check_interval_secs` plus 3 hours, no hBTC supply or settings read succeeded for 3 hours, or no pause key check succeeded for 3 hours. |
+| `SourceStale` | Essential | Sui, the guardian, or Bitcoin is checked more than 3 hours behind, no pool check succeeded for `pool_check_interval_secs` plus 3 hours, no hBTC supply or settings read succeeded for 3 hours, no version read was judged for 3 hours, or no pause key check succeeded for 3 hours. |
 | `SnapshotStale` | Essential | No snapshot save has succeeded for 12 hours. |
 | `PauseKeyUnusable` | Essential | A pause key can't be read, or its address balance can't cover every pause step it may sign. See [Pause key balances](#pause-key-balances). |
 | `AcknowledgementFileUnreadable` | Warning | The acknowledgement file can't be read or parsed. The last list read since startup stays in use. |
@@ -76,6 +76,7 @@ a fault that moves no Bitcoin. A notice tells of a change and needs no action.
 | `UpgradeWithoutProposal` | Essential | A package upgrade without its upgrade proposal. |
 | `VersionEnabled` | Essential | A proposal enabled a retired or unpublished package version. |
 | `VersionNotRebuilt` | Essential | An enabled package version not yet acknowledged as rebuilt. |
+| `VersionChangeUnexplained` | Essential | The `UpgradeCap`'s version or package, or the enabled versions, don't follow from the version events. |
 
 ### Acknowledging a finding
 
@@ -111,15 +112,18 @@ ignored_types:
 The essential version findings repeat every 5 minutes. Acknowledge
 `UpgradeWithoutProposal` and `VersionNotRebuilt` by version once you have
 rebuilt it, and `VersionEnabled` by `<proposal id>:<version>` once you know
-why. An `UpgradeUnlisted` clears only when `upgrades` lists the release you
-rebuilt: its `PACKAGE_VERSION`, unquoted, its digest, and the `exclusive` flag
-our release notes give. That entry also clears the version's
-`VersionNotRebuilt`. Quote each subject, in one `acknowledgements` list:
+why. Acknowledge `VersionChangeUnexplained` by the `hashi_version` it prints
+only once the Hashi team has explained it. An `UpgradeUnlisted` clears only when `upgrades`
+lists the release you rebuilt: its `PACKAGE_VERSION`, unquoted, its digest, and
+the `exclusive` flag our release notes give. That entry also clears the
+version's `VersionNotRebuilt`, unless the `UpgradeCap` named another package.
+Quote each subject, in one `acknowledgements` list:
 
 ```yaml
 acknowledgements:
   - {kind: VersionNotRebuilt, subject: "1"}
   - {kind: VersionEnabled, subject: "<proposal id>:<version>"}
+  - {kind: VersionChangeUnexplained, subject: "<hashi_version>"}
 upgrades:
   - {version: 2, digest: "0x<64 hex digits>", exclusive: false}
 ```
@@ -154,7 +158,8 @@ cargo run -p hashi-monitor -- \
   the position of each source, every open flow, the deposit approvals still
   being checked, when the last full Bitcoin pass ran, which findings that can
   be acknowledged have shown, the Hashi package versions, unknown types and
-  version changes learned, and the UTXO pool.
+  version changes learned, the last judged version read, the version changes
+  judged unexplained, and the UTXO pool.
 - A restart continues from the snapshot. It reads no event twice and skips
   none.
 - The first run has no snapshot. It starts at the bridge's genesis with an
@@ -171,7 +176,8 @@ cargo run -p hashi-monitor -- \
   deployment or one that does not parse stops the monitor. Check the config,
   or delete `snapshot.json` to start again from genesis.
 - The snapshot is durable state, not a cache. Without it, the next start is a
-  first run from genesis.
+  first run from genesis, which can't judge past version reads, so it loses
+  what they showed, each `VersionChangeUnexplained` included.
 - A snapshot from a monitor before unapproved deposits were tracked loads
   every held deposit as approved. That monitor did not record approvals.
   Deposits paid after the upgrade are exact. To make the old ones exact too,

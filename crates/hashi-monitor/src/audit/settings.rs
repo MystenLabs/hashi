@@ -13,7 +13,7 @@ use hashi_types::guardian::time::now_timestamp_secs;
 use std::time::Duration;
 
 const SOURCE_SETTINGS: &str = "settings";
-const SETTINGS_READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const SETTINGS_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const SETTINGS_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 impl Auditor {
@@ -47,6 +47,8 @@ impl Auditor {
     }
 
     fn apply_settings(&mut self, read: SettingsRead) {
+        let version_read = read.version_read();
+        let changed_by = read.changed_by;
         let onchain = read.settings;
         let pollers = &mut self.rpc_pollers;
         let applied = lower_settings(
@@ -74,9 +76,9 @@ impl Auditor {
             pollers.settings = applied;
         }
         pollers.settings_version = read.version;
-        pollers.enabled_versions = read.enabled_versions;
         pollers.settings_read_at = now_timestamp_secs();
         self.metrics.set_deposit_settings(applied, onchain);
+        self.offer_version_read(version_read, changed_by);
     }
 
     pub(super) fn stale_settings(&self, now: UnixSeconds) -> Option<MonitorFinding> {
@@ -157,6 +159,7 @@ mod tests {
     use crate::domain::SuiDepositApprovedEvent;
     use crate::metrics::MonitorMetrics;
     use crate::rpc::sui::tests::poller_serving_hashi;
+    use crate::rpc::sui::versions::VersionRead;
     use crate::test_utils::btc_rpc_answering;
     use crate::test_utils::p2wpkh;
     use crate::test_utils::synced_btc_node_answers;
@@ -171,6 +174,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::sync::Arc;
     use sui_sdk_types::Address;
+    use sui_sdk_types::Digest;
 
     fn settings(confirmation_threshold: u64, deposit_delay_secs: u64) -> HashiSettings {
         HashiSettings {
@@ -185,6 +189,7 @@ mod tests {
             version,
             enabled_versions: BTreeSet::new(),
             newest_package: None,
+            changed_by: Some(Digest::default()),
         }
     }
 
@@ -302,12 +307,7 @@ mod tests {
         let mut auditor = auditor_with_pool().await;
         auditor.rpc_pollers.settings_read_at = 0;
 
-        auditor.apply_settings(SettingsRead {
-            settings: settings(3, 300),
-            version: 7,
-            enabled_versions: BTreeSet::new(),
-            newest_package: None,
-        });
+        auditor.apply_settings(read(7));
 
         let pollers = &auditor.rpc_pollers;
         assert_eq!(pollers.settings, settings(3, 300));
@@ -316,6 +316,27 @@ mod tests {
         assert_eq!(pollers.btc_client.required_confirmations(), 3);
         assert_eq!(pollers.reference_btc.confirmations(), 3);
         assert!(pollers.settings_read_at > 0);
+    }
+
+    #[tokio::test]
+    async fn an_applied_read_waits_to_be_judged_as_the_version_read() {
+        let mut auditor = auditor_with_pool().await;
+        let cap = Some((2, Address::new([0x22; 32])));
+
+        auditor.apply_settings(SettingsRead {
+            enabled_versions: BTreeSet::from([1, 2]),
+            newest_package: cap,
+            ..read(7)
+        });
+
+        assert_eq!(
+            auditor.version_reads.pending.map(|pending| pending.read),
+            Some(VersionRead {
+                hashi_version: 7,
+                upgrade_cap: cap,
+                enabled_versions: BTreeSet::from([1, 2]),
+            })
+        );
     }
 
     #[tokio::test]

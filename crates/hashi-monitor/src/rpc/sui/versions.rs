@@ -1,6 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -52,7 +53,7 @@ impl VersionProposal {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum VersionEvent {
     Upgraded {
         version: u64,
@@ -63,6 +64,20 @@ pub enum VersionEvent {
         proposal_id: Address,
         version: u64,
     },
+    Disabled {
+        version: u64,
+    },
+    EnabledAgain {
+        proposal_id: Address,
+        version: u64,
+    },
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct VersionRead {
+    pub hashi_version: u64,
+    pub upgrade_cap: Option<(u64, Address)>,
+    pub enabled_versions: BTreeSet<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -80,6 +95,7 @@ impl SuiPoller {
     pub(super) fn read_executed_proposal(
         &self,
         executed: &ProposalExecuted,
+        hashi_version: u64,
         upgrade_pairs: &mut VecDeque<(String, bool)>,
         poll: &mut SuiPoll,
     ) -> anyhow::Result<()> {
@@ -91,13 +107,18 @@ impl SuiPoller {
             }
             Some(VersionProposal::Change(VersionChange::Enable)) => {
                 let EnableVersion { version } = decode_data(executed)?;
-                poll.versions.push(VersionEvent::Enabled {
-                    proposal_id,
-                    version,
-                });
+                poll.versions.push((
+                    hashi_version,
+                    VersionEvent::Enabled {
+                        proposal_id,
+                        version,
+                    },
+                ));
             }
             Some(VersionProposal::Change(VersionChange::Disable)) => {
                 let DisableVersion { version } = decode_data(executed)?;
+                poll.versions
+                    .push((hashi_version, VersionEvent::Disabled { version }));
                 poll.findings.push(MonitorFinding::VersionDisabled {
                     proposal_id,
                     version,
