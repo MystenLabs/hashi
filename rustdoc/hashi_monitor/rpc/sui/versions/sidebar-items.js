@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["VersionEvent","VersionProposal"],"fn":["digest_hex"],"struct":["ExecutedUpgrade"]};

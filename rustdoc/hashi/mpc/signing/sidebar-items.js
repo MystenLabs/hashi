@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["FillRefusal","RetainedPresigs"],"struct":["IdentityInputs","PresigBatchIdentity","RefillRequest","SignInput","SigningManager","SkippedBatch"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["knows_later_type","package_genesis"],"mod":["approval","hbtc_supply","versions"],"struct":["Genesis","HashiSettings","SettingsRead","SuiPoll","SuiPoller"]};
