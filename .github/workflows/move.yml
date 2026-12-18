@@ -49,6 +49,7 @@ jobs:
               - '.github/workflows/move.yml'
             compat:
               - 'crates/hashi/tests/move_upgrade_compat.rs'
+              - 'crates/hashi/tests/common/**'
               - 'crates/hashi/src/publish.rs'
               - 'crates/hashi/Cargo.toml'
               - 'Cargo.lock'

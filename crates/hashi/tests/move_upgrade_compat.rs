@@ -73,6 +73,12 @@ use move_binary_format::compatibility::Compatibility;
 use move_binary_format::normalized;
 use move_core_types::account_address::AccountAddress;
 
+mod common;
+
+use common::build_current_source;
+use common::deserialize_modules;
+use common::workspace_package_path;
+
 /// Normalize a `CompiledModule` into the representation the compatibility
 /// checker consumes. `include_code = true` matches what the on-chain adapter
 /// uses (`check_compatibility(..)` passes `include code = true`).
@@ -196,100 +202,6 @@ fn assert_compatible_upgrade(
     }
 
     Ok(())
-}
-
-/// Build `packages/hashi` from source and return its compiled modules.
-///
-/// Reuses [`hashi::publish::build_package`], which shells out to
-/// `sui move build --dump-bytecode-as-base64 --no-tree-shaking`. Any failure
-/// (including a missing `sui` binary) is propagated — this is a required gate
-/// and must not skip.
-///
-/// The build is **environment-agnostic**: `environment: None` is passed so
-/// modules are emitted with `0x0` self-addresses (which
-/// [`substitute_self_address`] later rebases onto the snapshot's address).
-/// Passing `-e testnet` requires a sui client config to resolve the env; with
-/// none present the CLI emits no JSON to stdout and the parse fails with
-/// `expected value at line 1 column 1`. An env-agnostic build emits valid JSON
-/// with `0x0`-addressed modules — exactly what this gate expects.
-///
-/// We DO pass a throwaway `--client.config`. Without a client config the CLI
-/// can try to create one and print an interactive `create one [Y/n]?` prompt —
-/// in non-interactive CI that prompt is written to *stdout*, so it would
-/// prefix the `--dump-bytecode-as-base64` JSON and break the parse. A minimal
-/// config (with a `testnet` env carrying its `chain_id`) skips the prompt and
-/// needs no network for chain-id resolution; `--no-tree-shaking` already avoids
-/// the other RPC call, so the build is offline apart from fetching the
-/// git-pinned framework deps.
-fn build_current_source() -> Result<Vec<CompiledModule>> {
-    let package_path = workspace_package_path();
-    anyhow::ensure!(
-        package_path.exists(),
-        "Move package path does not exist: {}",
-        package_path.display()
-    );
-
-    let sui_binary = std::env::var("SUI_BINARY").unwrap_or_else(|_| "sui".to_string());
-
-    // Throwaway client config so the CLI never prompts. `_config_dir` keeps the
-    // temp dir alive for the duration of the build.
-    let (_config_dir, client_config_path) =
-        write_throwaway_client_config().context("preparing throwaway sui client config")?;
-
-    // Build environment-agnostic: no `-e`, so modules come out at `0x0`. See the
-    // doc comment above for why `-e testnet` breaks the JSON parse here.
-    let params = hashi::publish::BuildParams {
-        sui_binary: std::path::Path::new(&sui_binary),
-        package_path: &package_path,
-        client_config: Some(&client_config_path),
-        environment: None,
-    };
-
-    let publish = hashi::publish::build_package(&params).with_context(|| {
-        format!(
-            "building packages/hashi with `{sui_binary}` failed (is the sui CLI installed and on \
-             PATH / SUI_BINARY?)"
-        )
-    })?;
-
-    deserialize_modules(&publish.modules).context("deserializing freshly-built modules")
-}
-
-/// Write a minimal, self-contained `sui` client config into a fresh temp dir
-/// and return `(temp_dir_guard, client_yaml_path)`.
-///
-/// The config declares the `testnet`/`mainnet` envs (with their chain ids so no
-/// network round-trip is needed to resolve them) and points at an empty
-/// keystore. It exists purely to stop the CLI from prompting to create one;
-/// nothing in it is used to sign or reach the network for the build.
-fn write_throwaway_client_config() -> Result<(tempfile::TempDir, PathBuf)> {
-    let dir = tempfile::tempdir().context("creating temp dir for sui client config")?;
-    let keystore_path = dir.path().join("sui.keystore");
-    std::fs::write(&keystore_path, "[]").context("writing empty keystore")?;
-
-    let client_yaml = dir.path().join("client.yaml");
-    let contents = format!(
-        "---\n\
-         keystore:\n\
-         \x20 File: {keystore}\n\
-         envs:\n\
-         \x20 - alias: testnet\n\
-         \x20   rpc: \"https://fullnode.testnet.sui.io:443\"\n\
-         \x20   ws: ~\n\
-         \x20   basic_auth: ~\n\
-         \x20   chain_id: 4c78adac\n\
-         \x20 - alias: mainnet\n\
-         \x20   rpc: \"https://fullnode.mainnet.sui.io:443\"\n\
-         \x20   ws: ~\n\
-         \x20   basic_auth: ~\n\
-         \x20   chain_id: 35834a8a\n\
-         active_env: testnet\n\
-         active_address: ~\n",
-        keystore = keystore_path.display()
-    );
-    std::fs::write(&client_yaml, contents).context("writing client.yaml")?;
-
-    Ok((dir, client_yaml))
 }
 
 /// Parse `packages/hashi/Published.toml` into its per-network entries. This
@@ -458,27 +370,6 @@ fn load_snapshot(dir: &Path) -> Result<(SnapshotManifest, Vec<CompiledModule>)> 
     }
 
     Ok((manifest, modules))
-}
-
-/// Deserialize raw module bytecode into `CompiledModule`s.
-fn deserialize_modules(raw: &[Vec<u8>]) -> Result<Vec<CompiledModule>> {
-    raw.iter()
-        .enumerate()
-        .map(|(i, bytes)| {
-            CompiledModule::deserialize_with_defaults(bytes)
-                .map_err(|e| anyhow::anyhow!("failed to deserialize module #{i}: {e:?}"))
-        })
-        .collect()
-}
-
-/// Absolute path to `packages/hashi` relative to this crate.
-fn workspace_package_path() -> PathBuf {
-    // CARGO_MANIFEST_DIR = <workspace>/crates/hashi
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("packages")
-        .join("hashi")
 }
 
 // ───────────────────────────── the real gate ─────────────────────────────
