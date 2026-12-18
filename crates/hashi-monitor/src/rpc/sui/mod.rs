@@ -82,6 +82,7 @@ use crate::time::utc_timestamp;
 use versions::PROPOSAL_READ_BUDGET;
 use versions::VersionEvent;
 use versions::VersionProposal;
+use versions::unread_notice;
 
 pub mod approval;
 pub mod hbtc_supply;
@@ -486,10 +487,16 @@ impl SuiPoller {
             }
             self.parse_transaction(transaction, &mut poll, &mut proposals)?;
         }
-        poll.findings.extend(
-            self.version_proposal_notices(proposals, PROPOSAL_READ_BUDGET)
-                .await,
-        );
+        let (slots, proposals): (Vec<_>, Vec<_>) = proposals
+            .into_iter()
+            .map(|(slot, proposal_id, proposal)| (slot, (proposal_id, proposal)))
+            .unzip();
+        let notices = self
+            .version_proposal_notices(proposals, PROPOSAL_READ_BUDGET)
+            .await;
+        for (slot, notice) in slots.into_iter().zip(notices) {
+            poll.findings[slot] = notice;
+        }
 
         let scanned_through_timestamp = self.checkpoint_timestamp(completed_checkpoint).await?;
         self.next_checkpoint = completed_checkpoint.saturating_add(1);
@@ -663,7 +670,7 @@ impl SuiPoller {
         &mut self,
         transaction: ExecutedTransaction,
         poll: &mut SuiPoll,
-        proposals: &mut Vec<(Address, VersionProposal)>,
+        proposals: &mut Vec<(usize, Address, VersionProposal)>,
     ) -> anyhow::Result<()> {
         let checkpoint = transaction.checkpoint;
         let sui_events = transaction
@@ -695,10 +702,15 @@ impl SuiPoller {
                         pair: upgrade_pairs.pop_front(),
                     });
                 }
-                Some(HashiEvent::ProposalCreated(created)) => proposals.extend(
-                    VersionProposal::of(&self.package_versions, &created.proposal_type)
-                        .map(|proposal| (created.proposal_id, proposal)),
-                ),
+                Some(HashiEvent::ProposalCreated(created)) => {
+                    if let Some(proposal) =
+                        VersionProposal::of(&self.package_versions, &created.proposal_type)
+                    {
+                        proposals.push((poll.findings.len(), created.proposal_id, proposal));
+                        poll.findings
+                            .push(unread_notice(created.proposal_id, proposal));
+                    }
+                }
                 Some(HashiEvent::ProposalExecuted(executed)) => {
                     self.read_executed_proposal(executed, &mut upgrade_pairs, poll)?
                 }
@@ -1967,6 +1979,59 @@ pub mod tests {
                     proposal_id: enable,
                     change: VersionChange::Enable,
                     version: None,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn version_notices_keep_chain_order() {
+        let (enable, disable, upgrade) = (
+            Address::new([0x55; 32]),
+            Address::new([0x66; 32]),
+            Address::new([0x77; 32]),
+        );
+        let (mut poller, _) = scripted_poller_serving(
+            vec![transaction_at(
+                40,
+                Some(vec![
+                    event_with(
+                        proposal_event("ProposalCreated", "enable_version::EnableVersion"),
+                        (enable, 0u64),
+                    ),
+                    event_with(
+                        proposal_event("ProposalExecuted", "disable_version::DisableVersion"),
+                        (disable, 1u64),
+                    ),
+                    event_with(
+                        proposal_event("ProposalCreated", "upgrade::Upgrade"),
+                        (upgrade, 0u64),
+                    ),
+                ]),
+                Some("digest"),
+            )],
+            BTreeMap::from([(upgrade, upgrade_proposal(upgrade))]),
+        )
+        .await;
+
+        let poll = poller.poll(100).await.unwrap().unwrap();
+
+        assert_eq!(
+            poll.findings,
+            vec![
+                MonitorFinding::VersionChangeProposed {
+                    proposal_id: enable,
+                    change: VersionChange::Enable,
+                    version: None,
+                },
+                MonitorFinding::VersionDisabled {
+                    proposal_id: disable,
+                    version: 1,
+                },
+                MonitorFinding::UpgradeProposed {
+                    proposal_id: upgrade,
+                    digest: Some(format!("0x{}", "cd".repeat(32))),
+                    exclusive: Some(true),
                 },
             ]
         );
