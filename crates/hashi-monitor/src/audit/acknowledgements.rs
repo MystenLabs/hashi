@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::BTreeSet;
-use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::Context;
@@ -13,7 +12,6 @@ use super::Auditor;
 use crate::findings::BtcRpcInconsistency;
 use crate::findings::FindingIdentity;
 use crate::findings::MonitorFinding;
-use crate::rpc::btc::OutpointState;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,15 +63,16 @@ impl Auditor {
         let mut reported = Vec::with_capacity(findings.len());
         for finding in findings {
             let identity = finding.identity();
-            if identity.as_ref().is_some_and(|identity| {
-                self.shown_findings.contains(identity) && self.acknowledged.contains(identity)
-            }) {
+            if identity
+                .as_ref()
+                .is_some_and(|identity| self.suppresses(identity))
+            {
                 tracing::info!(phase, %finding, "acknowledged finding");
             } else {
                 if let Some(identity) = identity {
                     let listed = self.acknowledged.contains(&identity);
                     if self.shown_findings.insert(identity) && !listed {
-                        self.shown_findings_save_due = true;
+                        self.suppression_save_due = true;
                     }
                 }
                 reported.push(finding.clone());
@@ -82,25 +81,26 @@ impl Auditor {
         reported
     }
 
-    pub(super) fn forget_shown_for_unspent(&mut self, states: &HashMap<OutPoint, OutpointState>) {
-        for (&outpoint, state) in states {
-            if !matches!(state, OutpointState::Unspent { .. }) {
-                continue;
-            }
-            let spent = MonitorFinding::UtxoUnexpectedSpend {
-                outpoint,
-                amount: 0,
-            };
-            let vanished = MonitorFinding::BtcRpcInconsistency(BtcRpcInconsistency::UtxoVanished {
-                outpoint,
-                first_seen: 0,
-            });
-            for identity in [spent, vanished]
-                .iter()
-                .filter_map(MonitorFinding::identity)
-            {
-                self.shown_findings_save_due |= self.shown_findings.remove(&identity);
-            }
+    pub(super) fn suppresses(&self, identity: &FindingIdentity) -> bool {
+        self.shown_findings.contains(identity) && self.acknowledged.contains(identity)
+    }
+
+    pub(super) fn forget_shown_for(&mut self, outpoint: OutPoint) {
+        let spent = MonitorFinding::UtxoUnexpectedSpend {
+            outpoint,
+            amount: 0,
+        };
+        let vanished = MonitorFinding::BtcRpcInconsistency(BtcRpcInconsistency::UtxoVanished {
+            outpoint,
+            first_seen: 0,
+        });
+        self.forget_shown(&spent);
+        self.forget_shown(&vanished);
+    }
+
+    pub(super) fn forget_shown(&mut self, finding: &MonitorFinding) {
+        if let Some(identity) = finding.identity() {
+            self.suppression_save_due |= self.shown_findings.remove(&identity);
         }
     }
 }
@@ -152,12 +152,14 @@ mod tests {
     use crate::domain::BtcConfirmedDeposit;
     use crate::domain::DepositId;
     use crate::metrics::MonitorMetrics;
+    use crate::rpc::btc::OutpointState;
     use crate::test_utils::approved;
     use crate::test_utils::p2wpkh;
     use crate::test_utils::txid;
     use bitcoin::Amount;
     use bitcoin::TxOut;
     use hashi_types::guardian::time::now_timestamp_secs;
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     fn outpoint(fill: u8) -> OutPoint {

@@ -83,8 +83,9 @@ acknowledgements:
 
 The monitor reads the file at startup and every 5 minutes. A listed finding
 then repeats only as an INFO line `acknowledged finding`: no metric, no
-autopause. Its first report always shows, and so does the next one after a
-pool check reads the outpoint unspent. A restart can show it once more. An
+autopause. Its first report always shows, and so does the first spend or
+vanishing seen after a pool check, or the re-read of a pending withdrawal's
+input, reads the outpoint unspent. A restart can show it once more. An
 acknowledged outpoint still counts in the pool value.
 
 ## Running the monitor
