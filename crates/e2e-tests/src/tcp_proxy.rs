@@ -3,10 +3,10 @@
 
 //! A severable TCP forwarding proxy.
 //!
-//! Tests interpose this between a Hashi node and the Sui fullnode to
-//! simulate a network outage: [`TcpProxy::sever`] cuts every live
-//! connection and refuses new ones (the node's streams break and its
-//! reconnect attempts fail fast), and [`TcpProxy::restore`] lets the
+//! [`SuiProxy`](crate::sui_proxy::SuiProxy) puts this in front of its gRPC
+//! server, so a test can simulate a network outage: [`TcpProxy::sever`]
+//! cuts every live connection and refuses new ones (the node's streams break
+//! and its reconnect attempts fail fast), and [`TcpProxy::restore`] lets the
 //! next reconnect attempt through.
 
 use std::net::SocketAddr;

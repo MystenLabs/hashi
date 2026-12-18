@@ -314,9 +314,9 @@ pub struct HashiNetwork {
     /// Guardian parameters, published on-chain by the launch tx.
     guardian: hashi::publish::GuardianConfig,
     nodes: Vec<HashiNodeHandle>,
-    /// The severable Sui RPC proxy in front of the node selected via
+    /// The Sui RPC proxy in front of the node selected via
     /// `with_sui_rpc_proxy_for_node`, if any.
-    sui_rpc_proxy: Option<crate::tcp_proxy::TcpProxy>,
+    sui_rpc_proxy: Option<crate::sui_proxy::SuiProxy>,
 }
 
 impl HashiNetwork {
@@ -324,8 +324,8 @@ impl HashiNetwork {
         &self.nodes
     }
 
-    /// The severable Sui RPC proxy set up by `with_sui_rpc_proxy_for_node`.
-    pub fn sui_rpc_proxy(&self) -> Option<&crate::tcp_proxy::TcpProxy> {
+    /// The Sui RPC proxy set up by `with_sui_rpc_proxy_for_node`.
+    pub fn sui_rpc_proxy(&self) -> Option<&crate::sui_proxy::SuiProxy> {
         self.sui_rpc_proxy.as_ref()
     }
 
@@ -471,9 +471,9 @@ pub struct HashiNetworkBuilder {
     /// answers every complaint when `test_corrupt_shares_target` is set, and
     /// otherwise keeps the production default (answer none).
     pub complaint_response_policy: Option<ComplaintResponsePolicy>,
-    /// Node index whose Sui RPC connection is routed through a severable
-    /// [`TcpProxy`](crate::tcp_proxy::TcpProxy), so tests can simulate a
-    /// fullnode outage for that node alone.
+    /// Node index whose Sui RPC connection is routed through a
+    /// [`SuiProxy`](crate::sui_proxy::SuiProxy), so tests can sever or tamper
+    /// with that node's Sui traffic alone.
     pub sui_rpc_proxy_node: Option<usize>,
     pub enforce_verified_sui_clock: bool,
 }
@@ -561,16 +561,12 @@ impl HashiNetworkBuilder {
     ) -> Result<HashiNetwork> {
         let bitcoin_rpc = bitcoin.rpc_url().to_owned();
         let sui_rpc = sui.rpc_url.clone();
-        // Interpose the severable proxy for the selected node before the
-        // configs are built, so that node dials the proxy from boot.
+        // Interpose the proxy for the selected node before the configs are
+        // built, so that node dials the proxy from boot.
         let sui_rpc_proxy = match self.sui_rpc_proxy_node {
             Some(index) => {
                 assert!(index < self.num_nodes, "proxied node index out of range");
-                let target: std::net::SocketAddr = sui_rpc
-                    .strip_prefix("http://")
-                    .ok_or_else(|| anyhow::anyhow!("unexpected sui rpc url format: {sui_rpc}"))?
-                    .parse()?;
-                Some(crate::tcp_proxy::TcpProxy::start(target).await?)
+                Some(crate::sui_proxy::SuiProxy::start(&sui_rpc).await?)
             }
             None => None,
         };

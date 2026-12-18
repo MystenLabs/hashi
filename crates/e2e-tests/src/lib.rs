@@ -27,6 +27,7 @@ pub mod hashi_network;
 mod proxied_guardian;
 mod publish;
 pub mod sui_network;
+pub mod sui_proxy;
 pub mod tcp_proxy;
 pub mod test_helpers;
 pub mod upgrade_flow;
@@ -270,9 +271,9 @@ impl TestNetworksBuilder {
         self
     }
 
-    /// Route the given node's Sui RPC connection through a severable
-    /// proxy (`hashi_network.sui_rpc_proxy()`), so a test can simulate a
-    /// fullnode outage for that node alone.
+    /// Route the given node's Sui RPC connection through a proxy
+    /// (`hashi_network.sui_rpc_proxy()`) that a test can sever, or use to
+    /// tamper with that node's Sui traffic alone.
     pub fn with_sui_rpc_proxy_for_node(mut self, node_index: usize) -> Self {
         self.hashi_builder = self.hashi_builder.with_sui_rpc_proxy_for_node(node_index);
         self
