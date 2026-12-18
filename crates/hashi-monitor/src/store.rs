@@ -46,6 +46,8 @@ use crate::findings::FindingIdentity;
 use crate::findings::UnknownTypeUse;
 use crate::rpc::guardian::GuardianCursor;
 use crate::rpc::sui::versions::ExecutedUpgrade;
+use crate::rpc::sui::versions::VersionEvent;
+use crate::rpc::sui::versions::VersionRead;
 use crate::state_machine::DepositStateMachine;
 use crate::state_machine::WithdrawalStateMachine;
 
@@ -102,6 +104,14 @@ pub struct AuditState {
     pub upgrades_without_proposal: Vec<(u64, Address)>,
     #[serde(default)]
     pub enabling_proposals: Vec<(Address, u64)>,
+    #[serde(default)]
+    pub judged_version_read: Option<VersionRead>,
+    #[serde(default)]
+    pub unjudged_version_events: Vec<(u64, VersionEvent)>,
+    #[serde(default)]
+    pub unexplained_version_changes: Vec<(u64, VersionRead)>,
+    #[serde(default)]
+    pub judged_upgrade_caps: Vec<(u64, Address)>,
 }
 
 impl Snapshot {
@@ -301,6 +311,21 @@ mod tests {
             )],
             upgrades_without_proposal: vec![(3, Address::new([0x33; 32]))],
             enabling_proposals: vec![(Address::new([0x44; 32]), 4)],
+            judged_version_read: Some(VersionRead {
+                hashi_version: 529,
+                upgrade_cap: Some((2, Address::new([0x22; 32]))),
+                enabled_versions: BTreeSet::from([1, 2]),
+            }),
+            unjudged_version_events: vec![(531, VersionEvent::Disabled { version: 1 })],
+            unexplained_version_changes: vec![(
+                500,
+                VersionRead {
+                    hashi_version: 529,
+                    upgrade_cap: Some((2, Address::new([0x22; 32]))),
+                    enabled_versions: BTreeSet::from([1, 2]),
+                },
+            )],
+            judged_upgrade_caps: vec![(2, Address::new([0x22; 32]))],
         }
     }
 
@@ -393,6 +418,32 @@ mod tests {
         put(&store, &key, serde_json::to_vec(&json).unwrap()).await;
 
         assert_eq!(store.load().await.unwrap(), Some(snapshot));
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_saved_before_the_version_read_loads_with_none() {
+        let store = SnapshotStore::in_memory();
+        let snapshot = Snapshot::new(&Config::for_tests(), state(), pool_with_a_utxo());
+        save(&store, &snapshot).await;
+        let key = Path::from(SNAPSHOT_KEY);
+        let bytes = store.store.get(&key).await.unwrap().bytes().await.unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        for field in [
+            "judged_version_read",
+            "unjudged_version_events",
+            "unexplained_version_changes",
+            "judged_upgrade_caps",
+        ] {
+            json.as_object_mut().unwrap().remove(field).unwrap();
+        }
+        put(&store, &key, serde_json::to_vec(&json).unwrap()).await;
+
+        let loaded = store.load().await.unwrap().unwrap();
+        assert!(loaded.state.judged_version_read.is_none());
+        assert!(loaded.state.unjudged_version_events.is_empty());
+        assert!(loaded.state.unexplained_version_changes.is_empty());
+        assert!(loaded.state.judged_upgrade_caps.is_empty());
+        assert_eq!(loaded.state.deposits, snapshot.state.deposits);
     }
 
     #[tokio::test]

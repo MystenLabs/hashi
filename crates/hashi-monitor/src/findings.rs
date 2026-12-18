@@ -42,6 +42,7 @@ use hashi_types::guardian::time::UnixSeconds;
 use hashi_types::guardian::unix_millis_to_seconds;
 use serde::Deserialize;
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::fmt;
 use sui_sdk_types::Address;
 
@@ -384,6 +385,12 @@ pub enum MonitorFinding {
     VersionNotRebuilt {
         version: u64,
     },
+    VersionChangeUnexplained {
+        previous_hashi_version: u64,
+        hashi_version: u64,
+        upgrade_cap: Option<(u64, Address)>,
+        enabled_versions: BTreeSet<u64>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -465,6 +472,7 @@ impl MonitorFinding {
             | Self::UpgradeWithoutProposal { .. }
             | Self::VersionEnabled { .. }
             | Self::VersionNotRebuilt { .. }
+            | Self::VersionChangeUnexplained { .. }
             | Self::GuardianInconsistency(_) => Tier::Essential,
         }
     }
@@ -519,7 +527,8 @@ impl MonitorFinding {
             | Self::UpgradeUnlisted { .. }
             | Self::UpgradeWithoutProposal { .. }
             | Self::VersionEnabled { .. }
-            | Self::VersionNotRebuilt { .. } => false,
+            | Self::VersionNotRebuilt { .. }
+            | Self::VersionChangeUnexplained { .. } => false,
         }
     }
 
@@ -553,6 +562,7 @@ impl MonitorFinding {
             Self::UpgradeWithoutProposal { .. } => "UpgradeWithoutProposal",
             Self::VersionEnabled { .. } => "VersionEnabled",
             Self::VersionNotRebuilt { .. } => "VersionNotRebuilt",
+            Self::VersionChangeUnexplained { .. } => "VersionChangeUnexplained",
         }
     }
 
@@ -569,6 +579,9 @@ impl MonitorFinding {
                 proposal_id,
                 version,
             } => (None, format!("{proposal_id}:{version}")),
+            Self::VersionChangeUnexplained { hashi_version, .. } => {
+                (None, hashi_version.to_string())
+            }
             Self::WithdrawalUnapproved { .. }
             | Self::WithdrawalStuck { .. }
             | Self::WithdrawalInvalid { .. }
@@ -996,6 +1009,18 @@ impl fmt::Display for MonitorFinding {
             Self::VersionNotRebuilt { version } => {
                 write!(f, "VersionNotRebuilt(version={version})")
             }
+            Self::VersionChangeUnexplained {
+                previous_hashi_version,
+                hashi_version,
+                upgrade_cap,
+                enabled_versions,
+            } => write!(
+                f,
+                "VersionChangeUnexplained(previous_hashi_version={previous_hashi_version}, hashi_version={hashi_version}, upgrade_cap={}, enabled_versions={enabled_versions:?})",
+                upgrade_cap.map_or("none".to_string(), |(version, package)| format!(
+                    "{version}:{package}"
+                ))
+            ),
         }
     }
 }

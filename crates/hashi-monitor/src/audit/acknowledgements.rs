@@ -223,6 +223,15 @@ fn canonical(entry: AcknowledgementEntry) -> anyhow::Result<FindingIdentity> {
                 ..identity
             })
         }
+        ("VersionChangeUnexplained", None) => {
+            let hashi_version: u64 = identity.subject.parse().with_context(|| {
+                format!("{identity}: the subject is not a Hashi object version")
+            })?;
+            Ok(FindingIdentity {
+                subject: hashi_version.to_string(),
+                ..identity
+            })
+        }
         ("VersionEnabled", None) => {
             let (proposal_id, version) = identity
                 .subject
@@ -537,7 +546,7 @@ mod tests {
     #[test]
     fn version_findings_are_acknowledged_by_version_or_proposal_and_an_upgrade_is_not() {
         let proposal_id: Address = "0x44".parse().unwrap();
-        let text = "acknowledgements:\n  - {kind: VersionNotRebuilt, subject: \"02\"}\n  - {kind: UpgradeWithoutProposal, subject: \"3\"}\n  - {kind: VersionEnabled, subject: \"0x44:4\"}\n";
+        let text = "acknowledgements:\n  - {kind: VersionNotRebuilt, subject: \"02\"}\n  - {kind: UpgradeWithoutProposal, subject: \"3\"}\n  - {kind: VersionEnabled, subject: \"0x44:4\"}\n  - {kind: VersionChangeUnexplained, subject: \"0529\"}\n";
         let findings = [
             MonitorFinding::VersionNotRebuilt { version: 2 },
             MonitorFinding::UpgradeWithoutProposal {
@@ -547,6 +556,12 @@ mod tests {
             MonitorFinding::VersionEnabled {
                 proposal_id,
                 version: 4,
+            },
+            MonitorFinding::VersionChangeUnexplained {
+                previous_hashi_version: 1,
+                hashi_version: 529,
+                upgrade_cap: None,
+                enabled_versions: BTreeSet::new(),
             },
         ];
 

@@ -32,15 +32,16 @@ use crate::rpc::guardian::GuardianCursor;
 use crate::rpc::guardian::GuardianWithdrawalsPoller;
 use crate::rpc::sui::HashiSettings;
 use crate::rpc::sui::SuiPoller;
+use crate::rpc::sui::versions::VersionRead;
 use crate::state_machine::DepositStateMachine;
 use crate::state_machine::WithdrawalStateMachine;
 use bitcoin::Txid;
 use hashi_types::guardian::time::UnixSeconds;
 use hashi_types::guardian::time::now_timestamp_secs;
-use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::time::Duration;
 use sui_sdk_types::Address;
+use sui_sdk_types::Digest;
 use tokio::time::Instant;
 
 /// How far behind a source may fall before a `SourceStale` finding, in
@@ -68,10 +69,10 @@ pub struct RpcPollers {
     pub(super) settings_version: u64,
     /// When the last good settings read finished.
     pub(super) settings_read_at: UnixSeconds,
-    /// The package version the `UpgradeCap` held at startup, with its id.
-    pub(super) newest_package: Option<(u64, Address)>,
-    /// The enabled package versions at the last good settings read.
-    pub(super) enabled_versions: BTreeSet<u64>,
+    /// The package versions the startup read shows.
+    pub(super) startup_read: VersionRead,
+    /// The transaction behind the startup read.
+    pub(super) startup_changed_by: Option<Digest>,
 }
 
 impl RpcPollers {
@@ -112,8 +113,8 @@ impl RpcPollers {
             onchain_settings: read.settings,
             settings_version: read.version,
             settings_read_at: now_timestamp_secs(),
-            newest_package: read.newest_package,
-            enabled_versions: read.enabled_versions,
+            startup_read: read.version_read(),
+            startup_changed_by: read.changed_by,
         })
     }
 
@@ -438,8 +439,8 @@ impl RpcPollers {
             },
             settings_version: 0,
             settings_read_at: timestamp,
-            newest_package: None,
-            enabled_versions: BTreeSet::new(),
+            startup_read: VersionRead::default(),
+            startup_changed_by: None,
         }
     }
 }
