@@ -82,9 +82,9 @@ acknowledgements:
   - {kind: BtcRpcInconsistency, reason: UtxoVanished, subject: "<txid>:<vout>"}
 ```
 
-The monitor reads the file at startup and every 5 minutes. A listed finding
-then repeats only as an INFO line `acknowledged finding`: no metric, no
-autopause. Its first report always shows, and so does the first spend or
+The monitor reads the file at startup, every 5 minutes, and when a Sui poll
+finds a new unknown type. A listed finding then repeats only as an INFO line
+`acknowledged finding`: no metric, no autopause. Its first report always shows, and so does the first spend or
 vanishing seen after a pool check, or the re-read of a pending withdrawal's
 input, reads the outpoint unspent. A restart can show it once more. An
 acknowledged outpoint still counts in the pool value.
@@ -136,6 +136,11 @@ cargo run -p hashi-monitor -- \
 - The first run has no snapshot. It starts at the bridge's genesis with an
   empty pool, so it sees every UTXO enter. It reads Sui in ranges of 10,000
   checkpoints; on a busy network this takes hours.
+- A monitor that reported or ignored an `UnknownType` did not process that
+  type's events. A release that knows the type clears the finding, but a
+  restart resumes at the last save, and only a run from genesis reads the
+  events before that save. If those events matter, our release notes say so
+  and how to rebuild.
 - The monitor does not start on a Sui node that has pruned its start
   checkpoint, because the pool would then be incomplete.
 - The monitor must be the bucket's only writer. A snapshot of another
