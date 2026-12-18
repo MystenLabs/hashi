@@ -6,26 +6,30 @@ use crate::findings::MonitorFinding;
 use crate::findings::UnknownTypeUse;
 
 impl Auditor {
-    pub(super) fn learn_unknown_types(&mut self, types: Vec<(String, UnknownTypeUse)>) {
-        for (type_name, used_as) in types {
-            if self.unknown_types.insert((type_name.clone(), used_as)) {
-                tracing::warn!(
-                    type_name,
-                    ?used_as,
-                    "a later Hashi package version added a type this release does not know"
-                );
-            }
+    pub(super) async fn learn_unknown_types(&mut self, types: Vec<(String, UnknownTypeUse)>) {
+        let learned = types
+            .into_iter()
+            .filter(|unknown| self.unknown_types.insert(unknown.clone()))
+            .collect::<Vec<_>>();
+        if learned.is_empty() {
+            return;
         }
-    }
-
-    pub(super) fn report_unknown_types(&mut self) {
-        let findings = self.unknown_type_findings();
+        self.reload_acknowledgements().await;
+        let findings = self.unknown_type_findings(&learned);
         self.report_findings("types", &findings);
     }
 
-    fn unknown_type_findings(&self) -> Vec<MonitorFinding> {
-        self.unknown_types
-            .iter()
+    pub(super) fn report_unknown_types(&mut self) {
+        let findings = self.unknown_type_findings(&self.unknown_types);
+        self.report_findings("types", &findings);
+    }
+
+    fn unknown_type_findings<'a>(
+        &self,
+        types: impl IntoIterator<Item = &'a (String, UnknownTypeUse)>,
+    ) -> Vec<MonitorFinding> {
+        types
+            .into_iter()
             .filter(|(type_name, used_as)| {
                 let ignored = used_as.ignorable() && self.ignored_types.contains(type_name);
                 if ignored {
@@ -72,13 +76,18 @@ mod tests {
     #[tokio::test]
     async fn a_listed_type_stops_its_finding_but_one_from_a_proposal_event_does_not() {
         let mut auditor = auditor_with(&Config::for_tests(), Arc::new(MonitorMetrics::new()));
-        auditor.learn_unknown_types(vec![
-            (added_event(), UnknownTypeUse::Event),
-            (added_proposal_event(), UnknownTypeUse::ProposalEvent),
-            (added_proposal(), UnknownTypeUse::ProposalType),
-            (added_coin(), UnknownTypeUse::Parameter),
-        ]);
-        assert_eq!(auditor.unknown_type_findings().len(), 4);
+        auditor
+            .learn_unknown_types(vec![
+                (added_event(), UnknownTypeUse::Event),
+                (added_proposal_event(), UnknownTypeUse::ProposalEvent),
+                (added_proposal(), UnknownTypeUse::ProposalType),
+                (added_coin(), UnknownTypeUse::Parameter),
+            ])
+            .await;
+        assert_eq!(
+            auditor.unknown_type_findings(&auditor.unknown_types).len(),
+            4
+        );
 
         auditor.ignored_types = BTreeSet::from([
             added_event(),
@@ -88,7 +97,7 @@ mod tests {
         ]);
 
         assert_eq!(
-            auditor.unknown_type_findings(),
+            auditor.unknown_type_findings(&auditor.unknown_types),
             vec![
                 MonitorFinding::UnknownType {
                     type_name: added_proposal(),
@@ -99,6 +108,62 @@ mod tests {
                     used_as: UnknownTypeUse::ProposalEvent,
                 },
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_type_listed_before_its_first_sighting_stays_quiet_and_reports_once_unlisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("acknowledgements.yaml");
+        let mut cfg = Config::for_tests();
+        cfg.acknowledgement_file = Some(path.clone());
+        let metrics = Arc::new(MonitorMetrics::new());
+        let mut auditor = auditor_with(&cfg, metrics.clone());
+        let ignore = |types: &[String]| {
+            let listed = types
+                .iter()
+                .map(|type_name| format!("\"{type_name}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            std::fs::write(&path, format!("ignored_types: [{listed}]\n")).unwrap();
+        };
+        ignore(&[added_event()]);
+        auditor.reload_acknowledgements().await;
+        ignore(&[added_event(), added_coin()]);
+
+        auditor
+            .learn_unknown_types(vec![
+                (added_event(), UnknownTypeUse::Event),
+                (added_coin(), UnknownTypeUse::Parameter),
+            ])
+            .await;
+        assert!(
+            !metrics
+                .render()
+                .contains(r#"hashi_monitor_last_finding_timestamp_seconds{kind="UnknownType"}"#)
+        );
+
+        ignore(&[]);
+        auditor.reload_acknowledgements().await;
+        assert_eq!(
+            auditor.unknown_type_findings(&auditor.unknown_types).len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_type_not_ignored_reports_before_any_maintenance_tick() {
+        let metrics = Arc::new(MonitorMetrics::new());
+        let mut auditor = auditor_with(&Config::for_tests(), metrics.clone());
+
+        auditor
+            .learn_unknown_types(vec![(added_coin(), UnknownTypeUse::Parameter)])
+            .await;
+
+        assert!(
+            metrics
+                .render()
+                .contains(r#"hashi_monitor_last_finding_timestamp_seconds{kind="UnknownType"}"#)
         );
     }
 

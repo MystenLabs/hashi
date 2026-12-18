@@ -195,7 +195,7 @@ pub struct Auditor {
     /// Types of later package versions the acknowledgement file lists.
     ignored_types: BTreeSet<String>,
     /// Types of later package versions this release does not know, kept
-    /// across restarts and reported at each maintenance tick.
+    /// across restarts.
     unknown_types: BTreeSet<(String, UnknownTypeUse)>,
     shown_findings: BTreeSet<FindingIdentity>,
     suppression_save_due: bool,
@@ -280,6 +280,7 @@ impl Auditor {
                 .await?;
         }
         auditor.reload_acknowledgements().await;
+        auditor.report_unknown_types();
         // A pruned start leaves the pool incomplete.
         auditor.rpc_pollers.ensure_sui_serves_start().await?;
         // A setup that cannot read the supply fails here, not silently later.

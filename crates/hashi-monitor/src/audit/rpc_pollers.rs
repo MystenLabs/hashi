@@ -166,7 +166,7 @@ impl Auditor {
         let up_to = self.rpc_pollers.latest_sui_checkpoint().await?;
         while let Some(poll) = self.rpc_pollers.sui_poller.poll(up_to).await? {
             self.report_findings("sui", &poll.findings);
-            self.learn_unknown_types(poll.unknown_types);
+            self.learn_unknown_types(poll.unknown_types).await;
             self.ingest_batch(poll.events);
             self.metrics
                 .set_checked_through(SOURCE_SUI, self.rpc_pollers.sui_read_until());
