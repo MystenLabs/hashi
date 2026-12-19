@@ -95,3 +95,13 @@ See [External service dependencies](prerequisites.mdx#external-service-dependenc
 import DocCardList from '@theme/DocCardList';
 
 <DocCardList />
+
+## When does a registered node join the committee?
+
+Registration does not place your node in the current committee. After you register, your validator is a registered member with no committee duties for the rest of the current epoch. Your node joins when Hashi forms the next committee during [reconfiguration](../reconfiguration.mdx) at the epoch boundary. The pending committee for the new epoch includes you as a new joiner, and your node receives key shares for that epoch. If reconfiguration aborts, you stay registered and wait for the next committee formation. Keep your node online through the epoch boundary so it takes part in reconfiguration ([Epoch Changes](epoch-changes.mdx)).
+
+## When does a registered validator join the committee?
+
+After you register, your node joins at the next committee formation, which runs at a Sui epoch boundary. Once Sui's epoch moves past Hashi's epoch, running nodes submit `start_reconfig`, which forms the committee for the new epoch from Sui's active validator set. A pending committee cannot change once formed, so a registration that lands while a reconfiguration is in flight takes effect one epoch later.
+
+The new committee becomes active only after the nodes complete DKG or key rotation and `end_reconfig` lands. This must happen within the same Sui epoch, or the reconfiguration can only be aborted. Keep your node running across the boundary so it can take part.
