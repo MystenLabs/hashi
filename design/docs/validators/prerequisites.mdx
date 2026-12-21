@@ -51,7 +51,7 @@ The requirements for running a Hashi node are **low** compared with those of a S
 >
 > - **CPU**: 3 cores for headroom, mainly the parallel-signing burst on the leader.
 > - **Memory**: 2 GB is comfortable headroom; steady-state is well under this (a one-off ~3.7 GB spike came from a since-identified bug, not normal load).
-> - **Network**: ~66 Mbps ingress / ~40 Mbps egress with the default MPC `(t, f)` parameters; a higher-throughput (hybrid) configuration likely needs considerably more, so provision a **1 Gbps** link for headroom. Bandwidth tracks MPC protocol rounds (DKG, key rotation, presigning, signing), not individual deposit or withdrawal transactions; egress can be a meaningful cost, and the team is actively reducing this.
+> - **Network**: ~66 Mbps ingress and ~40 Mbps egress with the default MPC `(t, f)` parameters; a higher-throughput (hybrid) configuration likely needs considerably more, so provision a **1 Gbps** link for headroom. Bandwidth tracks MPC protocol rounds (DKG, key rotation, presigning, signing), not individual deposit or withdrawal transactions; egress can be a meaningful cost, and the team is actively reducing this.
 > - **Storage**: peaks around 1 GB; 10 GB is generous but fine.
 >
 > These figures reflect Testnet observations and might change for Mainnet.
@@ -272,3 +272,7 @@ bitcoin-cli -signet getnetworkinfo                        # NODE_COMPACT_FILTERS
 
 </TabItem>
 </Tabs>
+
+## MPC parameters
+
+In the MPC `(t, f)` parameters, `f` is the maximum faulty share the protocol tolerates. It is not a node setting. The Hashi package stores it onchain in its epoch config under the key `mpc_max_faulty_in_basis_points`, and its default value is 3333 basis points. Governance changes it through an `update_epoch_config` proposal. Each committee takes a snapshot of the epoch config when it forms at `start_reconfig`, so a change applies only to the next committee. The current committee keeps its own parameters.
