@@ -12,8 +12,8 @@
 
 
 <meta name="algolia-site-verification" content="BCA21DA2879818D2">
-<script src="https://widget.kapa.ai/kapa-widget.bundle.js" data-website-id="8bd95839-754a-4bef-8ea5-4e0a0617227a" data-project-name="Hashi Knowledge" data-project-color="#298DFF" data-button-hide="true" data-modal-title="Ask Hashi AI" data-modal-ask-ai-input-placeholder="Ask me anything about Hashi!" data-modal-example-questions="How does the deposit flow work?,What does the Guardian do?,How does Hashi handle Bitcoin reorganizations?,What are the MPC committee thresholds?" data-modal-image="/hashi/pr-preview/pr-1742/img/logo.svg" async></script><link rel="stylesheet" href="/hashi/pr-preview/pr-1742/assets/css/styles.4a0a2bdc.css">
-<script src="/hashi/pr-preview/pr-1742/assets/js/runtime~main.da3c05f4.js" defer="defer"></script>
+<script src="https://widget.kapa.ai/kapa-widget.bundle.js" data-website-id="8bd95839-754a-4bef-8ea5-4e0a0617227a" data-project-name="Hashi Knowledge" data-project-color="#298DFF" data-button-hide="true" data-modal-title="Ask Hashi AI" data-modal-ask-ai-input-placeholder="Ask me anything about Hashi!" data-modal-example-questions="How does the deposit flow work?,What does the Guardian do?,How does Hashi handle Bitcoin reorganizations?,What are the MPC committee thresholds?" data-modal-image="/hashi/pr-preview/pr-1742/img/logo.svg" async></script><link rel="stylesheet" href="/hashi/pr-preview/pr-1742/assets/css/styles.bb2ceeb9.css">
+<script src="/hashi/pr-preview/pr-1742/assets/js/runtime~main.51e299cc.js" defer="defer"></script>
 <script src="/hashi/pr-preview/pr-1742/assets/js/main.bbd100d1.js" defer="defer"></script>
 </head>
 <body class="navigation-with-keyboard">
@@ -46,7 +46,7 @@
 <li class="">Your Sui validator account key must sign the initial registration. The operator key cannot. See <a class="" href="/hashi/pr-preview/pr-1742/validators/keys/#registration-must-be-signed-by-the-account-key">Registration must be signed by the account key</a>.</li>
 <li class="">Hashi defaults <code>bitcoin-rpc</code> to port <code>8332</code>, the Mainnet port. On Testnet (Bitcoin Signet) you must set <code>38332</code> explicitly. See <a class="" href="/hashi/pr-preview/pr-1742/validators/prerequisites/#bitcoin-node">Bitcoin node</a>.</li>
 <li class="">A self-hosted Sui fullnode needs <code>rpc.enable-indexing: true</code> in its own config, which is off by default. See <a class="" href="/hashi/pr-preview/pr-1742/validators/prerequisites/#sui-rpc">Sui RPC</a>.</li>
-<li class="">Fund the operator address with at least 2 SUI. With exactly 1 SUI, the node&#x27;s gas bootstrap fails with <code>InsufficientCoinBalance</code> and retries every 10 minutes until you add SUI. See <a class="" href="/hashi/pr-preview/pr-1742/validators/keys/#operator-key-day-to-day-signing">Operator key (day-to-day signing)</a>.</li>
+<li class="">Fund the operator address with at least 2 SUI. <code>HashiLowGas</code> fires below 1 SUI, and on releases up to 1.1 exactly 1 SUI makes the node&#x27;s gas bootstrap fail with <code>InsufficientCoinBalance</code>, retrying every 10 minutes until you add SUI. See <a class="" href="/hashi/pr-preview/pr-1742/validators/keys/#operator-key-day-to-day-signing">Operator key (day-to-day signing)</a>.</li>
 </ul>
 <h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="common-questions">Common questions<a href="#common-questions" class="hash-link" aria-label="Direct link to Common questions" title="Direct link to Common questions" translate="no">​</a></h2>
 <p>These answers summarize details from the pages in this section.</p>

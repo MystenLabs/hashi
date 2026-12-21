@@ -51,6 +51,9 @@ sui-chain-id = "4btiuiMPvEENsttpZC7CZ53DruC3MAgfznDbASZ7DR6S"
 # Sui gRPC endpoint: your self-hosted fullnode (plaintext gRPC, default port 9000)
 sui-rpc = "http://<sui-fullnode-host>:9000"
 
+# Archive for the end-of-epoch checkpoints sui-rpc has pruned, used to check Sui checkpoint signatures (default: https://archive.mainnet.sui.io) (not in the 1.0 or 1.1 releases)
+# sui-archive-rpc = "https://archive.mainnet.sui.io"
+
 # ── Bitcoin ───────────────────────────────────────────────────────────
 
 # Bitcoin chain ID: genesis block hash, Bitcoin Mainnet
@@ -204,6 +207,9 @@ sui-chain-id = "69WiPg3DAQiwdxfncX6wYQ2siKwAe6L9BZthQea3JNMD"
 sui-rpc = "https://fullnode.testnet.sui.io:443"
 # sui-rpc = "http://127.0.0.1:9000"
 
+# Archive for the end-of-epoch checkpoints sui-rpc has pruned, used to check Sui checkpoint signatures (default: https://archive.testnet.sui.io) (not in the 1.0 or 1.1 releases)
+# sui-archive-rpc = "https://archive.testnet.sui.io"
+
 # ── Bitcoin ───────────────────────────────────────────────────────────
 
 # Bitcoin chain ID: genesis block hash, Bitcoin Signet
@@ -312,7 +318,7 @@ push-url = "https://metrics-proxy.testnet.sui.io:8443/publish/metrics"
 </TabItem>
 </Tabs>
 
-> **Settings not in the 1.0 releases.** `mainnet-1.0` and `testnet-1.0` reject the settings marked `(not in the 1.0 releases)` in the templates with an `unknown field` error. That applies to every command that reads the validator config: `hashi server` refuses to start, and `hashi register` and `hashi backup save` fail. A running node reads its config only at startup, so a marked key added to a live node's file fails at the next restart, or when a node restored from a backup holding that file starts. Leave these settings commented out until you run a release that has them.
+> **Settings not in the 1.0 releases.** `mainnet-1.0` and `testnet-1.0` reject the settings marked `(not in the 1.0 releases)` in the templates with an `unknown field` error. That applies to every command that reads the validator config: `hashi server` refuses to start, and `hashi register` and `hashi backup save` fail. A running node reads its config only at startup, so a marked key added to a live node's file fails at the next restart, or when a node restored from a backup holding that file starts. Leave these settings commented out until you run a release that has them. The 1.1 releases also reject the settings marked `(not in the 1.0 or 1.1 releases)`.
 
 > **AML screening (TRM Labs).** `trm-api-key` is optional, but Mainnet operators should set one. Each operator screens with their own TRM account; [Sanctions](../sanctions.mdx#screening-with-trm-labs) explains how to create the key and what the node screens. Without a key the node logs `No TRM API key configured; AML screening is disabled` at startup and votes on deposits and withdrawals without screening them. TRM covers Mainnet only, so the key is ignored on Testnet.
 
@@ -412,6 +418,7 @@ The port is configurable through `listen-address`. It must be publicly reachable
 | Destination | Port | Protocol | Purpose |
 |-------------|------|----------|---------|
 | Sui fullnode | 443 (public) / 9000 (self-hosted) | gRPC over HTTP/2 | Chain state, checkpoint subscription, tx submission |
+| Sui archive (`sui-archive-rpc`, default `archive.mainnet.sui.io` or `archive.testnet.sui.io`) | 443 | gRPC over HTTP/2 | End-of-epoch checkpoints `sui-rpc` has pruned, for checking Sui checkpoint signatures (not in the 1.0 or 1.1 releases); if it's blocked and `sui-rpc` has pruned them, `HashiSuiCheckpointsUnverified` fires |
 | Bitcoin RPC | per network (8332 on Mainnet, 38332 on Signet) | HTTP/JSON-RPC | Tx lookup, fee estimation, UTXO checks, **withdrawal broadcast** |
 | Bitcoin P2P | per network (8333 on Mainnet, 38333 on Signet) | TCP | Kyoto BIP-157 light client (headers, filters, blocks) |
 | Peer validators | 443 | TLS 1.3 + gRPC | Outbound connections to other committee members |

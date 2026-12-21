@@ -58,7 +58,8 @@ The build pins its base images, sets `SOURCE_DATE_EPOCH=0`, links statically, an
 sha256sum out/hashi
 ```
 
-**CA certificates.** HTTPS Sui RPC endpoints require a readable system CA
+**CA certificates.** HTTPS Sui RPC endpoints, including the default Sui archive
+on Mainnet and Testnet in releases after 1.1, require a readable system CA
 certificate store, even when remote backups are disabled. For direct binary
 deployments or custom images, install your platform's CA bundle (for example,
 `ca-certificates` on Debian/Ubuntu). The published Hashi image includes it.
@@ -241,3 +242,7 @@ bitcoin-cli -signet getnetworkinfo                        # NODE_COMPACT_FILTERS
 
 </TabItem>
 </Tabs>
+
+## MPC parameters
+
+In the MPC `(t, f)` parameters, `f` is the maximum faulty share the protocol tolerates. It is not a node setting. The Hashi package stores it onchain in its epoch config under the key `mpc_max_faulty_in_basis_points`, and its default value is 3333 basis points. Governance changes it through an `update_epoch_config` proposal. Each committee takes a snapshot of the epoch config when it forms at `start_reconfig`, so a change applies only to the next committee. The current committee keeps its own parameters.
