@@ -318,3 +318,9 @@ To rotate the KP set with `RotateKpSet`:
 6. The new KPs provision a replacement guardian, which the operator activates after stopping the old one.
 
 For `ProvisionerRotateCert`, the enclave decrypts the current share, verifies it, re-encrypts it to the new certificate, and logs the share state at the next `cert_seq`.
+
+## Live attestation freshness window
+
+The 60-second live attestation window is the guardian verifier's own freshness bound, not a limit that Nitro sets. A live check (`verify_live`) accepts an attestation document that is at most 60 seconds old or at most 5 seconds in the future. The bound allows for the proxy's 5-second cache, network latency, and clock skew. A document more than 5 seconds in the future fails with `live attestation is more than 5 seconds in the future; check clock synchronization`.
+
+Attestations read back from the S3 audit log skip this freshness check. The Nitro leaf certificate lives only a few hours, so the verifier checks a replayed document's certificate chain at the document's own timestamp instead of the current time. The freshness check covers the attestation only and does not establish freshness of separately signed response data.
