@@ -270,3 +270,11 @@ Waiting for bitcoind to reach start height 300000; it is at 214173
 **Likely cause:** the light client anchors at `bitcoin-start-height` and cannot start until your Bitcoin node has that block. This wait happens off Mainnet (the default is `300000` on Signet, as in the example above); on Mainnet with the default start height the light client anchors at a built-in checkpoint and does not wait here. Either the node is still syncing, or the height is past its tip.
 
 **Fix:** none needed while the node is syncing. The height in the log climbs, and Hashi anchors and carries on by itself once it arrives, with no restart. If the height is not climbing, set `bitcoin-start-height` at or below your node's tip, as noted in [Bitcoin node](prerequisites.mdx#bitcoin-node).
+
+## Node stops tracking Sui after startup
+
+**Symptom:** the node keeps running after a successful startup, but `hashi_latest_checkpoint_timestamp_ms` stops advancing. The process does not exit, and other signals can look healthy while the node acts on stale bridge state. If a task loop blocks on a call that never returns, `hashi_task_last_iteration_timestamp_seconds` also stops advancing for that task (`state_watcher`, `leader_loop`, or `mpc_service`).
+
+**Likely cause:** the state watcher cannot apply new checkpoints because the watcher, the mirror, or the fullnode RPC is wedged. An unreachable Sui fullnode at `sui-rpc` is one such case.
+
+**Fix:** alert on `time() - (hashi_latest_checkpoint_timestamp_ms / 1000) > 120` for 5 minutes and on `time() - hashi_task_last_iteration_timestamp_seconds > 600`. When either fires, check that the fullnode at `sui-rpc` is reachable and serving new checkpoints.
