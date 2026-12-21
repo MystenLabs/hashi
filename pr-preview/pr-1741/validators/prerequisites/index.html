@@ -12,8 +12,8 @@
 
 
 <meta name="algolia-site-verification" content="BCA21DA2879818D2">
-<script src="https://widget.kapa.ai/kapa-widget.bundle.js" data-website-id="8bd95839-754a-4bef-8ea5-4e0a0617227a" data-project-name="Hashi Knowledge" data-project-color="#298DFF" data-button-hide="true" data-modal-title="Ask Hashi AI" data-modal-ask-ai-input-placeholder="Ask me anything about Hashi!" data-modal-example-questions="How does the deposit flow work?,What does the Guardian do?,How does Hashi handle Bitcoin reorganizations?,What are the MPC committee thresholds?" data-modal-image="/hashi/pr-preview/pr-1741/img/logo.svg" async></script><link rel="stylesheet" href="/hashi/pr-preview/pr-1741/assets/css/styles.4a0a2bdc.css">
-<script src="/hashi/pr-preview/pr-1741/assets/js/runtime~main.7f0b212a.js" defer="defer"></script>
+<script src="https://widget.kapa.ai/kapa-widget.bundle.js" data-website-id="8bd95839-754a-4bef-8ea5-4e0a0617227a" data-project-name="Hashi Knowledge" data-project-color="#298DFF" data-button-hide="true" data-modal-title="Ask Hashi AI" data-modal-ask-ai-input-placeholder="Ask me anything about Hashi!" data-modal-example-questions="How does the deposit flow work?,What does the Guardian do?,How does Hashi handle Bitcoin reorganizations?,What are the MPC committee thresholds?" data-modal-image="/hashi/pr-preview/pr-1741/img/logo.svg" async></script><link rel="stylesheet" href="/hashi/pr-preview/pr-1741/assets/css/styles.bb2ceeb9.css">
+<script src="/hashi/pr-preview/pr-1741/assets/js/runtime~main.72667de0.js" defer="defer"></script>
 <script src="/hashi/pr-preview/pr-1741/assets/js/main.ccb4ad34.js" defer="defer"></script>
 </head>
 <body class="navigation-with-keyboard">
@@ -68,7 +68,8 @@
 </blockquote>
 <p>The build pins its base images, sets <code>SOURCE_DATE_EPOCH=0</code>, links statically, and compiles <code>--frozen</code> with networking disabled, so it is bit-for-bit reproducible. CI confirms the same binary hash across runners. Each release publishes the sha256 of these deterministic binaries, so you can reproduce the build yourself and confirm your binary matches the published checksum. Compute the sha256 of your build and compare it against the published value:</p>
 <div class="language-bash codeBlockContainer_Ckt0 theme-code-block" style="--prism-color:#F8F8F2;--prism-background-color:#282A36"><div class="codeBlockContent_QJqH"><pre tabindex="0" class="prism-code language-bash codeBlock_bY9V thin-scrollbar" style="color:#F8F8F2;background-color:#282A36"><code class="codeBlockLines_e6Vv"><span class="token-line" style="color:#F8F8F2"><span class="token plain">sha256sum out/hashi</span><br></span></code></pre></div></div>
-<p><strong>CA certificates.</strong> HTTPS Sui RPC endpoints require a readable system CA
+<p><strong>CA certificates.</strong> HTTPS Sui RPC endpoints, including the default Sui archive
+on Mainnet and Testnet in releases after 1.1, require a readable system CA
 certificate store, even when remote backups are disabled. For direct binary
 deployments or custom images, install your platform&#x27;s CA bundle (for example,
 <code>ca-certificates</code> on Debian/Ubuntu). The published Hashi image includes it.

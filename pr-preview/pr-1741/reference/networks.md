@@ -13,6 +13,7 @@ Hashi enforces the pairing rather than just documenting it: Bitcoin Mainnet goes
 | Sui network | Testnet | Mainnet |
 | `sui-chain-id` | `69WiPg3DAQiwdxfncX6wYQ2siKwAe6L9BZthQea3JNMD` | `4btiuiMPvEENsttpZC7CZ53DruC3MAgfznDbASZ7DR6S` |
 | Sui fullnode (`sui-rpc`) | Public (`https://fullnode.testnet.sui.io:443`) or self-hosted | Self-hosted; see [Sui RPC](../validators/prerequisites.mdx#sui-rpc) |
+| Sui archive (`sui-archive-rpc`, releases after 1.1) | `https://archive.testnet.sui.io` (default) | `https://archive.mainnet.sui.io` (default) |
 | Bitcoin network | Signet | Mainnet |
 | `bitcoin-chain-id` (genesis block hash) | `00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6` | `000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f` |
 | `[bitcoin].network` | `signet` | `mainnet` |

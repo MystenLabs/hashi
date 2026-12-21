@@ -12,8 +12,8 @@
 
 
 <meta name="algolia-site-verification" content="BCA21DA2879818D2">
-<script src="https://widget.kapa.ai/kapa-widget.bundle.js" data-website-id="8bd95839-754a-4bef-8ea5-4e0a0617227a" data-project-name="Hashi Knowledge" data-project-color="#298DFF" data-button-hide="true" data-modal-title="Ask Hashi AI" data-modal-ask-ai-input-placeholder="Ask me anything about Hashi!" data-modal-example-questions="How does the deposit flow work?,What does the Guardian do?,How does Hashi handle Bitcoin reorganizations?,What are the MPC committee thresholds?" data-modal-image="/hashi/pr-preview/pr-1741/img/logo.svg" async></script><link rel="stylesheet" href="/hashi/pr-preview/pr-1741/assets/css/styles.4a0a2bdc.css">
-<script src="/hashi/pr-preview/pr-1741/assets/js/runtime~main.7f0b212a.js" defer="defer"></script>
+<script src="https://widget.kapa.ai/kapa-widget.bundle.js" data-website-id="8bd95839-754a-4bef-8ea5-4e0a0617227a" data-project-name="Hashi Knowledge" data-project-color="#298DFF" data-button-hide="true" data-modal-title="Ask Hashi AI" data-modal-ask-ai-input-placeholder="Ask me anything about Hashi!" data-modal-example-questions="How does the deposit flow work?,What does the Guardian do?,How does Hashi handle Bitcoin reorganizations?,What are the MPC committee thresholds?" data-modal-image="/hashi/pr-preview/pr-1741/img/logo.svg" async></script><link rel="stylesheet" href="/hashi/pr-preview/pr-1741/assets/css/styles.bb2ceeb9.css">
+<script src="/hashi/pr-preview/pr-1741/assets/js/runtime~main.72667de0.js" defer="defer"></script>
 <script src="/hashi/pr-preview/pr-1741/assets/js/main.ccb4ad34.js" defer="defer"></script>
 </head>
 <body class="navigation-with-keyboard">
@@ -93,7 +93,7 @@
 <hr>
 <p><strong>Symptom:</strong> a transaction fails reporting that the address owns no gas coins.</p>
 <p><strong>Likely cause:</strong> the sending address holds no SUI. For registration this is the validator account address; for day-to-day node operation it is the operator address.</p>
-<p><strong>Fix:</strong> fund the address. For the operator key specifically, fund it with <strong>at least 2 SUI</strong>. See the note in <a class="" href="/hashi/pr-preview/pr-1741/validators/keys/#operator-key-day-to-day-signing">Operator key (day-to-day signing)</a> explaining why exactly 1 SUI is not enough and produces <code>InsufficientCoinBalance</code>.</p>
+<p><strong>Fix:</strong> fund the address. For the operator key specifically, fund it with <strong>at least 2 SUI</strong>. See the note in <a class="" href="/hashi/pr-preview/pr-1741/validators/keys/#operator-key-day-to-day-signing">Operator key (day-to-day signing)</a> explaining why, on releases up to 1.1, exactly 1 SUI is not enough and produces <code>InsufficientCoinBalance</code>.</p>
 <hr>
 <p><strong>Symptom:</strong> registration fails with a signer/sender mismatch.</p>
 <p><strong>Likely cause:</strong> the plain <code>hashi register</code> execute path signs with the configured operator key while forcing the sender to the validator address.</p>
