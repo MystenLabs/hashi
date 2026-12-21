@@ -145,6 +145,8 @@ openssl pkey -in hashi-operator-key.pem -pubout -outform DER | tail -c 32 | \
   python3 -c "import sys,hashlib; print('0x' + hashlib.blake2b(b'\x00' + sys.stdin.buffer.read(), digest_size=32).hexdigest())"
 ```
 
+This command does not apply to secp256k1 or secp256r1 PEM files, and these pages do not document address derivation for those schemes.
+
 > A raw hex private key (the `hexWithoutFlag` output of `sui keytool convert`) is **not** accepted, because it does not carry the key-scheme flag. Convert it to one of the formats above with `sui keytool convert`.
 
 **Delegating to the operator key.** You set delegation with `--operator-address`, normally during initial registration as shown in [Registration must be signed by the account key](#registration-must-be-signed-by-the-account-key), so one transaction registers **and** delegates. If you registered without it, run the same command again; it is idempotent and sends only the missing updates. With no operator delegated yet, the validator account key signs it:
@@ -162,7 +164,7 @@ Metadata maintenance is automatic once delegated: at startup the node compares i
 
 **Revoking an operator key.** Either key can change the operator address: onchain, `set_operator_address` accepts the validator or the current operator. A compromised operator key can therefore re-delegate or resign the member, but it cannot lock you out, because the validator key keeps full authority. To revoke it, pull the validator key from cold storage, run `hashi register --operator-address 0x<new-operator> --serialize-unsigned-transaction`, and sign offline with the validator key.
 
-> **Break-glass / backup.** Because the validator key always retains full authority, it doubles as a recovery key. If the operator key is unavailable, the validator key can perform any member action directly, such as signing the node's transactions or voting.
+> **Break-glass / backup.** Because the validator key always retains full authority, it doubles as a recovery key. If the operator key is unavailable, the validator key can still authorize any member action onchain, such as voting or setting a new operator address. These pages do not document running the node with the validator key as its signing key.
 
 ## Backup key (OpenPGP)
 
@@ -179,3 +181,7 @@ backup-dir = "/var/lib/hashi/backups"
 ```
 
 The [Hashi Node Backups](../node-backup.mdx) guide covers key generation, and [Restoring a node](backup-restore.mdx#restoring-a-node) covers restoring a node. Store the private key / YubiKey securely and separately from the backup files. Keep a copy of the public certificate file as well: backups do not include it, and a config that points at a missing certificate file does not load.
+
+## Deprecated `--print-only` flag
+
+`--print-only` still works in current releases. The CLI accepts it as an alias of `--serialize-unsigned-transaction`, so both flags set the same option and print the same unsigned transaction. Because the alias is deprecated, use `--serialize-unsigned-transaction` in new scripts and update existing scripts that pass `--print-only`.
