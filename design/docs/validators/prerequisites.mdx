@@ -271,3 +271,7 @@ bitcoin-cli -signet getnetworkinfo                        # NODE_COMPACT_FILTERS
 
 </TabItem>
 </Tabs>
+
+## MPC parameters
+
+In the MPC `(t, f)` parameters, `f` is the maximum faulty share the protocol tolerates. It is not a node setting. The Hashi package stores it onchain in its epoch config under the key `mpc_max_faulty_in_basis_points`, and its default value is 3333 basis points. Governance changes it through an `update_epoch_config` proposal. Each committee takes a snapshot of the epoch config when it forms at `start_reconfig`, so a change applies only to the next committee. The current committee keeps its own parameters.
