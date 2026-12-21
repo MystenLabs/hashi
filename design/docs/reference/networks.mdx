@@ -53,4 +53,4 @@ Hashi enforces the pairing rather than just documenting it: Bitcoin Mainnet goes
 | `[metrics-push].push-url` | `https://metrics-proxy.testnet.sui.io:8443/publish/metrics` | `https://metrics-proxy.mainnet.sui.io:8443/publish/metrics` |
 | Release tags | `testnet-X.Y` | `mainnet-X.Y` |
 
-> You reach a self-hosted Sui fullnode at its RPC port (default `9000`) on any network. Hashi's built-in default for `bitcoin-rpc` is `http://localhost:8332` (the Mainnet port), so on Signet you must set the port explicitly, and on Mainnet you set the host when the Bitcoin node runs elsewhere.
+> You reach a self-hosted Sui fullnode at its RPC port (default `9000`) on any network. Set `bitcoin-rpc` explicitly to your Bitcoin node's host and RPC port (by default 38332 on Signet and 8332 on Mainnet) rather than relying on a built-in default.
